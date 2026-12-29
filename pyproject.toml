@@ -83,6 +83,10 @@ asyncio_debug = true
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]
+# Pyrefly takes src as the only place imports start from. The tests are a package
+# at the top of the repository, which is where pytest imports them from. src stays
+# first, or the package would also be known as src.artiwarm.
+search-path = ["src", "."]
 # Pyrefly does not read project.requires-python. Without this it checks against
 # whatever interpreter is in the environment. CI also checks the newest version.
 python-version = "3.11"
