@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import html
 import json
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Final
@@ -20,7 +20,7 @@ from typing_extensions import override
 from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE
 from artiwarm.config import ArtifactoryConfig, SdistPolicy, Tier
-from artiwarm.http import Http, new_client
+from artiwarm.http import Credentials, Http, new_client
 from artiwarm.metadata import READ_THROUGH_ARTIFACTORY, UNREADABLE
 from artiwarm.plan import NO_SOLUTION, NOT_INSTALLABLE, Item, Planner
 from artiwarm.resolve import Catalog, Need, Resolution, Selector, resolve
@@ -48,15 +48,30 @@ EARLY: Final = 'python_full_version < "3.12.5"'
 LATE: Final = 'python_full_version >= "3.12.5"'
 # Where a page of Artifactory links a file as it comes: relative to the page.
 RELATIVE: Final = "../../packages/packages/"
-# What the client for Artifactory sends with every request, whichever host the
-# request is for, as the real client sends its token.
+# What the client for Artifactory sends with every request in these tests,
+# whichever host the request is for.
 CREDENTIALS: Final = "Bearer secret"
 
 
-def sign(request: httpx.Request) -> httpx.Request:
-    """Put the credentials for Artifactory on a request."""
-    request.headers["Authorization"] = CREDENTIALS
-    return request
+class Signing(Credentials):
+    """Credentials that go out with every request, whichever server it is for.
+
+    The real ones go to the configured server alone. These mark every request
+    that the client for Artifactory makes, so that a test can tell that none
+    of them is for another server.
+    """
+
+    def __init__(self) -> None:
+        """Take the credentials of these tests."""
+        super().__init__(URL, CREDENTIALS)
+
+    @override
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response]:
+        """Put the header on the request, wherever it goes."""
+        request.headers["Authorization"] = CREDENTIALS
+        yield request
 
 
 class Linking(FakePyPI):
@@ -168,7 +183,7 @@ def stuck(pypi: FakePyPI) -> Stuck:
 async def art(stuck: Stuck, tmp_path: Path) -> AsyncGenerator[Artifactory]:
     """Return the fake Artifactory, asked by a client that sends credentials."""
     transport = httpx.MockTransport(stuck.handle)
-    http = Http(new_client(auth=sign, transport=transport), retries=0)
+    http = Http(new_client(auth=Signing(), transport=transport), retries=0)
     yield Artifactory(make_config(tmp_path).artifactory, http)
     await http.aclose()
 

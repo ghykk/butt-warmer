@@ -22,7 +22,7 @@ from packaging.utils import NormalizedName, canonicalize_name
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.config import Config
-from artiwarm.http import Http
+from artiwarm.http import Http, origin
 from artiwarm.index import (
     ACCEPT,
     EMPTY,
@@ -60,6 +60,9 @@ _ORIGIN: Final = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*")
 # A path with a part that is "." or "..". httpx resolves such a part before it
 # asks, so the path that is asked for is not the one that the text shows.
 _DOT_SEGMENT: Final = re.compile(r"[^?#]*/\.\.?(?:[/?#]|\Z)")
+# A key with a part that is "." or "..". The key of a file is the decoded path
+# of its link, so such a part can come from a link that hides it as "%2e".
+_DOTTED_KEY: Final = re.compile(r"(?:\A|/)\.\.?(?:/|\Z)")
 # Slashes that follow each other. A link that is relative to its page is read
 # against the address of the page by urljoin, which writes them as one.
 _SLASHES: Final = re.compile(r"/{2,}")
@@ -72,8 +75,9 @@ INDEX_FROM_PYPI: Final = "index pages read from PyPI instead of Artifactory"
 
 K = TypeVar("K")
 V = TypeVar("V")
-# The scheme, the user with the password, the host and the port of a URL.
-_Server = tuple[str, bytes, bytes, int | None]
+# The scheme, the host and the port of a URL, as the client for Artifactory
+# tells one server from another, and the user with the password.
+_Server = tuple[tuple[str, bytes, int | None], bytes]
 
 
 class Memo(Generic[K, V]):
@@ -223,8 +227,12 @@ class Catalog:
 
         Whichever page the files were read from and whatever it links, the
         address of each starts with the configured URL of Artifactory and a
-        slash. The client for Artifactory sends its credentials with every
-        request, so no other address may be asked for with it.
+        slash. A page can link a file on any server, and nothing that is
+        planned or asked for may follow such a link: the files are fetched
+        through the repository, and the client for Artifactory has the
+        credentials. A file whose key leads out of the files of a repository
+        is left out, because its address on Artifactory would be that of
+        something else on the same server.
 
         Returns:
             The releases. There are none for a project that Artifactory does
@@ -360,7 +368,7 @@ class Catalog:
         Raises:
             IndexFormatError: The page is in no format this tool reads.
         """
-        return _addressed(_read(response, project), self._as_linked)
+        return _addressed(_read(response, project), self._as_linked, project)
 
     def _read_from_pypi(
         self, response: httpx.Response, project: NormalizedName
@@ -375,7 +383,7 @@ class Catalog:
         Raises:
             IndexFormatError: The page is in no format this tool reads.
         """
-        return _addressed(_read(response, project), self._through_repository)
+        return _addressed(_read(response, project), self._through_repository, project)
 
     def _as_linked(self, file: DistFile) -> DistFile:
         """Address a file of Artifactory's page by its link, or through the repository.
@@ -442,12 +450,39 @@ def _read(response: httpx.Response, project: NormalizedName) -> Releases:
     )
 
 
-def _addressed(releases: Releases, address: Callable[[DistFile], DistFile]) -> Releases:
-    """Return the same releases with every file addressed by a function."""
-    files = {
-        version: tuple(map(address, found)) for version, found in releases.files.items()
+def _addressed(
+    releases: Releases, address: Callable[[DistFile], DistFile], project: NormalizedName
+) -> Releases:
+    """Return the same releases with every file addressed by a function.
+
+    A file is left out when its key is empty or has a part that is "." or
+    "..", and a release with it when it has no other file. The repository
+    serves a file at the address of its key and answers for its key whether
+    it holds the file. httpx resolves such a part, so the request would be
+    for another path of the server than the one of the repository's files.
+    """
+    kept = {
+        version: tuple(address(file) for file in found if _keyed(file))
+        for version, found in releases.files.items()
     }
-    return Releases(files, releases.versions, releases.count)
+    files = {version: found for version, found in kept.items() if found}
+    count = sum(map(len, files.values()))
+    if count == releases.count:
+        return Releases(files, releases.versions, count)
+    log.warning(
+        "%s: %d files are left out, because their links lead out of the "
+        "files of a repository.",
+        project,
+        releases.count - count,
+    )
+    versions = tuple(version for version in releases.versions if version in files)
+    return Releases(files, versions, count)
+
+
+def _keyed(file: DistFile) -> bool:
+    """Whether the key of a file names a file among those of a repository."""
+    key = file.key
+    return bool(key) and _DOTTED_KEY.search(key) is None
 
 
 def _own_links(configured: str) -> Callable[[str], str | None]:
@@ -496,11 +531,11 @@ def _own_links(configured: str) -> Callable[[str], str | None]:
     def own(url: str) -> str | None:
         if url.startswith(prefix) and "/." not in url:
             return url
-        origin = _ORIGIN.match(url)
-        if origin is None:
+        head = _ORIGIN.match(url)
+        if head is None:
             return None
-        asked = _asked(origin.group())
-        rest = url[origin.end() :]
+        asked = _asked(head.group())
+        rest = url[head.end() :]
         if asked is None or asked[0] != server or _DOT_SEGMENT.match(rest):
             return None
         for start in starts:
@@ -516,16 +551,17 @@ def _asked(url: str) -> tuple[_Server, str] | None:
     """Return the server that httpx asks for a URL, and what it asks for there.
 
     Returns:
-        First the scheme, the user with the password, the host and the port,
-        each as httpx sends it: in lower case where the case says nothing,
-        a host in another alphabet in its encoded form, and no port where
-        the URL has none or the default one of its scheme. Then the path
-        and the query as httpx sends them, which is a slash for a URL
-        without a path. None for a URL that httpx refuses.
+        First the server: the scheme, the host and the port as the client for
+        Artifactory compares them before it sends its credentials (in lower
+        case where the case says nothing, a host in another alphabet in its
+        encoded form, the default port of the scheme where the URL has
+        none), and the user with the password. Then the path and the query
+        as httpx sends them, which is a slash for a URL without a path. None
+        for a URL that httpx refuses.
     """
     try:
         parsed = httpx.URL(url)
     except httpx.InvalidURL:
         return None
-    server = (parsed.scheme, parsed.userinfo, parsed.raw_host, parsed.port)
+    server = (origin(parsed), parsed.userinfo)
     return server, parsed.raw_path.decode("ascii")
