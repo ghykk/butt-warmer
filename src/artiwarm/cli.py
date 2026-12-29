@@ -113,7 +113,8 @@ def probe(
     """Test how this Artifactory can be made to cache a file.
 
     Tries the cheap ways first, each on its own small uncached file, and
-    checks in the cache what it did. Caches a handful of files.
+    checks in the cache what it did. Caches a handful of files. A run needs
+    no probe first: it starts with a HEAD request and learns the same.
     """
 
     async def command(session: Session, terminal: Terminal) -> int:

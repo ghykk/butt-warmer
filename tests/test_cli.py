@@ -276,7 +276,10 @@ def test_a_plan_counts_what_a_run_would_fetch_and_fetches_nothing(
     assert result.exit_code == 0
     assert cells(result, "base") == ["base", "3", "unknown", "0", "0"]
     assert "takes at least 1 run." in result.stdout
-    assert "The index gives no size for 3 files." in result.stdout
+    assert (
+        "The index gives no size for 3 files. A run learns each size only when it "
+        "asks for the file."
+    ) in result.stdout
     assert not fake.cached
     assert not fake.sent("HEAD", URL)
     downloads = [
@@ -308,19 +311,38 @@ def test_a_run_caches_an_application_and_what_it_depends_on(
 ) -> None:
     result = cli("run")
     assert result.exit_code == 0
-    assert "Warmed 3 files (70 B); 70 B of file content came down" in result.stdout
+    assert "Warmed 3 files (70 B); 0 B of file content came down" in result.stdout
     assert "Already cached: 0. Failed: 0." in result.stdout
     assert "The whole plan was covered." in result.stdout
     assert sorted(fake.cached) == sorted(f"packages/{file.key}" for file in files)
+    # One HEAD request for each file, and no download of any.
+    for file in files:
+        asked = [request.method for request in fake.requests if request.url == file.url]
+        assert asked == ["HEAD"]
 
     result = cli("run")
     assert "Warmed 0 files" in result.stdout
     assert "Already cached: 3. Failed: 0." in result.stdout
 
     result = cli("status")
-    assert "No fetch method has been tested yet." in result.stdout
+    assert "A HEAD request: works" in result.stdout
     assert cells(result, "base") == ["base", "3", "3", "70 B", "3", "0"]
     assert cells(cli("plan"), "base") == ["base", "0", "0 B", "3", "0"]
+
+
+def test_a_run_on_a_server_that_needs_downloads_says_what_came_down(
+    cli: Cli, fake: FakeArtifactory, files: list[Upstream]
+) -> None:
+    fake.caching = {Method.STREAM}
+    result = cli("run")
+    assert result.exit_code == 0
+    assert "Warmed 3 files (70 B); 70 B of file content came down" in result.stdout
+    assert sorted(fake.cached) == sorted(f"packages/{file.key}" for file in files)
+    assert (
+        "Artifactory does not cache a file after a HEAD request. It is left out "
+        "from now on; artiwarm probe tests it afresh."
+    ) in " ".join(result.stderr.split())
+    assert "A HEAD request: does not work" in cli("status").stdout
 
 
 def test_a_run_asks_for_metadata_as_an_installer_would(
@@ -329,11 +351,15 @@ def test_a_run_asks_for_metadata_as_an_installer_would(
     result = cli("run")
     assert "metadata" not in result.stdout
     for file in files:
+        asked = [
+            (request.method, str(request.url))
+            for request in fake.requests
+            if file.key in str(request.url)
+        ]
         # Planning read it already. With the file in the cache it is asked for
         # once more, which is the last that Artifactory hears of the file.
-        asked = [str(request.url) for request in fake.sent("GET", file.key)]
-        assert asked[-1] == file.url + ".metadata"
-        assert asked.index(file.url) < len(asked) - 1
+        assert asked[-1] == ("GET", file.url + ".metadata")
+        assert asked.index(("HEAD", file.url)) < len(asked) - 1
 
 
 @pytest.mark.usefixtures("files")
@@ -427,11 +453,27 @@ def test_a_run_that_gives_up_fails(cli: Cli, fake: FakeArtifactory) -> None:
 
 
 @pytest.mark.usefixtures("files")
-def test_files_over_the_size_cap_are_counted(cli: Cli) -> None:
+def test_files_over_the_size_cap_are_counted(cli: Cli, fake: FakeArtifactory) -> None:
+    fake.json_index = True
     cli.configure('projects = ["app"]', limits=f"max_file_gib = {30 / 1024**3}")
     result = cli("run")
     assert "Warmed 2 files" in result.stdout
     assert "Skipped as larger than max_file_gib: 1." in result.stdout
+    assert "asked for all the same" not in result.stdout
+
+
+@pytest.mark.usefixtures("files")
+def test_a_size_cap_that_could_not_hold_is_reported(cli: Cli) -> None:
+    # This index gives no sizes, and the request that tells a size is the one
+    # that makes Artifactory fetch the file.
+    cli.configure('projects = ["app"]', limits=f"max_file_gib = {30 / 1024**3}")
+    result = cli("run")
+    assert "Warmed 3 files" in result.stdout
+    assert "Skipped as larger" not in result.stdout
+    assert (
+        "Larger than max_file_gib but asked for all the same, as the index gave no "
+        "size: 1."
+    ) in result.stdout
 
 
 @pytest.mark.usefixtures("files")
@@ -592,6 +634,19 @@ def test_a_second_run_at_the_same_time_is_refused(cli: Cli) -> None:
         assert cli("plan").exit_code == 0
         assert cli("status").exit_code == 0
     assert cli("run").exit_code == 0
+
+
+def test_probe_confirms_that_a_head_request_is_enough(
+    cli: Cli, fake: FakeArtifactory, files: list[Upstream]
+) -> None:
+    result = cli("probe")
+    assert result.exit_code == 0
+    assert cells(result, "a HEAD request")[2:] == ["yes", "file cached"]
+    assert "Runs will use a HEAD request." in result.stdout
+    assert len(fake.cached) == 1
+    assert "A HEAD request: works" in cli("status").stdout
+    assert "Warmed 2 files" in cli("run").stdout
+    assert len(fake.cached) == len(files)
 
 
 def test_probe_finds_the_cheapest_method_and_runs_use_it(

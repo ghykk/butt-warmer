@@ -137,7 +137,7 @@ async def plan(
     if unsized:
         report.print(
             f"The index gives no size for {counted(unsized, 'file')}. "
-            "A run asks Artifactory for the size before it fetches such a file."
+            "A run learns each size only when it asks for the file."
         )
     report.print("Cached counts what the state file knows. A run asks Artifactory.")
     _print_notes(planner, report)
@@ -197,6 +197,11 @@ async def run(
         out.print(f"Failed earlier and not yet due for another try: {totals.not_due}.")
     if totals.too_large:
         out.print(f"Skipped as larger than max_file_gib: {totals.too_large}.")
+    if totals.oversized:
+        out.print(
+            "Larger than max_file_gib but asked for all the same, as the index "
+            f"gave no size: {totals.oversized}."
+        )
     if totals.stop_reason:
         out.print(f"Stopped early: {totals.stop_reason}. The next run carries on.")
     else:

@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel
 
 from artiwarm.config import MIB, ArtifactoryConfig, Method
-from artiwarm.http import Http
+from artiwarm.http import RETRY_STATUS, Http
 from artiwarm.index import ACCEPT
 
 log = logging.getLogger(__name__)
@@ -61,6 +61,15 @@ class Attempt:
     def ok(self) -> bool:
         """Whether Artifactory answered with success."""
         return httpx.codes.is_success(self.status)
+
+    @property
+    def definite(self) -> bool:
+        """Whether asking the same again would bring the same answer.
+
+        A lost connection does not, and neither does a status with which a
+        busy server or a proxy in front of it turns a request away for now.
+        """
+        return bool(self.status) and self.status not in RETRY_STATUS
 
     def __str__(self) -> str:
         """Describe the answer in a few words."""
@@ -247,11 +256,20 @@ class Artifactory:
                 return await self._get(url)
 
     async def _head(self, url: str) -> Attempt:
-        patience = self.cfg.warm_timeout_seconds
+        """Ask for a file's headers, which Artifactory may answer by fetching it.
+
+        The answer may then take as long as the fetch does. Only a success
+        states the file's size: the length of a refusal is that of its text.
+        """
         response = await self.http.request(
-            "HEAD", url, retries=FETCH_RETRIES, read_timeout=patience
+            "HEAD",
+            url,
+            headers=IDENTITY,
+            retries=FETCH_RETRIES,
+            read_timeout=self.cfg.warm_timeout_seconds,
         )
-        return Attempt(response.status_code, size=_stated_size(response))
+        size = _stated_size(response) if response.is_success else 0
+        return Attempt(response.status_code, size=size)
 
     async def _get(
         self, url: str, *, read: bool = True, first_byte_only: bool = False

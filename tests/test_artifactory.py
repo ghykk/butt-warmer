@@ -125,7 +125,6 @@ async def test_a_head_request_gives_the_size_and_transfers_nothing(
     assert attempt == Attempt(200, size=5)
     assert attempt.ok
     assert [request.method for request in fake.requests] == ["HEAD"]
-    assert not fake.holds(file)
 
 
 async def test_the_sync_api_makes_artifactory_fetch_without_sending_the_file(
@@ -232,6 +231,48 @@ async def test_a_lost_connection_is_reported_not_raised(
     assert attempt == Attempt(error="ConnectError")
     assert not attempt.ok
     assert str(attempt) == "ConnectError"
+
+
+async def test_a_head_request_that_is_refused_tells_no_size(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    file = fake.add(WHEEL, b"12345")
+    fake.head_status = 405
+    attempt = await art.fetch(Method.HEAD, file.key, file.url)
+    # The length that the answer states is the length of the refusal.
+    assert attempt == Attempt(405)
+    assert attempt.definite
+
+
+async def test_a_head_request_asks_for_the_file_as_it_is(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    file = fake.add(WHEEL)
+    await art.fetch(Method.HEAD, file.key, file.url)
+    # Compressed, the stated length would not be the size of the file.
+    assert fake.requests[0].headers["Accept-Encoding"] == "identity"
+
+
+@pytest.mark.parametrize(
+    ("attempt", "definite"),
+    [
+        (Attempt(200), True),
+        (Attempt(206), True),
+        (Attempt(403), True),
+        (Attempt(404), True),
+        (Attempt(405), True),
+        (Attempt(500), True),
+        (Attempt(429), False),
+        (Attempt(502), False),
+        (Attempt(503), False),
+        (Attempt(504), False),
+        (Attempt(error="ReadTimeout"), False),
+    ],
+)
+def test_an_answer_is_definite_unless_asking_again_might_change_it(
+    attempt: Attempt, *, definite: bool
+) -> None:
+    assert attempt.definite is definite
 
 
 async def test_a_fetch_is_tried_again_once_after_a_passing_failure(

@@ -28,10 +28,10 @@ $ uv tool install .                         # or: pipx install .
 $ cp artiwarm.example.toml artiwarm.toml    # set url, repo and tiers
 $ export ARTIFACTORY_TOKEN=...
 
-$ artiwarm probe     # once: find out how this server can be made to cache a file
 $ artiwarm plan      # what the next runs would cache; fetches no package
 $ artiwarm run       # cache what is missing, up to the limits
 $ artiwarm status    # totals per tier and the latest failures
+$ artiwarm probe     # optional: test which requests make this server cache a file
 ```
 
 Then schedule `artiwarm run`, for example every night. A run only does what is
@@ -39,9 +39,15 @@ still missing, and two runs never work on the same state file at once.
 
 ## How a file gets into the cache
 
-Artifactory caches a file when a client asks for it. The question is how little
-the client can ask for. There are five ways, listed from cheap to costly for the
-machine that runs `artiwarm`:
+Artifactory caches a file when a client asks for it, and it is enough to ask with
+a `HEAD` request: Artifactory fetches the whole file and keeps it, and only headers
+come back to the machine that asked. On the Artifactory this tool was written for,
+that holds for wheels and for source distributions alike. So `artiwarm` asks for
+every file with a `HEAD` request first.
+
+JFrog does not document that, and another version or a proxy in front may answer
+differently. So the tool checks every file, and has costlier requests to fall back
+on:
 
 | Method   | Request                                                   | What comes back to this machine |
 | -------- | --------------------------------------------------------- | ------------------------------- |
@@ -51,39 +57,43 @@ machine that runs `artiwarm`:
 | `abort`  | `GET`, closed as soon as the response headers are in      | the headers                     |
 | `stream` | `GET`, read to the end and thrown away                    | the whole file                  |
 
-JFrog documents only `sync` (the Artifact Sync Download API) as a way to fill the
-cache without transferring the file, and documents it as a Pro feature. Whether
-any of the others makes your server keep the file depends on its version and
-setup. So the tool assumes nothing and finds out:
-
 - After every request it looks for the file in the cache repository, through the
   storage API or, where that is refused, with a `HEAD` on the cache path. Neither
   makes Artifactory fetch anything. A file only counts as cached once it is seen
   there, and its SHA-256 has to match the one in the index.
-- A method counts as working once a file that was requested with it shows up. It
-  counts as not working when it fails on a file that a costlier method then does
-  get cached, so a file that nothing can fetch says nothing about the methods.
-- Methods are tried out on files of 1 to 8 MiB only. A smaller file can arrive
-  whole before a closed connection is noticed, and a larger one makes a failed try
-  a long wait.
+- A file that does not show up is asked for again with the next method in use,
+  down to `stream`, which is what `pip install` does.
+- `head` is in use until three files in a row did not show up after it and a
+  costlier method then got them cached. Only files of up to 8 MiB count, because a
+  bigger one may still be on its way when the tool stops waiting, and only
+  definite answers count, not the 503 of a busy server. Where `head` has worked
+  before, it is then left out for ten minutes and tried again, because the server
+  was most likely slow for a while. Where it has never worked, it is ruled out.
+- `sync`, `range` and `abort` come into use once they have been seen to work, and
+  lose that standing the same way. They are tried out where `head` did not get a
+  file cached, on files of 1 to 8 MiB: a smaller file can arrive whole before a
+  closed connection is noticed, and a larger one makes a failed try a long wait.
+  `sync` is the Artifact Sync Download API, the one of the five that JFrog
+  documents for this, as a Pro feature.
 
-`artiwarm probe` runs this test up front, each method on its own uncached file,
-and prints what happened. Without it, the first run learns the same from the first
-suitable files it meets. Either way the result is kept, and from then on every
-file is requested with the cheapest method that works. `artifactory.method` in the
+What was learned is kept in the state file. `artiwarm probe` tests the methods on
+purpose, each on its own uncached file, prints what happened and replaces what was
+learned. Use it to see what your server does before the first run, or to give a
+method that was ruled out another chance. `artifactory.method` in the
 configuration overrides all of this.
 
 Where nothing but `stream` works, the files travel to the machine running
 `artiwarm` and are thrown away there. That costs bandwidth between the two, so run
-the tool close to the server.
+the tool close to the server. Every run ends by saying how much came down.
 
 An index can offer a wheel's metadata as a small file of its own beside the wheel
 (PEP 658). Artifactory does so only where an administrator has turned it on. pip
 reads that file first when it resolves, and stops if it cannot be had. So where
 the index offers one, `artiwarm` asks for it in full once the wheel is cached, as
-pip would. It takes Artifactory's answer as enough and does not look for that file
-in the cache. If Artifactory does not serve it, the run says for how many files,
-and the wheels count as cached all the same.
+pip would. That is a few kilobytes, and whether a `HEAD` request would do for
+these files has not been seen. It takes Artifactory's answer as enough and does
+not look for that file in the cache. If Artifactory does not serve it, the run
+says for how many files, and the wheels count as cached all the same.
 
 ## What gets planned
 
@@ -163,7 +173,7 @@ at it.
 | `limits.gib_per_run` | 50 | Stop a run after this much newly cached data |
 | `limits.files_per_run` | 5000 | Stop a run after this many fetched files |
 | `limits.minutes_per_run` | 0 | Stop a run after this long; 0 is no limit |
-| `limits.max_file_gib` | 0 | Leave out larger files; 0 is no limit |
+| `limits.max_file_gib` | 0 | Leave out larger files, where the index gives sizes; 0 is no limit |
 | `limits.downloads` | 4 | Files that Artifactory fetches at the same time |
 | `limits.lookups` | 12 | Index and metadata requests at the same time |
 | `limits.recheck_days` | 14 | How long a file recorded as cached goes unchecked |
@@ -208,15 +218,22 @@ records it again.
 
 - The tests run against an Artifactory that is simulated in memory, and against a
   plain server on the same machine for what each request does on the wire. They
-  do not run against a real Artifactory. What a real one does with each method is
-  exactly what `probe` reports, so run it first and read its table.
+  do not run against a real Artifactory. That a `HEAD` request is enough was seen
+  on one real server. What yours does with each method is what `probe` reports.
 - The account needs what `pip install` needs: to read the repository and to make
   it cache new files, which Artifactory calls the Deploy/Cache permission. It also
   has to see the cache repository, which ordinary read access covers.
 - A file that a policy refuses (HTTP 403, as curation or Xray do) is recorded as
   failed and retried later. Nothing gets around it.
-- Artifactory's index pages carry no file sizes. `plan` then shows the size as
-  unknown, and a run asks Artifactory for each size before it fetches.
+- Artifactory's HTML index pages carry no file sizes. `plan` then shows the size
+  as unknown, and a run learns each size from the answer to the `HEAD` request
+  that also makes Artifactory fetch the file. So `gib_per_run` stops such a run
+  once the limit is passed, not before, and `max_file_gib` cannot keep a file
+  out: the run says how many files over the limit it asked for. Both limits hold
+  where the index gives sizes. According to JFrog that takes the Simple JSON
+  Format, which an administrator can turn on from Artifactory 7.132. They also
+  hold where a `HEAD` request was seen to fetch nothing, since the tool then asks
+  for the size first.
 - The plan holds what installing each package needs today. A project of yours that
   pins an older version of a dependency is only covered through its own
   requirements file.

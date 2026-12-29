@@ -6,7 +6,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Final
@@ -21,13 +21,18 @@ from artiwarm.state import Skip, State
 
 log = logging.getLogger(__name__)
 
-# An untested method is tried on files in this size range only. A smaller file
-# can be complete in the socket buffers before a closed connection is noticed,
-# which proves nothing, and a larger one makes a failed test a long wait.
+# What a file can tell about a method depends on its size. A file under the
+# first bound can be complete in the socket buffers before a closed connection
+# is noticed, so finding it cached proves nothing for a method that stops
+# early. A file over the second may still be on its way when the wait for it
+# ends, so missing it proves nothing either, and makes a failed try a long one.
 TRIAL_MIN_BYTES: Final = MIB
 TRIAL_MAX_BYTES: Final = 8 * MIB
-TRIAL_FAILURES: Final = 2
-DEMOTE_AFTER: Final = 3
+RULED_OUT_AFTER: Final = 3
+# A method that has worked on this server and then fails is left out for this
+# long and no longer: the server was most likely slow or busy for a while, and
+# dropping the method for good would mean downloading every file from then on.
+BENCH_SECONDS: Final = 600.0
 ABORT_AFTER: Final = 25
 UNVERIFIED_LIMIT: Final = 3
 PROBE_LOOKUPS: Final = 300
@@ -59,56 +64,115 @@ def settle_seconds(method: Method, size: int, ceiling: float) -> float:
 
 
 class Methods:
-    """Which fetch methods work on this Artifactory, learned from checked outcomes.
+    """Which fetch methods to use on this Artifactory.
+
+    A HEAD request comes first for every file: a real Artifactory was seen to
+    fetch and keep wheels and source distributions after one. The methods
+    between that and a full download are used once they have been seen to
+    work, and are tried out for it where a HEAD request was not enough.
 
     A method counts as working once a file it was used on is found in the
-    cache. It counts as not working when that fails while a costlier method
-    then succeeds on the same file, so a file that nothing can fetch says
-    nothing about the methods.
+    cache. It counts as failing when a few files in a row do not show up
+    after it and a costlier method then gets them cached, so a file that
+    nothing can fetch says nothing about the methods. A method that fails
+    without ever having worked here is ruled out. One that has worked here
+    is only left out for a while.
     """
 
     def __init__(
-        self, verdicts: Mapping[Method, bool], forced: Method | None = None
+        self,
+        verdicts: Mapping[Method, bool],
+        forced: Method | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Start from what earlier runs learned.
 
         Args:
-            verdicts: Methods already known to work or not to work.
+            verdicts: Methods already seen to work or not to work.
             forced: The only method to use, if the configuration names one.
+            clock: Tells the time in seconds; tests replace it.
         """
         self._verdicts = dict(verdicts)
         self._forced = forced
+        self._clock = clock
         self._strikes: dict[Method, int] = {}
+        self._benched_until: dict[Method, float] = {}
+
+    def relies_on(self, method: Method) -> bool:
+        """Say whether a method is used on files of every size right now."""
+        if self._forced is not None:
+            return method is self._forced
+        if method is Method.STREAM:
+            return True
+        if self._benched(method):
+            return False
+        # A HEAD request is taken to work until it is seen not to.
+        return self._verdicts.get(method, method is Method.HEAD)
+
+    def _benched(self, method: Method) -> bool:
+        return self._clock() < self._benched_until.get(method, 0.0)
+
+    def proven(self, method: Method) -> bool:
+        """Say whether a method has been seen to work on this server."""
+        return self._verdicts.get(method) is True
+
+    @property
+    def head_is_free(self) -> bool:
+        """Whether a HEAD request was seen to fetch nothing on this server.
+
+        Then one may ask for the size of a file that the index gives none for.
+        """
+        return self._verdicts.get(Method.HEAD) is False
 
     def candidates(self, size: int) -> tuple[Method, ...]:
-        """Return the methods to try on a file of this size, cheapest first."""
-        if self._forced is not None:
-            return (self._forced,)
-        trial = TRIAL_MIN_BYTES <= size <= TRIAL_MAX_BYTES
-        chosen: list[Method] = []
-        for method in Method:
-            verdict = self._verdicts.get(method)
-            if method is Method.STREAM or verdict or (verdict is None and trial):
-                chosen.append(method)
-        return tuple(chosen)
+        """Return the methods to try on a file, cheapest first.
 
-    def record(self, method: Method, *, worked: bool) -> bool | None:
-        """Take in a checked outcome.
+        Args:
+            size: The file's size, or 0 as long as nobody has told it.
+        """
+        trial = self._forced is None and TRIAL_MIN_BYTES <= size <= TRIAL_MAX_BYTES
+        return tuple(
+            method
+            for method in Method
+            if self.relies_on(method) or (trial and method not in self._verdicts)
+        )
+
+    def record(self, method: Method, size: int, *, worked: bool) -> bool | None:
+        """Take in what a look into the cache showed after a request.
+
+        Args:
+            method: How the file was asked for.
+            size: The file's size.
+            worked: Whether that put the file into the cache. If not, a
+                costlier method did.
 
         Returns:
-            The method's verdict if this outcome changed it, otherwise None.
+            True if the method is now known to work and was not before, False
+            if it is left out from now on and was not before, otherwise None.
+            Whether leaving it out is for good is what ``proven`` tells.
         """
         if method is Method.STREAM or self._forced is not None:
             return None
-        before = self._verdicts.get(method)
+        known = self._verdicts.get(method)
         if worked:
             self._strikes[method] = 0
+            self._benched_until.pop(method, None)
             self._verdicts[method] = True
-            return None if before else True
-        strikes = self._strikes[method] = self._strikes.get(method, 0) + 1
-        if strikes < (TRIAL_FAILURES if before is None else DEMOTE_AFTER):
+            return None if known else True
+        left_out = known is False or self._benched(method)
+        if left_out or size > TRIAL_MAX_BYTES:
+            # Either this is a file that was on its way before the method was
+            # left out, or one so big that it may only have been slow.
             return None
-        self._verdicts[method] = False
+        self._strikes[method] = self._strikes.get(method, 0) + 1
+        if self._strikes[method] < RULED_OUT_AFTER:
+            return None
+        self._strikes[method] = 0
+        if known:
+            self._benched_until[method] = self._clock() + BENCH_SECONDS
+        else:
+            self._verdicts[method] = False
         return False
 
 
@@ -125,6 +189,7 @@ class Totals:
     failed: int = 0
     not_due: int = 0
     too_large: int = 0
+    oversized: int = 0
     deferred: int = 0
     metadata_missing: int = 0
     stop_reason: str = ""
@@ -221,22 +286,20 @@ class Warmer:
             await self._accept(item, cached, by_tool=False)
             return
         size = item.size
-        if not size:
-            # The index gave no size. A HEAD costs nothing and tells us.
+        if not size and self.methods.head_is_free:
+            # The index gave no size, and asking for it fetches nothing here.
             size = (await self.art.fetch(Method.HEAD, item.key, item.url)).size
         if not self._claim(size):
             return
-        cached = None
-        try:
-            cached, attempt = await self._fetch(item, size)
-        finally:
-            # A file that did not make it gives its room back. One that did
-            # keeps it, at the size it turned out to have.
-            self._claimed += (cached.size if cached is not None else 0) - size
+        cached, attempt = await self._fetch(item, size)
         if cached is not None:
             await self._accept(item, cached, by_tool=True)
         else:
             await self._fail(item, self._explain(attempt))
+
+    def _too_large(self, size: int) -> bool:
+        cap = self.cfg.limits.max_file_gib
+        return bool(cap) and size > cap * GIB
 
     def _claim(self, size: int) -> bool:
         """Take room in this run's allowance, or say that the file must wait.
@@ -244,9 +307,12 @@ class Warmer:
         What is claimed covers the files being fetched and the files that this
         run has cached, so files that are fetched side by side cannot each
         count on the room that the other one is about to use.
+
+        Args:
+            size: The file's size, or 0 if only the request for it will tell.
         """
         limits = self.cfg.limits
-        if limits.max_file_gib and size > limits.max_file_gib * GIB:
+        if self._too_large(size):
             self.totals.too_large += 1
             return False
         # A file bigger than the whole allowance is still taken when the run
@@ -263,47 +329,132 @@ class Warmer:
         return True
 
     async def _fetch(self, item: Item, size: int) -> tuple[Cached | None, Attempt]:
-        """Try the methods in turn until the file is in the cache."""
-        failed: list[Method] = []
+        """Ask for a file in one way after another until it is in the cache.
+
+        Args:
+            item: The file.
+            size: Its size, for which room is claimed, or 0 if the index gave
+                none. Then the first answer tells it, and it is claimed late.
+
+        Returns:
+            The file as the cache holds it, or None, and the last answer.
+        """
         attempt = Attempt(error="no way to fetch it was tried")
-        for method in self.methods.candidates(size):
-            attempt = await self.art.fetch(method, item.key, item.url)
-            self.totals.transferred += attempt.received
-            patience = 0.0
-            if attempt.ok:
-                ceiling = self.cfg.artifactory.warm_timeout_seconds
-                patience = settle_seconds(method, size, ceiling)
-            # Look even after an error: a proxy that cuts a long request off
-            # does not stop Artifactory from finishing the download.
-            cached = await self.art.wait_cached(item.key, patience)
-            if cached is not None:
-                await self._learn(method, worked=True)
-                for earlier in failed:
-                    await self._learn(earlier, worked=False)
-                return cached, attempt
-            failed.append(method)
+        tried: list[Method] = []
+        missed: list[Method] = []
+        cached = None
+        try:
+            while (method := self._untried(size, tried)) is not None:
+                tried.append(method)
+                attempt = await self.art.fetch(method, item.key, item.url)
+                self.totals.transferred += attempt.received
+                if not size and attempt.size:
+                    size = attempt.size
+                    self._claimed += size
+                    if self._too_large(size):
+                        self.totals.oversized += 1
+                patience = self._patience(method, size, attempt)
+                cached = await self.art.wait_cached(item.key, patience)
+                if cached is not None:
+                    await self._learn(method, cached.size, worked=True)
+                    for earlier in missed:
+                        await self._learn(earlier, cached.size, worked=False)
+                    return cached, attempt
+                if attempt.definite:
+                    # A request that a busy server turned away for now says
+                    # nothing about what the method does when it is served.
+                    missed.append(method)
+                if self._too_large(size):
+                    # Only the answer told the size. Artifactory may be at the
+                    # file anyway, but nothing more is asked for it.
+                    return None, Attempt(error=self._over_the_cap(size))
+        finally:
+            # A file that did not make it gives its room back. One that did
+            # keeps it, at the size it turned out to have.
+            self._claimed += (cached.size if cached is not None else 0) - size
         if attempt.ok:
-            self._unverified += 1
-            seen_any = self.totals.warmed + self.totals.already_cached
-            if self._unverified >= UNVERIFIED_LIMIT and not seen_any:
-                msg = (
-                    "downloads succeed, but no file shows up in "
-                    f"{self.cfg.artifactory.cache_repo}; artifactory.cache_repo "
-                    "must name the cache of the remote repository that fetches "
-                    "from PyPI"
-                )
-                raise ArtifactoryError(msg)
+            self._count_unseen(tried[-1])
         return None, attempt
 
-    async def _learn(self, method: Method, *, worked: bool) -> None:
-        verdict = self.methods.record(method, worked=worked)
+    def _untried(self, size: int, tried: Sequence[Method]) -> Method | None:
+        """Return the next method for a file, or None when none is left.
+
+        The size may have come with the last answer, and it is the size that
+        decides which methods may be tried out on a file.
+        """
+        candidates = self.methods.candidates(size)
+        return next((method for method in candidates if method not in tried), None)
+
+    def _patience(self, method: Method, size: int, attempt: Attempt) -> float:
+        """Return how long to look for a file in the cache after a request."""
+        if not attempt.ok:
+            # One look all the same: a proxy that cuts a long request off does
+            # not stop Artifactory from finishing the download.
+            return 0.0
+        ceiling = self.cfg.artifactory.warm_timeout_seconds
+        return settle_seconds(method, size, ceiling)
+
+    def _over_the_cap(self, size: int) -> str:
+        return (
+            f"{human(size)} is more than max_file_gib allows; only the request "
+            "for it told its size, and it was not asked for again"
+        )
+
+    def _count_unseen(self, method: Method) -> None:
+        """Count a file that Artifactory was asked for with success, in vain.
+
+        Raises:
+            ArtifactoryError: This run has seen nothing else, so it looks for
+                the cache in the wrong place, or asks in a way that is not
+                enough here.
+        """
+        self._unverified += 1
+        seen_any = self.totals.warmed + self.totals.already_cached
+        if self._unverified < UNVERIFIED_LIMIT or seen_any:
+            return
+        cache = self.cfg.artifactory.cache_repo
+        names_cache = (
+            "artifactory.cache_repo must name the cache of the remote repository "
+            "that fetches from PyPI"
+        )
+        if method is Method.STREAM:
+            msg = f"downloads succeed, but no file shows up in {cache}; {names_cache}"
+        else:
+            msg = (
+                f"Artifactory answers {LABELS[method]} with success, but no file "
+                f"shows up in {cache}; either artifactory.method = {method} is "
+                f"not enough to make this server fetch a file, or {names_cache}"
+            )
+        raise ArtifactoryError(msg)
+
+    async def _learn(self, method: Method, size: int, *, worked: bool) -> None:
+        proven = self.methods.proven(method)
+        relied_on = self.methods.relies_on(method)
+        verdict = self.methods.record(method, size, worked=worked)
         if verdict is None:
             return
-        await self.state.set_method_verdict(method, works=verdict)
+        label = LABELS[method]
         if verdict:
-            log.info("Artifactory caches a file after %s.", LABELS[method])
+            await self.state.set_method_verdict(method, works=True)
+            log.info("Artifactory caches a file after %s.", label)
+        elif proven:
+            log.warning(
+                "Artifactory did not cache %d files in a row after %s, which it "
+                "has done before. It is left out for the next %g minutes.",
+                RULED_OUT_AFTER,
+                label,
+                BENCH_SECONDS / 60,
+            )
         else:
-            log.info("Artifactory does not cache a file after %s.", LABELS[method])
+            await self.state.set_method_verdict(method, works=False)
+            # Every file went through a method that was relied on, so losing
+            # it costs something. One that was being tried out is no loss.
+            log.log(
+                logging.WARNING if relied_on else logging.INFO,
+                "Artifactory does not cache a file after %s. It is left out from "
+                "now on; artiwarm probe tests it afresh.",
+                label,
+            )
 
     def _explain(self, attempt: Attempt) -> str:
         if attempt.status == httpx.codes.FORBIDDEN:
