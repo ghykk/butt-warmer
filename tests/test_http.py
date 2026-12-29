@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import ssl
-from collections.abc import AsyncGenerator
+import sys
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,6 +14,11 @@ import truststore
 
 from artiwarm import __version__
 from artiwarm.http import Http, credentials, new_client, tls_context
+
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
 
 URL = "https://server.test/thing"
 
@@ -125,18 +131,83 @@ async def test_headers_are_sent_along() -> None:
     assert server.requests[0].headers["User-Agent"] == f"artiwarm/{__version__}"
 
 
-async def test_a_stream_is_sent_once_whatever_the_answer() -> None:
+async def test_a_stream_is_tried_again_until_there_is_an_answer_to_read() -> None:
+    server = Server(503, 0, 429)
+    async with (
+        server.http() as http,
+        http.stream("GET", URL, headers={"Range": "bytes=0-0"}) as response,
+    ):
+        assert response.status_code == 200
+        assert await response.aread() == b"body"
+    assert server.delays == [1.0, 2.0, 4.0]
+    assert len(server.requests) == 4
+    for request in server.requests:
+        assert request.url == URL
+        assert request.headers["Range"] == "bytes=0-0"
+
+
+async def test_a_stream_that_stays_refused_yields_the_last_answer() -> None:
+    server = Server(503, 503, 503)
+    async with server.http(retries=2) as http, http.stream("GET", URL) as response:
+        assert response.status_code == 503
+    assert len(server.requests) == 3
+
+
+async def test_one_stream_can_ask_for_fewer_retries() -> None:
     server = Server(503)
     async with (
         server.http() as http,
-        http.stream(
-            "GET", URL, headers={"Range": "bytes=0-0"}, params={"mark": "1"}
-        ) as response,
+        http.stream("GET", URL, retries=0) as response,
     ):
         assert response.status_code == 503
     assert len(server.requests) == 1
-    assert server.requests[0].url == f"{URL}?mark=1"
-    assert server.requests[0].headers["Range"] == "bytes=0-0"
+    assert server.delays == []
+
+
+async def test_a_stream_whose_connection_stays_lost_is_an_error() -> None:
+    server = Server(0, 0, 0)
+    async with server.http(retries=2) as http:
+        with pytest.raises(httpx.ConnectError):
+            async with http.stream("GET", URL):
+                pytest.fail("there is no answer to hand over")
+    assert len(server.requests) == 3
+
+
+async def test_a_failure_that_does_not_pass_is_not_streamed_again() -> None:
+    server = Server(404)
+    async with server.http() as http, http.stream("GET", URL) as response:
+        assert response.status_code == 404
+    assert len(server.requests) == 1
+
+
+async def test_a_refused_stream_is_closed_before_the_next_try() -> None:
+    events: list[str] = []
+
+    class Body(httpx.AsyncByteStream):
+        @override
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"body"
+
+        @override
+        async def aclose(self) -> None:
+            events.append("closed")
+
+    def handle(_: httpx.Request) -> httpx.Response:
+        events.append("sent")
+        return httpx.Response(503 if len(events) == 1 else 200, stream=Body())
+
+    async def sleep(_: float) -> None:
+        events.append("waited")
+
+    http = Http(new_client(transport=httpx.MockTransport(handle)), sleep=sleep)
+    try:
+        async with http.stream("GET", URL) as response:
+            assert events == ["sent", "closed", "waited", "sent"]
+            assert response.status_code == 200
+        # Leaving the block closes what it was given, read or not.
+        assert events == ["sent", "closed", "waited", "sent", "closed"]
+    finally:
+        await http.aclose()
 
 
 async def _authorization(*redirects: str) -> list[str | None]:

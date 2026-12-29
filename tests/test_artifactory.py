@@ -234,6 +234,19 @@ async def test_a_lost_connection_is_reported_not_raised(
     assert str(attempt) == "ConnectError"
 
 
+async def test_a_fetch_is_tried_again_once_after_a_passing_failure(
+    fake: FakeArtifactory, art: Artifactory, clock: Clock
+) -> None:
+    file = fake.add(WHEEL)
+    fake.broken.add(file.key)
+    for method in (Method.HEAD, Method.RANGE, Method.ABORT, Method.STREAM):
+        fake.requests.clear()
+        attempt = await art.fetch(method, file.key, file.url)
+        assert attempt == Attempt(502)
+        assert len(fake.requests) == 2
+    assert clock.waits == [1.0] * 4
+
+
 async def test_a_head_answer_without_a_length_gives_no_size(
     fake: FakeArtifactory, art: Artifactory
 ) -> None:

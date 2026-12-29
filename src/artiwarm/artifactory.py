@@ -27,6 +27,9 @@ SYNC_MARK_BYTES: Final = MIB
 FIRST_POLL_SECONDS: Final = 0.25
 LONGEST_POLL_SECONDS: Final = 10.0
 IDENTITY: Final = {"Accept-Encoding": "identity"}
+# A request that makes Artifactory fetch a file may take as long as the fetch
+# does, so it is tried again once and no more.
+FETCH_RETRIES: Final = 1
 # A file's address comes from an index page, which may hold anything, so an
 # address that cannot be a URL fails that file like a lost connection does.
 _REQUEST_FAILED: Final = (httpx.HTTPError, httpx.InvalidURL)
@@ -225,7 +228,7 @@ class Artifactory:
             url: The address of the metadata file.
         """
         try:
-            response = await self.http.request("GET", url, retries=1)
+            response = await self.http.request("GET", url, retries=FETCH_RETRIES)
         except _REQUEST_FAILED as error:
             return Attempt(error=type(error).__name__)
         return Attempt(response.status_code, len(response.content))
@@ -246,7 +249,7 @@ class Artifactory:
     async def _head(self, url: str) -> Attempt:
         patience = self.cfg.warm_timeout_seconds
         response = await self.http.request(
-            "HEAD", url, retries=1, read_timeout=patience
+            "HEAD", url, retries=FETCH_RETRIES, read_timeout=patience
         )
         return Attempt(response.status_code, size=_stated_size(response))
 
@@ -264,7 +267,11 @@ class Artifactory:
         """
         headers = {**IDENTITY, "Range": "bytes=0-0"} if first_byte_only else IDENTITY
         async with self.http.stream(
-            "GET", url, headers=headers, read_timeout=self.cfg.warm_timeout_seconds
+            "GET",
+            url,
+            headers=headers,
+            retries=FETCH_RETRIES,
+            read_timeout=self.cfg.warm_timeout_seconds,
         ) as response:
             partial = response.status_code == httpx.codes.PARTIAL_CONTENT
             received = 0
@@ -280,14 +287,14 @@ class Artifactory:
         mark per MiB keeps the connection busy, so that a proxy in front does
         not cut a long download off as idle.
         """
-        params = {"content": "progress", "mark": str(SYNC_MARK_BYTES)}
+        query = f"content=progress&mark={SYNC_MARK_BYTES}"
         patience = self.cfg.warm_timeout_seconds
         attempt = Attempt()
         for layout in LAYOUTS if self.layout is None else (self.layout,):
             path = quote(layout + key)
-            url = f"{self.cfg.url}/api/download/{self.cfg.repo}/{path}"
+            url = f"{self.cfg.url}/api/download/{self.cfg.repo}/{path}?{query}"
             async with self.http.stream(
-                "GET", url, params=params, read_timeout=patience
+                "GET", url, retries=FETCH_RETRIES, read_timeout=patience
             ) as response:
                 received = 0
                 if response.is_success:

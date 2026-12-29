@@ -140,23 +140,14 @@ class Http:
         Raises:
             httpx.HTTPError: The transport still failed on the last try.
         """
-        last = self._retries if retries is None else retries
-        read = READ_TIMEOUT if read_timeout is None else read_timeout
-        for attempt in range(last):
-            delay = min(MAX_BACKOFF, 2.0**attempt)
-            try:
-                response = await self._client.request(
-                    method, url, headers=headers, timeout=_timeout(read)
-                )
-            except httpx.TransportError:
-                await self._sleep(delay)
-                continue
-            if response.status_code not in RETRY_STATUS:
-                return response
-            await self._sleep(_retry_after(response) or delay)
-        return await self._client.request(
-            method, url, headers=headers, timeout=_timeout(read)
-        )
+        timeout = _timeout(READ_TIMEOUT if read_timeout is None else read_timeout)
+
+        async def send() -> httpx.Response:
+            return await self._client.request(
+                method, url, headers=headers, timeout=timeout
+            )
+
+        return await self._persist(send, retries)
 
     @asynccontextmanager
     async def stream(
@@ -165,28 +156,70 @@ class Http:
         url: str,
         *,
         headers: Mapping[str, str] | None = None,
-        params: Mapping[str, str] | None = None,
+        retries: int | None = None,
         read_timeout: float | None = None,
     ) -> AsyncGenerator[httpx.Response]:
-        """Send a request once and yield the response with its body unread.
+        """Send a request and yield the response with its body unread.
 
+        The request is tried again as in ``request``, until an answer is
+        there to read. From then on the caller decides: nothing is tried
+        again once the block has the response, however reading it goes.
         Leaving the block closes the connection, read or not.
 
         Args:
             method: The HTTP method.
             url: The absolute URL.
             headers: Extra request headers.
-            params: Query parameters.
+            retries: How often to try again, if not the client's default.
             read_timeout: Seconds to wait for more data, if not the default.
 
         Raises:
-            httpx.HTTPError: The transport failed.
+            httpx.HTTPError: The transport still failed on the last try, or
+                failed while the block was reading.
         """
-        read = READ_TIMEOUT if read_timeout is None else read_timeout
-        async with self._client.stream(
-            method, url, headers=headers, params=params, timeout=_timeout(read)
-        ) as response:
+        timeout = _timeout(READ_TIMEOUT if read_timeout is None else read_timeout)
+
+        async def send() -> httpx.Response:
+            request = self._client.build_request(
+                method, url, headers=headers, timeout=timeout
+            )
+            return await self._client.send(request, stream=True)
+
+        response = await self._persist(send, retries)
+        try:
             yield response
+        finally:
+            await response.aclose()
+
+    async def _persist(
+        self, send: Callable[[], Awaitable[httpx.Response]], retries: int | None
+    ) -> httpx.Response:
+        """Send until an answer comes that is not a passing failure.
+
+        Args:
+            send: Sends the request anew and returns the response.
+            retries: How often to try again, if not the client's default.
+
+        Returns:
+            The first response whose status does not usually pass, or
+            whatever the last try brought.
+
+        Raises:
+            httpx.HTTPError: The transport still failed on the last try.
+        """
+        for attempt in range(self._retries if retries is None else retries):
+            delay = min(MAX_BACKOFF, 2.0**attempt)
+            try:
+                response = await send()
+            except httpx.TransportError:
+                await self._sleep(delay)
+                continue
+            if response.status_code not in RETRY_STATUS:
+                return response
+            # A response that is still open holds its connection.
+            await response.aclose()
+            await self._sleep(_retry_after(response) or delay)
+        return await send()
 
 
 def _retry_after(response: httpx.Response) -> float | None:
