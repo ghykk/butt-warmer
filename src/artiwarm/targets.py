@@ -61,9 +61,13 @@ _MANYLINUX_ARCHS: Final = frozenset(
         "loongarch64",
     }
 )
-# What Docker, macOS and Windows call three architectures. No Linux machine
-# calls itself so and no Linux wheel is tagged with these names, so a target
-# under one would only get pure wheels.
+# A 32-bit Python on a 64-bit ARM kernel calls its machine armv8l. Wheels are
+# built for armv7l, and packaging lists the tags of both there, those of
+# armv8l first.
+_ALSO_INSTALLS: Final = {"armv8l": ("armv8l", "armv7l")}
+# What Docker, macOS and Windows call three architectures, in lower case. No
+# Linux machine calls itself so and no Linux wheel is tagged with these names,
+# so a target under one would only get pure wheels.
 _LINUX_ARCH_ELSEWHERE: Final = {
     "arm64": "aarch64",
     "amd64": "x86_64",
@@ -167,11 +171,13 @@ class Target:
             "windows-amd64" or "macos-14-arm64". The platform tag of a wheel
             means the same machine: "manylinux_2_28_x86_64", "win_amd64". The
             architecture of a Linux platform is written as Linux wheels write
-            it: "aarch64" and "x86_64", not "arm64" and "amd64". On one that
-            manylinux is not defined for, such as "armv6l", the wheels that
-            install are those with the tag of the machine itself
-            ("linux_armv6l"), those with a musllinux tag on a musl platform,
-            and pure ones.
+            it, in lower case: "aarch64" and "x86_64", not "arm64", "amd64" or
+            "X86_64". On one that manylinux is not defined for, such as
+            "armv6l", the wheels that install are those with the tag of the
+            machine itself ("linux_armv6l"), those with a musllinux tag on a
+            musl platform, and pure ones. On "armv8l", a 32-bit Python on a
+            64-bit ARM kernel, the wheels of "armv7l" install as well, as
+            they do with pip.
         interpreters: The patch releases to plan for, the preferred one first.
             A target without a patch number covers its newest and its first
             release, because a marker may tell them apart.
@@ -261,11 +267,13 @@ def _platform(name: str) -> tuple[list[str], dict[str, str]]:
         )
     if match := _MUSL.fullmatch(name):
         arch = _linux_arch(match["arch"], written)
+        archs = _ALSO_INSTALLS.get(arch, (arch,))
         musllinux = [
-            f"musllinux_1_{minor}_{arch}"
+            f"musllinux_1_{minor}_{each}"
+            for each in archs
             for minor in range(int(match["minor"]), -1, -1)
         ]
-        return [f"linux_{arch}", *musllinux], _environment(
+        return [*(f"linux_{each}" for each in archs), *musllinux], _environment(
             "posix", "linux", "Linux", arch
         )
     if match := _MACOS.fullmatch(name):
@@ -291,11 +299,15 @@ def _linux_arch(arch: str, written: str) -> str:
     machine itself are built for, such as armv6l.
 
     Raises:
-        TargetError: The architecture is written as another system calls it.
-            No Linux wheel has that name in a tag, so nothing but pure wheels
-            would install on the target.
+        TargetError: The architecture is written as another system calls it,
+            or not in lower case. No Linux machine reports such a name and no
+            manylinux tag is listed for it, so the target would miss wheels
+            of the machine that is meant, and the requirements whose marker
+            asks for the ``platform_machine`` of that machine.
     """
-    if known := _LINUX_ARCH_ELSEWHERE.get(arch):
+    lower = arch.lower()
+    known = _LINUX_ARCH_ELSEWHERE.get(lower, lower)
+    if known != arch:
         msg = (
             f"unknown platform {written!r}; "
             f"Linux wheels call the architecture {known}, not {arch}"
@@ -308,16 +320,21 @@ def _manylinux(arch: str, glibc_minor: int) -> list[str]:
     """List the tags of a glibc 2.x machine, as packaging orders them.
 
     The tag of the machine itself comes first. The manylinux tags follow on
-    the architectures that manylinux is defined for.
+    the architectures that manylinux is defined for. Where the wheels of a
+    second architecture install as well, each list holds those of the
+    machine's own first, and manylinux counts for both if it is defined for
+    either.
     """
-    platforms = [f"linux_{arch}"]
-    if arch not in _MANYLINUX_ARCHS:
+    archs = _ALSO_INSTALLS.get(arch, (arch,))
+    platforms = [f"linux_{each}" for each in archs]
+    if _MANYLINUX_ARCHS.isdisjoint(archs):
         return platforms
-    oldest = _OLDEST_GLIBC_X86 if arch in _X86 else _OLDEST_GLIBC
-    for minor in range(glibc_minor, oldest - 1, -1):
-        platforms.append(f"manylinux_2_{minor}_{arch}")
-        if legacy := _LEGACY_MANYLINUX.get(minor):
-            platforms.append(f"{legacy}_{arch}")
+    oldest = _OLDEST_GLIBC if _X86.isdisjoint(archs) else _OLDEST_GLIBC_X86
+    for each in archs:
+        for minor in range(glibc_minor, oldest - 1, -1):
+            platforms.append(f"manylinux_2_{minor}_{each}")
+            if legacy := _LEGACY_MANYLINUX.get(minor):
+                platforms.append(f"{legacy}_{each}")
     return platforms
 
 
