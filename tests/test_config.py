@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: 2026 warm butts
 # SPDX-License-Identifier: MPL-2.0
 
+import json
 from pathlib import Path
+from typing import Final
 
 import pytest
 
@@ -27,6 +29,9 @@ pythons = ["3.12"]
 platforms = ["linux-x86_64-glibc2.34"]
 """
 MINIMAL = ARTIFACTORY + TIER + 'projects = ["requests"]\n'
+# The settings that hold an address. Paths are added to all but the last.
+BASES: Final = ("artifactory.url", "pypi.url", "pypi.files_url")
+ADDRESSES: Final = (*BASES, "top_packages")
 
 
 def write(folder: Path, text: str = MINIMAL) -> Path:
@@ -37,6 +42,27 @@ def write(folder: Path, text: str = MINIMAL) -> Path:
 
 def load(folder: Path, text: str = MINIMAL, top: tuple[str, ...] = ()) -> Config:
     return read(write(folder, text)).complete(top)
+
+
+def addressed(setting: str, address: str) -> str:
+    """Return a configuration in which one setting holds an address."""
+    written = json.dumps(address)  # escapes what a TOML string cannot hold as it is
+    match setting:
+        case "artifactory.url":
+            return MINIMAL.replace('"https://artifactory.test/artifactory/"', written)
+        case "top_packages":
+            return f"top_packages = {written}\n{MINIMAL}"
+        case _:
+            return f"{MINIMAL}[pypi]\n{setting.removeprefix('pypi.')} = {written}\n"
+
+
+def problem_with(folder: Path, setting: str, address: str) -> str:
+    """Return what the tool says about an address that it refuses."""
+    with pytest.raises(ConfigError) as error:
+        read(write(folder, addressed(setting, address)))
+    said = str(error.value)
+    assert f"artiwarm.toml: {setting}: Value error, " in said
+    return said.partition("Value error, ")[2]
 
 
 def test_a_minimal_file_gets_the_defaults(tmp_path: Path) -> None:
@@ -178,10 +204,6 @@ def test_a_file_in_another_encoding_is_reported(tmp_path: Path) -> None:
         (MINIMAL + "[limits]\nfiles_per_run = -1", "limits.files_per_run: Input"),
         (MINIMAL + "[limits]\nspeed = 1", "limits.speed: Extra inputs are not"),
         (MINIMAL + '[pypi]\nfallback = "maybe"', "pypi.fallback: Input should be"),
-        (
-            MINIMAL.replace("https://", "ftp://"),
-            "artifactory.url: Value error, must start with https:// or http://",
-        ),
         (TIER + '[artifactory]\nurl = "https://x.test"', "artifactory.repo: Field"),
         (MINIMAL.replace("pypi-remote", ""), "artifactory.repo: String should have"),
         (
@@ -197,6 +219,130 @@ def test_a_wrong_setting_is_named(tmp_path: Path, text: str, problem: str) -> No
     with pytest.raises(ConfigError) as error:
         read(write(tmp_path, text))
     assert problem in str(error.value)
+
+
+@pytest.mark.parametrize("setting", BASES)
+@pytest.mark.parametrize(
+    "address",
+    [
+        "ftp://mirror.test/pypi",
+        "HTTPS://mirror.test/pypi",
+        "mirror.test/pypi",
+        "//mirror.test/pypi",
+        "",
+    ],
+)
+def test_an_address_starts_with_http_or_https(
+    tmp_path: Path, setting: str, address: str
+) -> None:
+    said = problem_with(tmp_path, setting, address)
+    assert said == "must start with https:// or http://"
+
+
+@pytest.mark.parametrize("setting", ADDRESSES)
+@pytest.mark.parametrize(
+    ("address", "problem"),
+    [
+        ("https://mirror.test:notaport/pypi", "must be a URL ("),
+        ("https://mirror.test:80:80/pypi", "must be a URL ("),
+        ("https://mirror.test/pypi\t", "must be a URL ("),
+        ("https://mirror\n.test/pypi", "must be a URL ("),
+        ("https://mirror\x00.test/pypi", "must be a URL ("),
+        ("https://[::1/pypi", "must be a URL ("),
+        ("https://[zz]/pypi", "must be a URL ("),
+        ("https://mirror.test\u200b/pypi", "must be a URL ("),
+        ("https://xn--zz/pypi", "must be a URL ("),
+        ("https://", "must name a server"),
+        ("https:///pypi", "must name a server"),
+        ("https://:8443/pypi", "must name a server"),
+        ("https://mirror.test:0/pypi", "must have a port from 1 to 65535, not 0"),
+        (
+            "https://mirror.test:65536/pypi",
+            "must have a port from 1 to 65535, not 65536",
+        ),
+        ("https://mirror.test:-1/pypi", "must have a port from 1 to 65535, not -1"),
+    ],
+)
+def test_an_address_that_no_request_can_be_sent_to_is_refused(
+    tmp_path: Path, setting: str, address: str, problem: str
+) -> None:
+    said = problem_with(tmp_path, setting, address)
+    assert said.startswith(problem)
+    # One line, whatever the address holds.
+    assert said.isprintable()
+
+
+@pytest.mark.parametrize("setting", BASES)
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://mirror.test/pypi?repo=1",
+        "https://mirror.test/pypi?",
+        "https://mirror.test/pypi#files",
+        "https://mirror.test?repo=1",
+    ],
+)
+def test_an_address_that_a_path_cannot_follow_is_refused(
+    tmp_path: Path, setting: str, address: str
+) -> None:
+    said = problem_with(tmp_path, setting, address)
+    assert said == "must end with its path, without a ? or # part"
+
+
+@pytest.mark.parametrize("login", ["r3ader:s3cret", "r3ader", ":s3cret", "r3ader:"])
+def test_a_login_in_the_address_of_artifactory_is_refused_and_not_repeated(
+    tmp_path: Path, login: str
+) -> None:
+    address = f"https://{login}@artifactory.test/artifactory"
+    said = problem_with(tmp_path, "artifactory.url", address)
+    assert said.startswith("must not hold a login; give that in the environment, ")
+    for variable in ("ARTIFACTORY_TOKEN", "ARTIFACTORY_USER", "ARTIFACTORY_PASSWORD"):
+        assert variable in said
+    assert "r3ader" not in said
+    assert "s3cret" not in said
+
+
+@pytest.mark.parametrize("setting", BASES)
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://artifactory/artifactory",
+        "https://10.0.0.7:8443/artifactory",
+        "https://[fd00::7]:8443/artifactory",
+        "https://artifactory.test:443/artifactory",
+        "https://artifactory.test:65535",
+        "https://Artifactory.Test/Artifactory",
+        "https://art_factory.test/artifactory",
+        "https://b\u00fccher.test/artifactory",
+        "https://artifactory.test/a%20b/artifactory",
+    ],
+)
+def test_an_address_is_kept_as_written_without_its_last_slash(
+    tmp_path: Path, setting: str, address: str
+) -> None:
+    cfg = load(tmp_path, addressed(setting, f"{address}/"))
+    kept = {
+        "artifactory.url": cfg.artifactory.url,
+        "pypi.url": cfg.pypi.url,
+        "pypi.files_url": cfg.pypi.files_url,
+    }
+    assert kept[setting] == address
+
+
+@pytest.mark.parametrize("setting", ["pypi.url", "pypi.files_url"])
+def test_a_mirror_of_pypi_may_take_its_login_in_the_address(
+    tmp_path: Path, setting: str
+) -> None:
+    # There is no other place for it, and pip writes it the same way.
+    address = "https://r3ader:s3cret@mirror.test/pypi"
+    cfg = load(tmp_path, addressed(setting, address))
+    assert address in (cfg.pypi.url, cfg.pypi.files_url)
+
+
+def test_the_address_of_the_list_may_end_with_more_than_a_path(tmp_path: Path) -> None:
+    address = "https://lists.test/top.json?raw=1#rows"
+    draft = read(write(tmp_path, addressed("top_packages", address)))
+    assert draft.document.top_packages == address
 
 
 @pytest.mark.parametrize(
