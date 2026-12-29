@@ -242,7 +242,7 @@ async def status(path: Path) -> int:
     else:
         out.print("No fetch method has been tested yet.")
 
-    table = Table("Tier", "Projects", "Cached", "Size", "Failed")
+    table = Table("Tier", "Projects", "Cached", "Size", "By this tool", "Failed")
     for column in table.columns[1:]:
         column.justify = "right"
     for row in tiers:
@@ -251,6 +251,7 @@ async def status(path: Path) -> int:
             str(row.projects),
             str(row.cached),
             human(row.cached_bytes),
+            str(row.by_tool),
             str(row.failed),
         )
     out.print(table)

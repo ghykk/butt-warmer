@@ -41,6 +41,7 @@ dev = [
 lint = ["ruff>=0.17.8"]
 repo = ["reuse>=6.3.0", "zizmor>=1.33.1"]
 test = [
+    "certifi>=2026.11.20",
     "coverage>=7.18.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

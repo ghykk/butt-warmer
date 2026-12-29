@@ -45,10 +45,16 @@ def credentials() -> httpx.Auth | Callable[[httpx.Request], httpx.Request] | Non
 
 
 def tls_context(ca_bundle: Path | None) -> ssl.SSLContext:
-    """Trust the operating system's certificate store, or one given bundle."""
+    """Trust the operating system's certificate store, and a bundle if given.
+
+    Raises:
+        OSError: The bundle cannot be read, or holds no certificate
+            (``ssl.SSLError`` is an ``OSError`` too).
+    """
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if ca_bundle is not None:
-        return ssl.create_default_context(cafile=ca_bundle)
-    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=ca_bundle)
+    return context
 
 
 def new_client(
@@ -62,7 +68,7 @@ def new_client(
 
     Args:
         auth: Credentials, sent to the first host of a request only.
-        ca_bundle: A certificate file to trust instead of the system store.
+        ca_bundle: Certificates to trust on top of the system store.
         connections: Most connections open at once.
         transport: A replacement for the network, for tests.
     """

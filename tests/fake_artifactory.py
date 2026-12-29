@@ -1,0 +1,261 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
+"""An Artifactory with one PyPI remote repository, kept in memory.
+
+It answers the requests that the tool sends, and caches a file only for the
+kinds of request named in ``caching``, so that a test can stand in for a
+server that needs a full download as well as for one where a HEAD is enough.
+"""
+
+import hashlib
+import sys
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from typing import Final
+
+import httpx
+
+from artiwarm.config import Method
+from artiwarm.plan import Item
+
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
+
+HOST: Final = "artifactory.test"
+URL: Final = f"https://{HOST}/artifactory"
+REPO: Final = "pypi-remote"
+CACHE: Final = f"{REPO}-cache"
+TOP_PACKAGES_URL: Final = "https://lists.test/top.json"
+CHUNK: Final = 64 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class Upstream:
+    """A file that PyPI has."""
+
+    key: str
+    content: bytes
+
+    @property
+    def filename(self) -> str:
+        """The file name, which ends the key."""
+        return self.key.rpartition("/")[2]
+
+    @property
+    def size(self) -> int:
+        """The number of bytes."""
+        return len(self.content)
+
+    @property
+    def sha256(self) -> str:
+        """The digest that PyPI publishes for the file."""
+        return hashlib.sha256(self.content).hexdigest()
+
+    @property
+    def url(self) -> str:
+        """Where Artifactory's index says the file is."""
+        return f"{URL}/api/pypi/{REPO}/packages/packages/{self.key}"
+
+    def item(
+        self, *, tier: str = "base", size: int | None = None, sha256: str | None = None
+    ) -> Item:
+        """Return the file as the planner would hand it to the warmer.
+
+        Args:
+            tier: The tier that asks for the file.
+            size: The size the index gives, if not the real one; 0 is none.
+            sha256: The digest the index gives, if not the real one.
+        """
+        name, version = self.filename.removesuffix(".tar.gz").split("-")[:2]
+        return Item(
+            key=self.key,
+            url=self.url,
+            project=name.lower().replace("_", "-"),
+            version=version,
+            filename=self.filename,
+            size=self.size if size is None else size,
+            sha256=self.sha256 if sha256 is None else sha256,
+            tier=tier,
+        )
+
+
+class _Body(httpx.AsyncByteStream):
+    """A response body that reports how the client took it."""
+
+    def __init__(self, content: bytes, on_close: Callable[[Method], None]) -> None:
+        self._content = content
+        self._on_close = on_close
+        self._taken = Method.ABORT
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for start in range(0, len(self._content), CHUNK):
+            yield self._content[start : start + CHUNK]
+        self._taken = Method.STREAM
+
+    @override
+    async def aclose(self) -> None:
+        self._on_close(self._taken)
+
+
+@dataclass(slots=True)
+class FakeArtifactory:
+    """The server. Change the fields to change how it behaves."""
+
+    caching: set[Method] = field(default_factory=lambda: {Method.STREAM})
+    """The kinds of request after which the file is in the cache."""
+    layout: str = "packages/"
+    """Where a file sits in the repository, in front of its key."""
+    storage_status: int = 200
+    """What the storage API answers, if not what it found."""
+    cache_status: int = 200
+    """What a request for a path in the cache repository answers, likewise."""
+    sync_status: int = 400
+    """What the sync download API answers when it is not in ``caching``."""
+    ranges: bool = True
+    """Whether a range request is answered with part of the file."""
+    token: str = ""
+    """The token that every request has to carry, if any."""
+    settle_lookups: int = 0
+    """How many lookups miss a file that has just been cached."""
+    top_packages: list[str] | None = None
+    """The most-downloaded projects, served at ``TOP_PACKAGES_URL``."""
+    upstream: dict[str, Upstream] = field(default_factory=dict[str, Upstream])
+    blocked: set[str] = field(default_factory=set[str])
+    """Keys of files that a policy refuses with 403."""
+    broken: set[str] = field(default_factory=set[str])
+    """Keys of files whose download fails with 502."""
+    cached: dict[str, bytes] = field(default_factory=dict[str, bytes])
+    requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
+    _unsettled: dict[str, int] = field(default_factory=dict[str, int])
+
+    def add(self, filename: str, content: bytes = b"wheel") -> Upstream:
+        """Put a file on PyPI and return it."""
+        digest = hashlib.blake2b(filename.encode(), digest_size=32).hexdigest()
+        key = f"{digest[:2]}/{digest[2:4]}/{digest[4:]}/{filename}"
+        file = self.upstream[key] = Upstream(key, content)
+        return file
+
+    def store(self, file: Upstream, content: bytes | None = None) -> None:
+        """Put a file in the cache, as if somebody had installed it.
+
+        Args:
+            file: The file.
+            content: What the cache holds, if not what PyPI has.
+        """
+        path = self.layout + file.key
+        self.cached[path] = file.content if content is None else content
+        self._unsettled[path] = self.settle_lookups
+
+    def holds(self, file: Upstream) -> bool:
+        """Say whether the cache has the file."""
+        return self.layout + file.key in self.cached
+
+    def sent(self, method: str, part: str) -> list[httpx.Request]:
+        """Return the requests of one method whose URL contains a text."""
+        return [
+            request
+            for request in self.requests
+            if request.method == method and part in str(request.url)
+        ]
+
+    def transport(self) -> httpx.MockTransport:
+        """Return what a client needs to talk to this server."""
+        return httpx.MockTransport(self._handle)
+
+    async def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if str(request.url) == TOP_PACKAGES_URL and self.top_packages is not None:
+            rows = [{"project": name} for name in self.top_packages]
+            return httpx.Response(200, json={"rows": rows})
+        if request.url.host != HOST:
+            msg = f"no route to {request.url.host}"
+            raise httpx.ConnectError(msg, request=request)
+        if (
+            self.token
+            and request.headers.get("Authorization") != f"Bearer {self.token}"
+        ):
+            return httpx.Response(401)
+        path = request.url.path.removeprefix("/artifactory/")
+        routes = {
+            f"api/pypi/{REPO}/packages/packages/": self._file,
+            f"api/download/{REPO}/": self._sync,
+            f"api/storage/{CACHE}/": self._storage,
+            f"{CACHE}/": self._cache,
+        }
+        for prefix, route in routes.items():
+            if path.startswith(prefix):
+                return route(request, path.removeprefix(prefix))
+        return httpx.Response(404)
+
+    def _file(self, request: httpx.Request, key: str) -> httpx.Response:
+        file = self.upstream.get(key)
+        if file is None:
+            return httpx.Response(404)
+        if key in self.blocked:
+            return httpx.Response(403)
+        if key in self.broken:
+            return httpx.Response(502)
+        length = {"Content-Length": str(file.size)}
+        if request.method == "HEAD":
+            self._fetched(file, Method.HEAD)
+            return httpx.Response(200, headers=length)
+        if "Range" in request.headers and self.ranges:
+            self._fetched(file, Method.RANGE)
+            headers = {"Content-Range": f"bytes 0-0/{file.size}"}
+            return httpx.Response(206, headers=headers, content=file.content[:1])
+
+        def closed(taken: Method) -> None:
+            self._fetched(file, taken)
+
+        return httpx.Response(200, headers=length, stream=_Body(file.content, closed))
+
+    def _sync(self, request: httpx.Request, path: str) -> httpx.Response:
+        if Method.SYNC not in self.caching:
+            return httpx.Response(self.sync_status)
+        file = self.upstream.get(path.removeprefix(self.layout))
+        if file is None or not path.startswith(self.layout):
+            return httpx.Response(404)
+        self.store(file)
+        marks = file.size // int(request.url.params["mark"]) + 1
+        return httpx.Response(200, text="." * marks + f"\nCompleted: {file.size} bytes")
+
+    def _storage(self, _: httpx.Request, path: str) -> httpx.Response:
+        if self.storage_status != httpx.codes.OK:
+            return httpx.Response(self.storage_status)
+        content = self._lookup(path)
+        if content is None:
+            return httpx.Response(404, json={"errors": [{"status": 404}]})
+        # Artifactory gives the size as a string.
+        info = {
+            "repo": CACHE,
+            "path": f"/{path}",
+            "size": str(len(content)),
+            "checksums": {"sha256": hashlib.sha256(content).hexdigest()},
+        }
+        return httpx.Response(200, json=info)
+
+    def _cache(self, _: httpx.Request, path: str) -> httpx.Response:
+        if self.cache_status != httpx.codes.OK:
+            return httpx.Response(self.cache_status)
+        content = self._lookup(path)
+        if content is None:
+            return httpx.Response(404)
+        headers = {
+            "Content-Length": str(len(content)),
+            "X-Checksum-Sha256": hashlib.sha256(content).hexdigest(),
+        }
+        return httpx.Response(200, headers=headers)
+
+    def _fetched(self, file: Upstream, method: Method) -> None:
+        if method in self.caching:
+            self.store(file)
+
+    def _lookup(self, path: str) -> bytes | None:
+        if self._unsettled.get(path, 0) > 0:
+            self._unsettled[path] -= 1
+            return None
+        return self.cached.get(path)
