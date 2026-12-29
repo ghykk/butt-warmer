@@ -116,11 +116,14 @@ class _Planned:
         patch_sensitive: Whether another patch release of the same Python
             could get other files.
         builds: The build environments that were worked out on the way.
+        conflicts: How many of the releases that were planned have no
+            consistent set of versions there.
     """
 
     pins: tuple[Candidate, ...] = ()
     patch_sensitive: bool = False
     builds: tuple[_Build, ...] = ()
+    conflicts: int = 0
 
 
 class Planner:
@@ -214,6 +217,7 @@ class Planner:
         """Plan one install on one target, for each patch release that matters."""
         pins: list[Candidate] = []
         builds: list[_Build] = []
+        conflicts = 0
         wanted = False
         sensitive = self._patch_decides(install.requirements, target)
         for interpreter in target.interpreters:
@@ -223,12 +227,16 @@ class Planner:
             planned = await self._newest_releases(install, tier, selector, roots)
             pins += planned.pins
             builds += planned.builds
+            conflicts = max(conflicts, planned.conflicts)
             sensitive = sensitive or planned.patch_sensitive
             if not sensitive:
                 break  # every patch release of this Python gets the same files
-        # What cannot be had is only known once every patch release was tried.
+        # What cannot be had is only known once every patch release was tried,
+        # and what does not fit together is said once for all of them.
         if wanted and not pins:
             self._note(NOT_INSTALLABLE, install.name, target)
+        for _ in range(conflicts):
+            self._note(NO_SOLUTION, install.name, target)
         self._judge_builds(builds, target)
         return [(pin, pin.file) for pin in pins]
 
@@ -245,17 +253,17 @@ class Planner:
         """
         if not roots:
             return _Planned()
-        preferred = selector.interpreter is selector.target.interpreters[0]
         pins: list[Candidate] = []
         builds: list[_Build] = []
+        conflicts = 0
         sensitive = False
         for _ in range(install.latest):
             resolution = await resolve(roots, selector, self._catalog)
             sensitive = sensitive or resolution.patch_sensitive
             if not resolution.pins:
                 break
-            if preferred and not resolution.consistent:
-                self._note(NO_SOLUTION, install.name, selector.target)
+            if not resolution.consistent:
+                conflicts += 1
             found = [*resolution.pins]
             if tier.sdist is SdistPolicy.ALWAYS:
                 found += _sdists_beside_wheels(resolution.pins, selector)
@@ -267,7 +275,7 @@ class Planner:
             # Next the release before this one, as an install of its own.
             newest = resolution.pins[0].version
             roots = tuple(replace(need, below=newest) for need in roots)
-        return _Planned(tuple(pins), sensitive, tuple(builds))
+        return _Planned(tuple(pins), sensitive, tuple(builds), conflicts)
 
     async def _build_requirements(
         self, pins: Sequence[Candidate], selector: Selector

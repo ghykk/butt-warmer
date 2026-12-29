@@ -1202,6 +1202,41 @@ async def test_requirements_that_do_not_fit_together_are_counted_once_per_target
     assert planner.stats == {NO_SOLUTION: 2}
 
 
+@pytest.mark.parametrize("python", ["3.12", "3.12.0"])
+async def test_requirements_of_the_first_patch_releases_that_do_not_fit_are_counted(
+    pypi: FakePyPI, planner: Planner, python: str
+) -> None:
+    # The newest patch release, which is planned for first, needs none of them.
+    app = pypi.add_wheel("app", "1.0", requires=["lib>=2"])
+    tool = pypi.add_wheel("tool", "1.0", requires=["lib<2"])
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    early = 'python_full_version < "3.12.5"'
+    tier = make_tier(
+        files={"requirements.txt": [f"app; {early}", f"tool; {early}"]},
+        pythons=(python,),
+    )
+    assert await files(planner, tier) == [
+        app.filename,
+        tool.filename,
+        new_lib.filename,
+        old_lib.filename,
+    ]
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_each_release_whose_requirements_do_not_fit_together_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    for version in ("1.0", "2.0", "3.0"):
+        pypi.add_wheel("app", version, requires=["lib>=2", "tool"])
+    pypi.add_wheel("tool", "1.0", requires=["lib<2"])
+    pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("lib", "2.0")
+    await files(planner, make_tier("app", latest=2))
+    assert planner.stats == {NO_SOLUTION: 2}
+
+
 async def test_the_planner_counts_what_the_catalog_and_the_reader_count(
     pypi: FakePyPI, planners: Planners
 ) -> None:
