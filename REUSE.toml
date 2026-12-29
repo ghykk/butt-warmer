@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
+# Licensing of files that cannot say it themselves. Every other file carries
+# its own SPDX header; "reuse lint" fails for one that does not.
+version = 1
+
+[[annotations]]
+# Written by uv. A header would be dropped the next time the file is generated.
+path = "uv.lock"
+SPDX-FileCopyrightText = "2026 warm butts"
+SPDX-License-Identifier = "MPL-2.0"
