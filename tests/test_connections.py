@@ -27,9 +27,9 @@ SIZE = 32 * MIB
 CHUNK = 64 * 1024
 MARKS = 3
 KEY = "aa/bb/cc/big-1.0-py3-none-any.whl"
-# Nothing here waits this long unless it is broken. Then the test fails
-# instead of hanging.
-PATIENCE = 60.0
+# Nothing here waits this long unless it is broken. Then the test fails,
+# before the limit in pyproject.toml ends the whole run.
+PATIENCE = 30.0
 
 
 @dataclass(slots=True)

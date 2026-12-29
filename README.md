@@ -230,6 +230,7 @@ records it again.
 $ uv sync
 $ uv run ruff check
 $ uv run ruff format --check
+$ uv run deptry src
 $ uv run pyrefly check
 $ uv run coverage run -m pytest
 $ uv run reuse lint

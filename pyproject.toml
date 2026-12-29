@@ -82,6 +82,10 @@ asyncio_default_fixture_loop_scope = "function"
 # Report never-awaited coroutines and slow callbacks; PYTHONDEVMODE does not reach
 # the event loops that pytest-asyncio creates.
 asyncio_debug = true
+# A test that waits for something that never comes ends the run after a minute,
+# with a dump of every thread that shows where, instead of at the job's time limit.
+faulthandler_timeout = 60
+faulthandler_exit_on_timeout = true
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]
