@@ -1,24 +1,183 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "artiwarm"
-version = "0.1.0"
+version = "0.2.0"
 description = "Warm an Artifactory PyPI pull-through cache with a useful, growing subset of PyPI"
 readme = "README.md"
+license = "MPL-2.0"
+license-files = ["LICENSES/*.txt"]
 requires-python = ">=3.11"
-dependencies = ["requests>=2.31", "packaging>=24.0"]
-
-[project.optional-dependencies]
-test = ["pytest>=8"]
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "filelock>=4.7.0",
+    "httpx>=0.29.0",
+    "mousebender>=2025.1",
+    "packaging>=26.4",
+    "pydantic>=2.14.4",
+    "resolvelib>=1.2.1",
+    "rich>=15.0.0",
+    "truststore>=0.10.5",
+    "typer>=0.30.3",
+    "typing-extensions>=4.16.0",
+]
 
 [project.scripts]
-artiwarm = "artiwarm.cli:main"
+artiwarm = "artiwarm.cli:app"
+
+[dependency-groups]
+# "uv sync" installs dev, which is everything. CI installs only the group a job needs.
+dev = [
+    { include-group = "lint" },
+    { include-group = "repo" },
+    { include-group = "test" },
+    { include-group = "types" },
+]
+lint = ["deptry>=0.25.1", "ruff>=0.17.8"]
+# With the extra, reuse also starts where libmagic is missing, as on Windows.
+repo = ["reuse[charset-normalizer]>=6.3.0", "zizmor>=1.33.1"]
+test = [
+    "certifi>=2026.11.20",
+    "coverage>=7.18.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+types = ["pyrefly>=1.5.3"]
+
+[tool.coverage.run]
+branch = true
+source_pkgs = ["artiwarm"]
+# Paths that mean the same on every system.
+relative_files = true
+# Also measure the command when a test starts it as a separate process. Each
+# process then writes a data file of its own, which "coverage report" combines.
+patch = ["subprocess"]
+
+[tool.coverage.paths]
+# CI tests the installed wheel. Report its files as the sources they came from.
+source = ["src/artiwarm", "*/site-packages/artiwarm"]
+
+[tool.coverage.report]
+# Of the lines and branches, over all test jobs together.
+fail_under = 90
+show_missing = true
+skip_covered = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/artiwarm"]
 
-[tool.pytest.ini_options]
-pythonpath = ["src"]
+[tool.pytest]
+minversion = "9.0"
 testpaths = ["tests"]
+strict = true
+filterwarnings = ["error"]
+asyncio_mode = "auto"
+# Unset, pytest-asyncio warns at startup, which filterwarnings turns into an error.
+asyncio_default_fixture_loop_scope = "function"
+# Report never-awaited coroutines and slow callbacks; PYTHONDEVMODE does not reach
+# the event loops that pytest-asyncio creates.
+asyncio_debug = true
+# A test that waits for something that never comes ends the run after a minute,
+# with a dump of every thread that shows where, instead of at the job's time limit.
+faulthandler_timeout = 60
+faulthandler_exit_on_timeout = true
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+# Pyrefly takes src as the only place imports start from. The tests are a package
+# at the top of the repository, which is where pytest imports them from. src stays
+# first, or the package would also be known as src.artiwarm.
+search-path = ["src", "."]
+# Pyrefly does not read project.requires-python. Without this it checks against
+# whatever interpreter is in the environment. CI also checks the newest version.
+python-version = "3.11"
+preset = "strict"
+# Warnings fail the check like errors do.
+min-severity = "warn"
+# "# type: ignore" does nothing. "# pyrefly: ignore" suppresses with or without
+# a [kind], and "# pyrefly: ignore-errors" does so for a whole file. CI allows
+# only "# pyrefly: ignore[kind]". When that suppresses nothing, it is an error.
+enabled-ignores = ["pyrefly"]
+
+[tool.pyrefly.errors]
+# On top of the strict preset: kinds Pyrefly leaves off by default.
+# A value whose type was lost must not pass silently.
+no-any-return = "error"
+unannotated-return = "error"
+unknown-argument-type = "error"
+unknown-attribute-access = "error"
+unknown-attribute-type = "error"
+unknown-base-class = "error"
+unknown-from-error = "error"
+unknown-return-type = "error"
+unknown-variable-type = "error"
+untyped-class-decorator = "error"
+untyped-function-decorator = "error"
+untyped-namedtuple = "error"
+# Imports.
+implicit-reexport = "error"
+missing-source = "error"
+# Code that cannot run, or cannot do what it says.
+incompatible-comparison = "error"
+invalid-cast = "error"
+invalid-format-spec = "error"
+not-required-key-access = "error"
+string-as-iterable = "error"
+unreachable = "error"
+# A forgotten reveal_type() prints at run time. By default it is only a note.
+reveal-type = "error"
+# Classes.
+empty-body = "error"
+implicit-abstract-class = "error"
+implicitly-defined-attribute = "error"
+invalid-abstract-method = "error"
+uninitialized-instance-variable = "error"
+unsupported-dynamic-base = "error"
+
+[tool.ruff]
+# The Python version comes from project.requires-python, the line length is the
+# default of 88, and the Ruff version comes from uv.lock. This lower bound only
+# stops an older Ruff, started by other means, from applying a different rule set.
+required-version = ">=0.17.8"
+
+[tool.ruff.lint]
+# Every stable rule. A rule is switched off only with a reason, here or on the line.
+select = ["ALL"]
+ignore = [
+    "COM812", # The formatter decides on trailing commas, and its output breaks this rule.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "D1",      # A test's name says what it tests.
+    "PLR2004", # Expected values are written out.
+    "S101",    # pytest tests are assert statements.
+    "SLF001",  # Tests may look at private state.
+]
+
+[tool.ruff.lint.flake8-copyright]
+# CPY001 demands the REUSE header that "reuse lint" checks for in every file.
+# Like REUSE, it leaves empty files alone. The header may have the empty comment
+# line that "reuse annotate" puts between its two lines, and Windows line ends.
+min-file-size = 1
+# reuse would read the expression itself as a copyright notice of this file.
+# REUSE-IgnoreStart
+notice-rgx = "SPDX-FileCopyrightText: \\d{4} .+\\n(#\\r?\\n)?# SPDX-License-Identifier: MPL-2\\.0\\r?\\n"
+# REUSE-IgnoreEnd
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "Python 3.11 and newer do not need it. Write the annotation directly."
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.uv]
+# uv 0.12.21 and older rewrite uv.lock in an older format without saying so.
+# Do not raise this past the uv that Dependabot runs (uv/Dockerfile in
+# dependabot/dependabot-core): Dependabot obeys it and stops updating uv.lock.
+required-version = ">=0.13.0"

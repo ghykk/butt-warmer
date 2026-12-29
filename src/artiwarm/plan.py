@@ -1,33 +1,59 @@
-"""Decide which files a tier needs, most important first."""
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
 
-from __future__ import annotations
+"""The plan: every file that installing a tier's packages would download.
 
-import logging
-import threading
-from collections import Counter, OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from email.parser import BytesParser
-from itertools import islice
-from typing import Iterator
-from urllib.parse import quote
+A tier names packages and targets. For each package on each target the planner
+works out what ``pip install`` of that package fetches there: the package, its
+dependencies and theirs, in versions that fit together, and for whatever is
+installed from source also what building it needs. The requirements of a
+requirements file are planned as one environment.
+"""
 
-import requests
-from packaging.requirements import InvalidRequirement, Requirement
+import asyncio
+from collections import Counter, deque
+from collections.abc import AsyncGenerator, Iterator, Sequence
+from dataclasses import dataclass, replace
+from typing import Final
+
+from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
-from packaging.version import Version
 
-from .artifactory import Artifactory, Http
-from .config import Config, Tier
-from .index import ACCEPT, DistFile, Releases, parse
-from .state import State
-from .targets import Target
+from artiwarm.artifactory import Artifactory
+from artiwarm.catalog import Catalog, note
+from artiwarm.config import Config, SdistPolicy, Tier
+from artiwarm.http import Http
+from artiwarm.index import DistFile
+from artiwarm.metadata import DEFAULT_BUILD_REQUIRES
+from artiwarm.resolve import Candidate, Need, Selector, resolve, run_all
+from artiwarm.state import State
+from artiwarm.targets import Interpreter, Target
 
-log = logging.getLogger("artiwarm")
+NO_SOLUTION: Final = (
+    "installs without a consistent set of versions (newest of each planned)"
+)
+NOT_INSTALLABLE: Final = "packages without any file for one of the targets"
 
 
 @dataclass(frozen=True, slots=True)
 class Item:
+    """One file to cache.
+
+    Attributes:
+        key: The file's identity, the same for every index it is listed in.
+        url: Where Artifactory serves the file.
+        project: The normalized project name.
+        version: The release the file belongs to.
+        filename: The file name.
+        size: The size in bytes, or 0 when the index does not tell.
+        sha256: The digest the index gives, or "".
+        tier: The name of the tier that asked for the file first.
+        metadata_url: Where Artifactory serves the file's metadata on its own
+            (PEP 658), or "" when its index does not offer that. pip and uv
+            fetch it instead of the file when they resolve, and fail if it
+            cannot be had.
+    """
+
     key: str
     url: str
     project: str
@@ -36,218 +62,240 @@ class Item:
     size: int
     sha256: str
     tier: str
+    metadata_url: str = ""
 
 
 @dataclass(frozen=True, slots=True)
-class Pick:
-    version: Version
-    files: tuple[DistFile, ...]
+class _Install:
+    """Requirements that are installed into one environment together.
 
-
-class _IndexCache:
-    """Recently used indexes, limited by how many files they list in total."""
-
-    def __init__(self, max_files: int) -> None:
-        self._d: OrderedDict[str, Releases] = OrderedDict()
-        self._max, self._held, self._lock = max_files, 0, threading.Lock()
-
-    def get(self, project: str) -> Releases | None:
-        with self._lock:
-            if project in self._d:
-                self._d.move_to_end(project)
-                return self._d[project]
-        return None
-
-    def put(self, project: str, releases: Releases) -> None:
-        with self._lock:
-            if project in self._d:
-                self._held -= self._d.pop(project).count + 1
-            self._d[project] = releases
-            self._held += releases.count + 1
-            while self._held > self._max and len(self._d) > 1:
-                self._held -= self._d.popitem(last=False)[1].count + 1
-
-
-def select(releases: Releases, req: Requirement, target: Target, latest: int, sdist: str) -> list[Pick]:
-    """The newest `latest` releases allowed by `req` that install on `target`.
-
-    Follows pip: pre-releases only when the requirement names one or nothing
-    else is installable, and yanked files only when pinned with ==.
+    Attributes:
+        name: What log lines call the install.
+        requirements: What is asked for.
+        latest: How many releases to plan, newest first, each as an install
+            of its own. More than one only makes sense for one requirement.
     """
-    spec = req.specifier
-    pinned = any(s.operator in ("==", "===") and "*" not in s.version for s in spec)
-    if spec.prereleases:
-        passes = [lambda v: True]
-    else:
-        passes = [lambda v: not v.is_prerelease, lambda v: v.is_prerelease]
-    picks: list[Pick] = []
-    for wanted in passes:
-        for version in releases.versions:  # newest first, so this usually ends early
-            if not wanted(version) or not spec.contains(version, prereleases=True):
-                continue
-            files = [f for f in releases.files[version]
-                     if (pinned or not f.yanked) and target.python_ok(f.requires_python)]
-            ranked = [(rank, f.filename, f) for f in files
-                      if f.is_wheel and (rank := target.wheel_rank(f.tags)) is not None]
-            sdists = [f for f in files if not f.is_wheel]
-            chosen = [min(ranked)[2]] if ranked else []
-            if sdists and (sdist == "always" or (sdist == "fallback" and not ranked)):
-                chosen.append(max(sdists, key=lambda f: f.filename.endswith(".tar.gz")))
-            if chosen:
-                picks.append(Pick(version, tuple(chosen)))
-                if len(picks) >= latest:
-                    return picks
-        if picks:
-            break
-    return picks
+
+    name: str
+    requirements: tuple[Requirement, ...]
+    latest: int = 1
 
 
 class Planner:
-    def __init__(self, cfg: Config, art: Artifactory, state: State) -> None:
-        self.cfg, self.art, self.state = cfg, art, state
-        self.pypi = Http() if cfg.pypi.fallback else None
-        self.stats: Counter = Counter()
-        self._indexes = _IndexCache(100_000)
-        self._lock = threading.Lock()
-        self._pypi_failures = 0
+    """Works out which files to cache for a tier."""
 
-    # -- index ----------------------------------------------------------------
-    def releases(self, project: str) -> Releases | None:
-        """Parsed index of a project; None when it cannot be had or lists nothing."""
-        if (hit := self._indexes.get(project)) is None:
-            hit = self._fetch_index(project) or Releases({}, [])  # failures are remembered too
-            self._indexes.put(project, hit)
-        return hit or None
+    def __init__(
+        self,
+        cfg: Config,
+        art: Artifactory,
+        state: State,
+        pypi: Http | None = None,
+        *,
+        read_files: bool = False,
+    ) -> None:
+        """Set up a planner.
 
-    def _fetch_index(self, project: str):
+        Args:
+            cfg: The configuration.
+            art: The Artifactory repository that is being warmed.
+            state: Where dependency metadata is kept between runs.
+            pypi: A client for direct access to PyPI, if that is allowed. It
+                is only read from, to learn what files depend on.
+            read_files: Whether wheels and sdists may be read through
+                Artifactory to learn their dependencies when no other source
+                has them. That makes Artifactory cache them, so a command
+                that must change nothing leaves this off.
+        """
+        self.stats: Counter[str] = Counter()
+        self._art = art
+        self._exclude = cfg.exclude
+        self._ahead = 2 * cfg.limits.lookups
+        self._catalog = Catalog(
+            cfg, art, state, pypi, read_files=read_files, stats=self.stats
+        )
+        self._selectors: dict[tuple[Interpreter, bool], Selector] = {}
+
+    async def aclose(self) -> None:
+        """Stop whatever the planner still has running."""
+        await self._catalog.aclose()
+
+    async def plan(self, tier: Tier) -> AsyncGenerator[Item]:
+        """Yield the files to cache for a tier, each once, in the tier's order.
+
+        Several installs are worked on at once, ahead of the one whose files
+        are being yielded.
+
+        Raises:
+            ArtifactoryError: Artifactory rejected the credentials, or serves
+                no index page at all.
+        """
+        installs = _installs(tier)
+        running: deque[asyncio.Task[list[tuple[Candidate, DistFile]]]] = deque()
+        seen: set[str] = set()
         try:
-            r = self.art.get_index(project)
-            if r.status_code == 200:
-                return parse(r.content, r.headers.get("Content-Type", ""), r.url)
-            problem = f"Artifactory answered {r.status_code}"
-            if r.status_code == 404 or not self.pypi:
-                self._count("index unavailable", f"{project}: {problem}")
-                return None
-        except requests.RequestException as e:
-            problem = type(e).__name__
-            if not self.pypi:
-                self._count("index unavailable", f"{project}: {problem}")
-                return None
-        # Artifactory is having trouble with this index; PyPI lists the same files.
-        try:
-            r = self.pypi.request("GET", f"{self.cfg.pypi.url}/{project}/", headers={"Accept": ACCEPT}, retries=1)
-            if r.status_code == 200:
-                self._count("index read from PyPI instead of Artifactory", f"{project}: {problem}")
-                return parse(r.content, r.headers.get("Content-Type", ""), r.url)
-        except requests.RequestException:
-            pass
-        self._count("index unavailable", f"{project}: {problem}, and PyPI did not help")
-        return None
+            while True:
+                while len(running) < self._ahead:
+                    install = next(installs, None)
+                    if install is None:
+                        break
+                    work = self._everywhere(install, tier)
+                    running.append(asyncio.ensure_future(work))
+                if not running:
+                    return
+                chosen = await running[0]
+                running.popleft()
+                for pin, file in chosen:
+                    if file.key not in seen:
+                        seen.add(file.key)
+                        yield self._item(pin, file, tier)
+        finally:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
 
-    # -- dependency metadata ----------------------------------------------------
-    def requires(self, project: str, pick: Pick) -> list[Requirement]:
-        version = str(pick.version)
-        raw = self.state.requires(project, version)
-        if raw is None:
-            wheel = next((f for f in pick.files if f.is_wheel), None)
-            raw = self._fetch_requires(wheel) if wheel else None
-            if raw is None:
-                self._count("releases whose dependencies could not be read", f"{project} {version}", logging.DEBUG)
-                return []
-            self.state.set_requires(project, version, raw)
-        out = []
-        for line in raw:
-            try:
-                out.append(Requirement(line))
-            except InvalidRequirement:
-                pass
-        return out
+    async def _everywhere(
+        self, install: _Install, tier: Tier
+    ) -> list[tuple[Candidate, DistFile]]:
+        """Plan one install on every target of the tier."""
+        per_target = await run_all(
+            self._on_target(install, tier, target) for target in tier.targets
+        )
+        return [chosen for found in per_target for chosen in found]
 
-    def _fetch_requires(self, wheel: DistFile) -> list[str] | None:
-        """Read Requires-Dist from the wheel's separate metadata file (PEP 658)."""
-        sources = []
-        if wheel.has_metadata:
-            sources.append((self.art.http, wheel.url + ".metadata"))
-        if self.pypi and self._pypi_failures < 3:
-            sources.append((self.pypi, f"{self.cfg.pypi.files_url}/{quote(wheel.key)}.metadata"))
-        for http, url in sources:
-            try:
-                r = http.request("GET", url, retries=1)
-            except requests.RequestException:
-                if http is self.pypi:
-                    with self._lock:
-                        self._pypi_failures += 1
-                        gave_up = self._pypi_failures == 3
-                    if gave_up:
-                        log.warning("PyPI is not reachable from here, so for the rest of this run dependencies "
-                                    "are only followed where Artifactory serves wheel metadata.")
-                continue
-            if http is self.pypi:
-                self._pypi_failures = 0
-            if r.status_code == 200:
-                return BytesParser().parsebytes(r.content, headersonly=True).get_all("Requires-Dist") or []
-        return None
+    async def _on_target(
+        self, install: _Install, tier: Tier, target: Target
+    ) -> list[tuple[Candidate, DistFile]]:
+        """Plan one install on one target, for each patch release that matters."""
+        pins: list[Candidate] = []
+        for interpreter in target.interpreters:
+            preferred = interpreter is target.interpreters[0]
+            selector = self._selector(target, interpreter, tier.sdist)
+            roots = self._needs(install.requirements, interpreter)
+            sensitive = False
+            for release in range(install.latest):
+                if not roots:
+                    break
+                resolution = await resolve(roots, selector, self._catalog)
+                sensitive = sensitive or resolution.patch_sensitive
+                if not resolution.pins:
+                    if preferred and release == 0:
+                        self._note(NOT_INSTALLABLE, install, target)
+                    break
+                if preferred and not resolution.consistent:
+                    self._note(NO_SOLUTION, install, target)
+                found = [*resolution.pins]
+                if tier.sdist is SdistPolicy.ALWAYS:
+                    found += _sdists_beside_wheels(resolution.pins, selector)
+                pins += found
+                pins += await self._build_requirements(found, selector, frozenset())
+                # Next the release before this one, as an install of its own.
+                newest = resolution.pins[0].version
+                roots = tuple(replace(need, below=newest) for need in roots)
+            if not sensitive:
+                break  # every patch release of this Python gets the same files
+        return [(pin, pin.file) for pin in pins]
 
-    # -- planning -----------------------------------------------------------------
-    def plan(self, tier: Tier) -> Iterator[Item]:
-        """Yield the tier's files: each seed in order, followed by its dependencies."""
-        seen_files: set[str] = set()
-        seen_reqs: set[tuple] = set()
-        seeds = iter(tier.seeds)
-        with ThreadPoolExecutor(self.cfg.limits.lookups, thread_name_prefix="plan") as pool:
-            while chunk := list(islice(seeds, 2 * self.cfg.limits.lookups)):
-                # Network reads for a chunk happen in parallel; the ordering work
-                # below then finds almost everything already in memory.
-                list(pool.map(lambda r: self._prefetch(tier, r), chunk))
-                for seed in chunk:
-                    yield from self._expand(tier, seed, seen_files, seen_reqs)
+    async def _build_requirements(
+        self, pins: Sequence[Candidate], selector: Selector, building: frozenset[str]
+    ) -> list[Candidate]:
+        """Plan what building the sdists among some pins needs.
 
-    def _prefetch(self, tier: Tier, req: Requirement) -> None:
-        project = canonicalize_name(req.name)
-        if project in self.cfg.exclude or not (releases := self.releases(project)):
-            return
-        if not tier.dependencies:
-            return
-        extras, wanted = frozenset(req.extras), set()
-        for target in tier.targets:
-            for pick in select(releases, req, target, tier.latest, tier.sdist):
-                for dep in self.requires(project, pick):
-                    if target.marker_ok(dep.marker, extras):
-                        wanted.add(canonicalize_name(dep.name))
-        for dep_project in wanted - self.cfg.exclude:
-            self.releases(dep_project)  # direct dependencies are needed next; have them ready
+        pip builds each sdist in an environment of its own that holds nothing
+        but the build requirements, so each set is resolved by itself.
 
-    def _expand(self, tier: Tier, seed: Requirement, seen_files: set, seen_reqs: set) -> Iterator[Item]:
-        queue = deque((seed, target, tier.latest) for target in tier.targets if target.marker_ok(seed.marker, frozenset()))
-        while queue:
-            req, target, latest = queue.popleft()
-            project = canonicalize_name(req.name)
-            extras = frozenset(req.extras)
-            mark = (project, str(req.specifier), extras, target, latest)
-            if mark in seen_reqs or project in self.cfg.exclude:
-                continue
-            seen_reqs.add(mark)
-            if not (releases := self.releases(project)):
-                continue
-            picks = select(releases, req, target, latest, tier.sdist)
-            if not picks:
-                self._count("requirements with no installable file", f"{req} on {target}", level=logging.DEBUG)
-            for pick in picks:
-                for f in pick.files:
-                    if f.key not in seen_files:
-                        seen_files.add(f.key)
-                        yield Item(f.key, self._download_url(f), project, str(pick.version),
-                                   f.filename, f.size, f.sha256, tier.name)
-                if tier.dependencies:
-                    for dep in self.requires(project, pick):
-                        if target.marker_ok(dep.marker, extras):
-                            queue.append((dep, target, 1))
+        Args:
+            pins: What is going to be installed.
+            selector: The interpreter and platform the build runs on.
+            building: The sdists whose build led here, which are not built again.
+        """
+        sdists = [
+            pin
+            for pin in pins
+            if not pin.file.is_wheel and pin.file.filename not in building
+        ]
+        found = await run_all(
+            self._build_environment(sdist, selector, building) for sdist in sdists
+        )
+        return [pin for environment in found for pin in environment]
 
-    def _download_url(self, f: DistFile) -> str:
-        return f.url if f.url.startswith(self.art.cfg.url) else self.art.file_url(f.key)
+    async def _build_environment(
+        self, sdist: Candidate, selector: Selector, building: frozenset[str]
+    ) -> list[Candidate]:
+        dependencies = await self._catalog.dependencies(sdist)
+        requirements = (
+            DEFAULT_BUILD_REQUIRES
+            if dependencies is None
+            else dependencies.build_requires
+        )
+        roots = self._needs(requirements, selector.interpreter)
+        if not roots:
+            return []
+        resolution = await resolve(roots, selector, self._catalog)
+        inner = await self._build_requirements(
+            resolution.pins, selector, building | {sdist.file.filename}
+        )
+        return [*resolution.pins, *inner]
 
-    def _count(self, what: str, detail: str, level: int = logging.WARNING) -> None:
-        with self._lock:
-            self.stats[what] += 1
-            first = self.stats[what] <= 5
-        log.log(level if first else logging.DEBUG, "%s: %s", what, detail)
+    def _needs(
+        self, requirements: Sequence[Requirement], interpreter: Interpreter
+    ) -> tuple[Need, ...]:
+        """Keep the requirements that apply on an interpreter and can be planned."""
+        return tuple(
+            Need.of(requirement)
+            for requirement in requirements
+            if requirement.url is None
+            and canonicalize_name(requirement.name) not in self._exclude
+            and interpreter.applies(requirement.marker)
+        )
+
+    def _selector(
+        self, target: Target, interpreter: Interpreter, policy: SdistPolicy
+    ) -> Selector:
+        sdists = policy is not SdistPolicy.NEVER
+        selector = self._selectors.get((interpreter, sdists))
+        if selector is None:
+            selector = Selector(
+                target, interpreter, sdists=sdists, exclude=self._exclude
+            )
+            self._selectors[interpreter, sdists] = selector
+        return selector
+
+    def _note(self, what: str, install: _Install, target: Target) -> None:
+        note(self.stats, what, f"{install.name} on {target}")
+
+    def _item(self, pin: Candidate, file: DistFile, tier: Tier) -> Item:
+        # A page that had to be read from PyPI links to PyPI. The file is
+        # still fetched through Artifactory, where its path is the same.
+        own = file.url.startswith(f"{self._art.cfg.url}/")
+        return Item(
+            key=file.key,
+            url=file.url if own else self._art.file_url(file.key),
+            project=pin.project,
+            version=str(pin.version),
+            filename=file.filename,
+            size=file.size,
+            sha256=file.sha256,
+            tier=tier.name,
+            metadata_url=f"{file.url}.metadata" if own and file.has_metadata else "",
+        )
+
+
+def _installs(tier: Tier) -> Iterator[_Install]:
+    """List what a tier installs: requirements files first, then single packages."""
+    for requirement_set in tier.requirement_sets:
+        yield _Install(requirement_set.name, requirement_set.requirements)
+    for seed in tier.seeds:
+        yield _Install(str(seed), (seed,), tier.latest)
+
+
+def _sdists_beside_wheels(
+    pins: Sequence[Candidate], selector: Selector
+) -> list[Candidate]:
+    """Return the sdist of every release that is installed from a wheel."""
+    found: list[Candidate] = []
+    for pin in pins:
+        if pin.file.is_wheel:
+            sdist = selector.sdist(pin.release)
+            if sdist is not None:
+                found.append(replace(pin, file=sdist))
+    return found

@@ -1,0 +1,344 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
+name: CI
+
+on:
+  # No "branches" filter on purpose. A pull request stacked on another one targets
+  # that one's branch, not master, and is checked like any other. Each run tests
+  # the pull request merged into the branch it targets at that moment.
+  pull_request:
+  push:
+    branches: [master]
+  # weekly.yml calls this file every Monday. The event is then "schedule".
+  workflow_call:
+  workflow_dispatch:
+
+# Each job asks for what it needs. Nothing here writes to the repository.
+permissions: {}
+
+# The runs of one pull request share a group, so a new push replaces the run before
+# it. Every other run has a group of its own: nothing waits and nothing is dropped.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: "1"
+  # Use uv's own Python builds, so that "3.14" is the same build on every system.
+  UV_MANAGED_PYTHON: "1"
+
+# The supported Python versions are written out below: in the matrix of "types",
+# in the matrix of "test" and its "include" entries, and, as the newest one, in
+# every job that needs only one.
+#
+# setup-uv installs the newest uv that the pinned action carries a checksum
+# for, so the uv version changes only when the pin does.
+
+jobs:
+  lint:
+    name: Ruff and deptry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: "3.15"
+      - name: Install the project, Ruff and deptry
+        # deptry reads the metadata of the installed dependencies.
+        run: uv sync --locked --no-default-groups --group lint
+      - name: Lint
+        run: uv run --no-sync ruff check --output-format=github
+      - name: Format
+        # Runs even when linting failed, so one run reports both.
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync ruff format --check --output-format=github
+      - name: Imports match the declared dependencies
+        # Pyrefly and the wheel run accept an import of anything that happens
+        # to be installed, such as a dependency of a dependency.
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync deptry --github-output src
+      - name: Type-check suppressions cover one line and name their kind
+        # Pyrefly also honours a bare "# pyrefly: ignore" and a whole-file
+        # "# pyrefly: ignore-errors". Neither Pyrefly nor Ruff reports those.
+        if: ${{ !cancelled() }}
+        run: |
+          if git grep -nE 'pyrefly:[^[:alnum:]]*ignore(-errors|[[:space:]]*($|[^[[:space:]]))' -- '*.py' '*.pyi'; then
+            echo "::error::Suppress one line and name the kind: # pyrefly: ignore[kind]"
+            exit 1
+          elif [ $? -ne 1 ]; then
+            # git grep exits with 1 when nothing matches. Anything else means it did not search.
+            exit 2
+          fi
+
+  types:
+    name: Pyrefly (Python ${{ matrix.python }}, ${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pyrefly follows the sys.version_info and sys.platform branches of the
+        # one version and platform it is given, so each pair can fail on code
+        # the others never look at. Oldest and newest Python, every platform.
+        python: ["3.11", "3.15"]
+        platform: [linux, win32, darwin]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: ${{ matrix.python }}
+      - name: Install the project, the test tools and Pyrefly
+        run: uv sync --locked --no-default-groups --group test --group types
+      - name: Pyrefly knows every setting
+        # It only warns about a key it does not know, and checks without it.
+        run: |
+          if uv run --no-sync pyrefly dump-config 2>&1 >/dev/null | grep WARN; then
+            exit 1
+          fi
+      - name: Type check
+        env:
+          PYTHON: ${{ matrix.python }}
+          PLATFORM: ${{ matrix.platform }}
+          # The six jobs report mostly the same errors, so only the first of them
+          # annotates the pull request. What only another one finds is in its log.
+          FORMAT: ${{ strategy.job-index == 0 && 'full-text-with-github' || 'full-text' }}
+        run: >-
+          uv run --no-sync pyrefly check
+          --python-version "$PYTHON"
+          --python-platform "$PLATFORM"
+          --output-format "$FORMAT"
+
+  test:
+    name: Tests (Python ${{ matrix.python }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          # Windows and macOS differ in the event loop, file locking and the
+          # trust store. They get the oldest and the newest Python.
+          - { os: windows-latest, python: "3.11" }
+          - { os: windows-latest, python: "3.15" }
+          # Intel Macs, because GitHub is short of the Apple silicon ones that
+          # macos-latest asks for: since November 2026 a job can wait 15 minutes
+          # for one and then be cancelled, which fails the whole run. This is the
+          # same macOS on the other processor, and what the tests need is macOS.
+          # Go back to macos-latest when the shortage is over.
+          - { os: macos-26-intel, python: "3.11" }
+          - { os: macos-26-intel, python: "3.15" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: ${{ matrix.python }}
+      - name: Install the built package, not the source tree
+        # A file that is missing from the wheel fails the tests here, as it
+        # would for someone who installed the package.
+        run: uv sync --locked --no-editable --no-default-groups --group test
+      - name: Test
+        env:
+          # Development mode turns on asyncio's debug checks and
+          # ResourceWarning. The pytest configuration makes warnings errors.
+          PYTHONDEVMODE: "1"
+        run: uv run --no-sync coverage run -m pytest
+      - name: Keep the coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.os }}-${{ matrix.python }}
+          path: .coverage.*
+          # The data files start with a dot, which this action skips by default.
+          include-hidden-files: true
+          if-no-files-found: error
+
+  coverage:
+    name: Coverage
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: "3.15"
+      - name: Install coverage
+        run: uv sync --locked --only-group test
+      - name: Fetch the coverage data of every test job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - name: Put the report on the run's summary page
+        # "coverage report" first combines the data files of the test jobs.
+        run: uv run --no-sync coverage report --format=markdown --fail-under=0 >> "$GITHUB_STEP_SUMMARY"
+      - name: Enforce the threshold set in pyproject.toml
+        run: uv run --no-sync coverage report
+
+  package:
+    name: Build and run the wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: "3.15"
+      - name: Build the sdist, and the wheel from the sdist
+        run: uv build
+      - name: Run the command from the wheel alone
+        # Only what the wheel declares gets installed, so an import of
+        # something undeclared fails here. The versions are the newest on
+        # PyPI, not those in uv.lock, as for someone who installs the package.
+        run: |
+          uv run --isolated --no-project --with dist/*.whl artiwarm --help
+          uv run --isolated --no-project --with dist/*.whl python -m artiwarm --help
+
+  licences:
+    name: REUSE
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: "3.15"
+      - name: Install reuse
+        run: uv sync --locked --only-group repo
+      - name: Every file states its copyright and licence
+        run: uv run --no-sync reuse lint
+      - name: LICENSE is the licence text
+        # GitHub reads LICENSE, REUSE reads LICENSES/. They must not drift apart.
+        if: ${{ !cancelled() }}
+        run: cmp LICENSE LICENSES/MPL-2.0.txt
+
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: "3.15"
+      - name: No locked package has a known vulnerability
+        # Asks osv.dev about every package in uv.lock. It also prints the projects
+        # that PyPI marks as archived, deprecated or quarantined, but only a
+        # vulnerability fails the step. --frozen: uv.lock is read as it is and
+        # nothing is installed. The other jobs fail when it is out of date.
+        # uv still calls this command a preview.
+        run: uv audit --frozen --preview-features audit-command
+
+  workflows:
+    name: Workflow files
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      # sha256 of actionlint_<version>_linux_amd64.tar.gz, from the release's checksums file.
+      # Both are updated by hand: Dependabot does not see them.
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          python-version: "3.15"
+      - name: Install zizmor
+        run: uv sync --locked --only-group repo
+      - name: zizmor
+        env:
+          # With a token zizmor also checks each pinned commit against the
+          # action's repository: that it exists there and matches its comment.
+          GH_TOKEN: ${{ github.token }}
+        # --strict-collection: a file that zizmor cannot read as a workflow or as
+        # Dependabot settings is an error. Otherwise it is skipped with a warning.
+        run: uv run --no-sync zizmor --persona=pedantic --strict-collection .
+      - name: actionlint
+        if: ${{ !cancelled() }}
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${RUNNER_TEMP}/actionlint.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/actionlint.tar.gz" --directory "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      - name: The actionlint pin is the newest release
+        # Only the weekly run asks, and it fails when the pin has fallen behind.
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        run: |
+          newest="$(git ls-remote --tags --refs --sort=version:refname https://github.com/rhysd/actionlint 'v*' | tail --lines=1 | cut --delimiter=/ --fields=3)"
+          if [ "$newest" != "v${ACTIONLINT_VERSION}" ]; then
+            echo "::error::The newest actionlint is ${newest:-unknown, the lookup failed}. Update ACTIONLINT_VERSION and ACTIONLINT_SHA256."
+            exit 1
+          fi
+      - name: The "All checks" job waits for every other job
+        # A job that is missing from its "needs" could fail without failing it.
+        if: ${{ !cancelled() }}
+        run: yq --exit-status '(.jobs | keys) - (.jobs.all.needs + ["all"]) | length == 0' .github/workflows/ci.yml
+
+  all:
+    name: All checks
+    # The one status to require on the default branch. It fails when any job
+    # above failed, was cancelled or was skipped.
+    if: ${{ always() }}
+    needs: [lint, types, test, coverage, package, licences, audit, workflows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq --raw-output 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq --exit-status 'all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null

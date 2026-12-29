@@ -1,7 +1,13 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
 .venv/
 __pycache__/
 .pytest_cache/
-*.egg-info/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 dist/
 artiwarm.toml
 *.sqlite3

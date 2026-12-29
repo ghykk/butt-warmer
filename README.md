@@ -1,111 +1,245 @@
-# artiwarm
+<!--
+SPDX-FileCopyrightText: 2026 warm butts
+SPDX-License-Identifier: MPL-2.0
+-->
 
-Fills an Artifactory PyPI pull-through cache with a chosen subset of PyPI: the
-projects you name or the most-downloaded ones, for the Python versions and
-platforms you use, plus their dependencies. It works outwards from the most
-useful files and stops at a per-run limit, so the cache grows gradually.
+# butt-warmer
+
+`artiwarm` warms the PyPI pull-through cache of a JFrog Artifactory server.
+
+You name the packages, Python versions and platforms that matter to you. It works
+out which files `pip install` would download for them, dependencies included, and
+makes Artifactory fetch every one that its cache does not hold yet. It starts with
+the most useful files and stops at a limit you set, so the cache grows a bit with
+every run.
+
+It is an ordinary Artifactory client. It needs no admin rights, changes no setting
+on the server and depends on no paid feature. If `pip install` through your
+Artifactory can fetch a package that nobody has installed before, `artiwarm` can
+warm it with the same account.
 
 ## Quick start
 
-    pip install .                       # Python 3.11+, needs requests and packaging
-    cp artiwarm.example.toml artiwarm.toml   # set url, repo, tiers
-    export ARTIFACTORY_TOKEN=...        # needs Read and Deploy/Cache on the remote repo
+It needs Python 3.11 or newer.
 
-    artiwarm probe      # once: tests how your instance can be told to cache a file
-    artiwarm plan       # shows what the next runs would cache, changes nothing
-    artiwarm run        # caches what is missing, up to the limits
-    artiwarm status     # totals and recent failures
+```console
+$ git clone https://github.com/ghykk/butt-warmer && cd butt-warmer
+$ uv tool install .                         # or: pipx install .
+$ cp artiwarm.example.toml artiwarm.toml    # set url, repo and tiers
+$ export ARTIFACTORY_TOKEN=...
 
-Schedule `artiwarm run` nightly. Each run only does what is still missing.
+$ artiwarm probe     # once: find out how this server can be made to cache a file
+$ artiwarm plan      # what the next runs would cache; fetches no package
+$ artiwarm run       # cache what is missing, up to the limits
+$ artiwarm status    # totals per tier and the latest failures
+```
 
-## How a file gets cached without downloading it
+Then schedule `artiwarm run`, for example every night. A run only does what is
+still missing, and two runs never work on the same state file at once.
 
-There are three methods. `artiwarm probe` tries each of them on its own small
-uncached file, looks in the cache through the storage API afterwards, reports
-what each one did, and remembers the cheapest that works.
+## How a file gets into the cache
 
-| method | what it sends | notes |
-| --- | --- | --- |
-| `sync` | `GET /api/download/<repo>/<path>?content=progress` | JFrog's documented "Artifact Sync Download": Artifactory fetches the file and returns progress marks instead of the content (one byte per MiB here). Documented as requiring Artifactory Pro. |
-| `head` | `HEAD` on the file URL | JFrog does not document HEAD as populating the cache, and it is used by build tools as a pure existence check, so expect the probe to say it does not work. If it does work on your version, the tool waits for the file to appear before counting it. |
-| `stream` | normal `GET`, body discarded | Always works. Costs bandwidth between this machine and Artifactory only, so run the tool on or near the Artifactory host. |
+Artifactory caches a file when a client asks for it. The question is how little
+the client can ask for. There are five ways, listed from cheap to costly for the
+machine that runs `artiwarm`:
 
-Whatever the method, a file only counts as cached once the storage API shows it
-in `<repo>-cache`, and its SHA-256 there must match the one in the index.
+| Method   | Request                                                   | What comes back to this machine |
+| -------- | --------------------------------------------------------- | ------------------------------- |
+| `head`   | `HEAD` on the file                                        | nothing                         |
+| `sync`   | `GET /api/download/<repo>/<path>?content=progress`        | a progress mark per MiB         |
+| `range`  | `GET` with `Range: bytes=0-0`                             | one byte                        |
+| `abort`  | `GET`, closed as soon as the response headers are in      | the headers                     |
+| `stream` | `GET`, read to the end and thrown away                    | the whole file                  |
 
-Without a probe, the first uncached file of the first run is used to find the
-method. Set `artifactory.method` to force one.
+JFrog documents only `sync` (the Artifact Sync Download API) as a way to fill the
+cache without transferring the file, and documents it as a Pro feature. Whether
+any of the others makes your server keep the file depends on its version and
+setup. So the tool assumes nothing and finds out:
 
-## What gets selected
+- After every request it looks for the file in the cache repository, through the
+  storage API or, where that is refused, with a `HEAD` on the cache path. Neither
+  makes Artifactory fetch anything. A file only counts as cached once it is seen
+  there, and its SHA-256 has to match the one in the index.
+- A method counts as working once a file that was requested with it shows up. It
+  counts as not working when it fails on a file that a costlier method then does
+  get cached, so a file that nothing can fetch says nothing about the methods.
+- Methods are tried out on files of 1 to 8 MiB only. A smaller file can arrive
+  whole before a closed connection is noticed, and a larger one makes a failed try
+  a long wait.
 
-For every seed (from `top`, `projects` or `requirements`) and every target
-(Python version on a platform):
+`artiwarm probe` runs this test up front, each method on its own uncached file,
+and prints what happened. Without it, the first run learns the same from the first
+suitable files it meets. Either way the result is kept, and from then on every
+file is requested with the cheapest method that works. `artifactory.method` in the
+configuration overrides all of this.
 
-1. Take the newest `latest` releases that satisfy the requirement and whose
-   `Requires-Python` admits the target. Pre-releases and yanked files are left
-   out unless pinned with `==`.
-2. Pick the one wheel pip would pick for that target (same tag ranking, via the
-   `packaging` library). If no wheel fits, take the sdist (configurable).
-3. Read the wheel's `Requires-Dist`, keep the entries whose markers apply to the
-   target, and repeat for each dependency with its newest matching release.
+Where nothing but `stream` works, the files travel to the machine running
+`artiwarm` and are thrown away there. That costs bandwidth between the two, so run
+the tool close to the server.
 
-Platform names: `linux-x86_64-glibc2.28`, `linux-aarch64-glibc2.34`,
-`linux-x86_64-musl1.2`, `windows-amd64`, `windows-arm64`, `macos-14-arm64`,
-`macos-13-x86_64`. Python: `3.12`, or `3.13t` for free-threaded builds.
+An index can offer a wheel's metadata as a small file of its own beside the wheel
+(PEP 658). Artifactory does so only where an administrator has turned it on. pip
+reads that file first when it resolves, and stops if it cannot be had. So where
+the index offers one, `artiwarm` asks for it in full once the wheel is cached, as
+pip would. It takes Artifactory's answer as enough and does not look for that file
+in the cache. If Artifactory does not serve it, the run says for how many files,
+and the wheels count as cached all the same.
 
-Limits worth knowing:
+## What gets planned
 
-- This is not a full resolver. It caches the newest release each requirement
-  allows. If two projects constrain a shared dependency differently, pip may
-  want an older release that was not cached. Pinned requirements files
-  (`pip-compile`, `uv pip compile`, `pip freeze` output) are cached exactly.
-- Dependencies are read from wheel metadata files. Artifactory serves those
-  only when PEP 658 support is switched on; otherwise the tool reads them from
-  pypi.org if `pypi.fallback` allows. If neither is possible, dependencies are
-  not followed and the run summary says for how many releases.
-- Sizes come from Artifactory's JSON index (7.133+, off by default). Without it
-  the plan cannot show sizes up front. The size limit still holds, because the
-  real size is counted once each file is cached, but `max_file_gib` cannot
-  be applied.
-- The popularity list is bundled (15,000 names, from hugovk/top-pypi-packages,
-  December 2026). Point `top_packages` at a newer copy of that project's JSON
-  to refresh it.
+A tier lists packages and targets. A target is a Python version on a platform.
+For every package on every target, the plan is what `pip install <package>` would
+download there:
 
-## Running it regularly
+- The package, its dependencies and theirs, in versions that fit together. The
+  search is [resolvelib](https://github.com/sarugaku/resolvelib), the library pip
+  uses, with pip's rules for environment markers, extras, `Requires-Python`,
+  pre-releases, yanked files and the choice of wheel. Where the newest releases
+  cannot be combined it goes back to older ones, as pip does.
+- A source distribution where no wheel fits the target, and then also what
+  building it needs. `sdist` changes that.
+- With `latest = 3`, the three newest releases of each package, each planned as an
+  install of its own.
+- A requirements file is planned as one environment: all its lines are resolved
+  together. Pinned lock files come out exactly as pinned.
 
-- State lives in one SQLite file next to the config. It records what is cached,
-  what failed, and dependency metadata. Deleting it is safe: the next run
-  re-checks every file against Artifactory, which costs time but no downloads.
-- Failures are retried on later runs with growing delays, from 6 hours up to
-  14 days. `artiwarm status` lists them with the reason. A 403 usually means a
-  security or curation policy refused the file.
-- A run stops by itself after 25 failures in a row, and at once on a 401.
-- Exit status: 0 normally, 1 with `--strict` when a file failed, 2 for
-  configuration or authentication problems.
-- Only one `run` at a time per state file (lock file on Linux).
-- Planning reads the index of every selected project on each run, so new
-  releases are picked up. For 1,000 projects on 6 targets that took about
-  40 seconds and 400 MB of memory in testing.
+What a file depends on is read from the small metadata file that an index offers
+next to a wheel. Where Artifactory does not serve it, the tool reads it from PyPI
+directly if this machine can reach PyPI and `pypi.fallback` is on. As a last
+resort a run reads the relevant part of the file through Artifactory, which makes
+Artifactory cache that file, as the run wants anyway.
 
-Two Artifactory settings to check on the remote repository:
+Python versions are written `3.12`, `3.12.4` for one exact patch release, or
+`3.13t` for a free-threaded build. Platforms are written
+`linux-x86_64-glibc2.28`, `linux-aarch64-musl1.2`, `windows-amd64`,
+`windows-arm64`, `macos-14-arm64` or `macos-13-x86_64`. A wheel's platform tag is
+accepted too: `manylinux_2_28_x86_64`, `win_amd64`, `macosx_14_0_arm64`.
 
-- "Unused Artifacts Cleanup Period". If it is not 0, Artifactory deletes cached
-  files that nobody downloaded for that long, which undoes the warming.
-- The account needs Read and Deploy/Cache on the remote repository. Deploy/Cache
-  is the permission that lets a user pull new files into the cache.
+## Growing the cache
 
-## Getting files to the airgapped instance
+Tiers are worked through in the order of the file. Within a tier the requirements
+files come first, then the projects you name, then the most-downloaded ones from
+the top of that list down. A run stops at whichever limit it reaches first and the
+next run carries on from there. To widen the cache, raise `top`, add Python
+versions or platforms, or add a tier.
 
-The tool only warms the internet-facing instance. To help with the transfer:
+```toml
+[[tier]]
+name      = "core"
+pythons   = ["3.12", "3.13"]
+platforms = ["linux-x86_64-glibc2.28"]
+top       = 1000
 
-    artiwarm manifest --since 7d                    # repo paths, one per line
-    artiwarm manifest --since 2026-12-01 --format jsonl      # with size and sha256
-    artiwarm manifest --format filespec > spec.json # for: jf rt download --spec spec.json
+[[tier]]
+name         = "our-services"
+pythons      = ["3.12"]
+platforms    = ["linux-x86_64-glibc2.28", "windows-amd64"]
+projects     = ["torch", "pandas[excel]", "django>=5,<6"]
+requirements = ["locks/service-a.txt"]
+```
+
+`top` counts down the list of the 15,000 most-downloaded PyPI projects that
+[top-pypi-packages](https://github.com/hugovk/top-pypi-packages) publishes every
+month. The list is downloaded when a tier asks for it and kept for 30 days. On a
+machine that cannot reach it, download the file elsewhere and point `top_packages`
+at it.
+
+## Configuration
+
+`artiwarm.toml` is read from the current directory, or from the path given with
+`--config`. Paths inside it are relative to the file.
+[`artiwarm.example.toml`](artiwarm.example.toml) has every setting with a comment.
+
+| Setting | Default | Meaning |
+| ------- | ------- | ------- |
+| `artifactory.url` | required | Base URL, such as `https://artifactory.example.com/artifactory` |
+| `artifactory.repo` | required | The PyPI remote repository |
+| `artifactory.cache_repo` | `<repo>-cache` | Where Artifactory keeps what that repository fetched |
+| `artifactory.method` | `auto` | `auto`, or one of the five methods to use and nothing else |
+| `artifactory.ca_bundle` | none | Certificates to trust on top of the system's trust store |
+| `artifactory.warm_timeout_seconds` | 1800 | Longest wait for Artifactory to fetch one file |
+| `pypi.fallback` | `true` | Read dependency metadata from PyPI when Artifactory does not serve it |
+| `pypi.url`, `pypi.files_url` | PyPI's | Where that metadata is read from |
+| `limits.gib_per_run` | 50 | Stop a run after this much newly cached data |
+| `limits.files_per_run` | 5000 | Stop a run after this many fetched files |
+| `limits.minutes_per_run` | 0 | Stop a run after this long; 0 is no limit |
+| `limits.max_file_gib` | 0 | Leave out larger files; 0 is no limit |
+| `limits.downloads` | 4 | Files that Artifactory fetches at the same time |
+| `limits.lookups` | 12 | Index and metadata requests at the same time |
+| `limits.recheck_days` | 14 | How long a file recorded as cached goes unchecked |
+| `exclude` | none | Projects never to cache, not even as dependencies |
+| `state` | `artiwarm.sqlite3` | Where the tool keeps what it knows |
+| `top_packages` | the published list | URL or file of the most-downloaded projects |
+
+A tier has `name`, `pythons`, `platforms`, and at least one of `top`, `projects`
+and `requirements`. `latest` defaults to 1. `sdist` is `fallback` (only where no
+wheel fits, the default), `never` or `always`.
+
+A requirements file may be the output of `pip freeze`, `pip-compile` or
+`uv pip compile`, hashes included. Lines that are not requirements by name, such
+as `-r other.txt`, `-e .`, an index option or a direct URL, are skipped with a
+warning.
+
+Credentials come from the environment, never from the file: `ARTIFACTORY_TOKEN`,
+or `ARTIFACTORY_USER` with `ARTIFACTORY_PASSWORD`. With neither the tool is
+anonymous. They are sent to Artifactory only, not to PyPI and not along a redirect
+to another host. Proxy settings are taken from the usual `HTTPS_PROXY` and
+`NO_PROXY` variables. Certificates are checked against the operating system's
+trust store, so a company CA that the system trusts needs no setting.
+
+## What a run leaves behind
+
+The state file is an SQLite database next to the configuration. It holds what is
+cached and since when, what failed and when it is due again, which methods work,
+and the dependency metadata that was read. A `.lock` file beside it keeps a second
+run out while one is going. A failed file is tried again after six hours, then
+after twice as long each time, up to 14 days. Deleting the state file loses
+nothing that matters: the next run asks Artifactory, finds what is cached and
+records it again.
+
+| Exit status | Meaning |
+| ----------- | ------- |
+| 0 | Done, or stopped at a limit |
+| 1 | A file failed and `--strict` was given, or the run gave up after 25 failures in a row, or `probe` found no method that works |
+| 2 | Wrong configuration or usage, rejected credentials, an Artifactory or a state file that cannot be used, or another run in progress |
+| 130 | Interrupted. Everything cached up to then is recorded |
+
+## Limits worth knowing
+
+- The tests run against an Artifactory that is simulated in memory, and against a
+  plain server on the same machine for what each request does on the wire. They
+  do not run against a real Artifactory. What a real one does with each method is
+  exactly what `probe` reports, so run it first and read its table.
+- The account needs what `pip install` needs: to read the repository and to make
+  it cache new files, which Artifactory calls the Deploy/Cache permission. It also
+  has to see the cache repository, which ordinary read access covers.
+- A file that a policy refuses (HTTP 403, as curation or Xray do) is recorded as
+  failed and retried later. Nothing gets around it.
+- Artifactory's index pages carry no file sizes. `plan` then shows the size as
+  unknown, and a run asks Artifactory for each size before it fetches.
+- The plan holds what installing each package needs today. A project of yours that
+  pins an older version of a dependency is only covered through its own
+  requirements file.
+- `artifactory.repo` is meant to be the remote repository. A virtual repository
+  should work as long as `cache_repo` names the cache of the remote repository
+  behind it, but that is untested.
 
 ## Development
 
-    pip install -e '.[test]' && pytest
-    python tests/mock_artifactory.py --port 8081   # fake Artifactory backed by real PyPI
+```console
+$ uv sync
+$ uv run ruff check
+$ uv run ruff format --check
+$ uv run deptry src
+$ uv run pyrefly check
+$ uv run coverage run -m pytest
+$ uv run reuse lint
+```
 
-The mock accepts `--no-sync`, `--head-caches` and `--html` to imitate instances
-with different capabilities.
+GitHub Actions runs the same on every pull request, on Linux, Windows and macOS.
+
+## Licence
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain
+one at <https://mozilla.org/MPL/2.0/>.

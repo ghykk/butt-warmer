@@ -1,56 +1,90 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
 # Copy to artiwarm.toml and adjust. Paths are relative to this file.
+# Commented-out settings show their defaults.
+
+# Projects never to cache, not even as dependencies of others.
+# exclude = ["some-project"]
+
+# Where the tool keeps what it knows between runs.
+# state = "artiwarm.sqlite3"
+
+# The list that "top" counts down: a URL, or a file for a machine that cannot
+# reach it. Either the JSON that top-pypi-packages publishes or one name per line.
+# top_packages = "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json"
 
 [artifactory]
-url  = "https://artifactory.example.com/artifactory"
-repo = "pypi-remote"            # the remote (pull-through) repository itself, not a virtual one
-# cache_repo = "pypi-remote-cache"   # default: <repo>-cache
-# method = "auto"               # auto | sync | head | stream. "auto" uses what `artiwarm probe` found.
-# ca_bundle = "/etc/ssl/corp-ca.pem"
+url = "https://artifactory.example.com/artifactory"
+# The PyPI remote repository, the one that fetches from PyPI.
+repo = "pypi-remote"
+# Where Artifactory keeps what that repository fetched.
+# cache_repo = "pypi-remote-cache"
+# How to make Artifactory fetch a file: "auto" uses the cheapest way that was
+# seen to work on this server. To use one way and nothing else, name it:
+# "head", "sync", "range", "abort" or "stream".
+# method = "auto"
+# Certificates to trust on top of the operating system's trust store.
+# ca_bundle = "corporate-ca.pem"
+# The longest wait for Artifactory to fetch one file.
+# warm_timeout_seconds = 1800
+
 # Credentials come from the environment, never from this file:
-#   ARTIFACTORY_TOKEN, or ARTIFACTORY_USER + ARTIFACTORY_PASSWORD. Neither set means anonymous.
+# ARTIFACTORY_TOKEN, or ARTIFACTORY_USER with ARTIFACTORY_PASSWORD.
 
 [pypi]
-# If this machine can reach pypi.org directly, the tool uses it to read wheel
-# dependency metadata (a few kB per release) when Artifactory does not serve it.
-# Set to false if only Artifactory may talk to the internet.
-fallback = true
+# Read what a file depends on from PyPI directly when Artifactory does not
+# serve it. That is a few kilobytes per file, and nothing else is ever taken
+# from PyPI. Set to false where only Artifactory may reach the internet.
+# fallback = true
+# url = "https://pypi.org/simple"
+# files_url = "https://files.pythonhosted.org/packages"
 
 [limits]
-gib_per_run     = 50      # stop a run after this much newly cached data
-files_per_run   = 5000
-minutes_per_run = 0       # 0 = no time limit
-max_file_gib    = 0       # 0 = no limit; e.g. 1 keeps multi-GiB GPU wheels out
-downloads       = 4       # files Artifactory fetches at the same time
-recheck_days    = 14      # how long a "cached" record is trusted before asking Artifactory again
+# A run stops at whichever of the first three it reaches first.
+# gib_per_run = 50       # newly cached data
+# files_per_run = 5000   # fetched files
+# minutes_per_run = 0    # 0 is no limit
+# Leave larger files out, such as GPU wheels of several GiB. 0 is no limit.
+# max_file_gib = 0
+# Files that Artifactory fetches at the same time.
+# downloads = 4
+# Index and metadata requests at the same time.
+# lookups = 12
+# How long a file recorded as cached is trusted before Artifactory is asked again.
+# recheck_days = 14
 
-# exclude = ["some-project"]          # never cache these, even as dependencies
-# top_packages = "top-pypi.json"      # newer popularity list; default is the bundled one
-
-# Tiers are worked through in order, and inside a tier the most popular project
-# comes first. A run that hits a limit stops, and the next run carries on, so
-# the cache grows from the most useful files outwards. To expand, raise `top`,
-# add Python versions or platforms, or add a tier.
-
-[[tier]]
-name      = "core"
-pythons   = ["3.12", "3.13"]
-platforms = ["linux-x86_64-glibc2.28"]   # RHEL 8 and newer; Ubuntu 22.04 would be glibc2.35
-top       = 1000                         # the 1000 most-downloaded projects
-latest    = 2                            # newest 2 releases of each
-# sdist = "fallback"                     # never | fallback (only when no wheel fits) | always
-# dependencies = true                    # also cache what these releases depend on
+# Tiers are worked through in this order. To grow the cache, raise "top", add
+# Python versions or platforms, or add a tier.
 
 [[tier]]
-name         = "our-projects"
-pythons      = ["3.11", "3.12", "3.13"]
-platforms    = ["linux-x86_64-glibc2.28", "windows-amd64"]
-projects     = ["torch", "pandas[excel]", "django>=5,<6"]
-# requirements = ["locks/service-a.txt"]   # pinned files are cached exactly as pinned
-latest       = 1
+name = "core"
+pythons = ["3.12", "3.13"]
+# RHEL 8 and newer. Ubuntu 22.04 and newer would be glibc2.35.
+platforms = ["linux-x86_64-glibc2.28"]
+# The 1000 most-downloaded projects, each with everything it depends on.
+top = 1000
+# How many releases of each, newest first.
+# latest = 1
+# Source distributions: "fallback" takes one only where no wheel fits the
+# target, "never" takes none, "always" takes one next to every wheel.
+# sdist = "fallback"
 
 [[tier]]
-name      = "wide"
-pythons   = ["3.10", "3.11", "3.12", "3.13", "3.14"]
-platforms = ["linux-x86_64-glibc2.28", "linux-aarch64-glibc2.28", "windows-amd64", "macos-14-arm64"]
-top       = 5000
-latest    = 1
+name = "our-services"
+pythons = ["3.11", "3.12", "3.13"]
+platforms = ["linux-x86_64-glibc2.28", "windows-amd64"]
+projects = ["torch", "pandas[excel]", "django>=5,<6"]
+# Each file is resolved as one environment, so a lock file is cached as pinned.
+# requirements = ["locks/service-a.txt"]
+
+[[tier]]
+name = "wide"
+pythons = ["3.11", "3.12", "3.13", "3.14"]
+platforms = [
+    "linux-x86_64-glibc2.28",
+    "linux-aarch64-glibc2.28",
+    "windows-amd64",
+    "macos-14-arm64",
+]
+top = 5000

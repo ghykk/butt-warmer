@@ -1,50 +1,256 @@
-"""Install targets: a Python version on a platform, and what is installable there."""
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
 
-from __future__ import annotations
+"""Install targets: a Python version on a platform, and what installs there."""
 
 import re
+from collections.abc import Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from typing import Final
 
 from packaging import tags
-from packaging.markers import Marker
+from packaging.markers import Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.specifiers import SpecifierSet
+from packaging.utils import NormalizedName
+from packaging.version import Version
 
-_LEGACY_MANYLINUX = {17: "manylinux2014", 12: "manylinux2010", 5: "manylinux1"}
+_PYTHON: Final = re.compile(r"3\.(?P<minor>\d+)(?:\.(?P<patch>\d+))?(?P<free>t?)")
+_GLIBC: Final = re.compile(r"linux-(?P<arch>\w+)-glibc2\.(?P<minor>\d+)")
+_MUSL: Final = re.compile(r"linux-(?P<arch>\w+)-musl1\.(?P<minor>\d+)")
+_MACOS: Final = re.compile(
+    r"macos-(?P<major>\d+)(?:\.(?P<minor>\d+))?-(?P<arch>arm64|x86_64)"
+)
+_WINDOWS: Final = re.compile(r"windows-(?P<arch>amd64|arm64|x86)")
+# The same platforms written as the platform tag of a wheel, as pip takes them.
+_TAG_FORMS: Final = (
+    (re.compile(r"manylinux_2_(\d+)_(\w+)"), r"linux-\2-glibc2.\1"),
+    (re.compile(r"manylinux2014_(\w+)"), r"linux-\1-glibc2.17"),
+    (re.compile(r"manylinux2010_(\w+)"), r"linux-\1-glibc2.12"),
+    (re.compile(r"manylinux1_(\w+)"), r"linux-\1-glibc2.5"),
+    (re.compile(r"musllinux_1_(\d+)_(\w+)"), r"linux-\2-musl1.\1"),
+    (re.compile(r"macosx_(\d+)_(\d+)_(arm64|x86_64)"), r"macos-\1.\2-\3"),
+    (re.compile(r"win_(amd64|arm64)"), r"windows-\1"),
+    (re.compile(r"win32"), "windows-x86"),
+)
+
+# The wheel tag and the value of platform.machine() per Windows architecture.
+_WINDOWS_ARCH: Final = {
+    "amd64": ("win_amd64", "AMD64"),
+    "arm64": ("win_arm64", "ARM64"),
+    "x86": ("win32", "x86"),
+}
+# glibc minor versions that also have a name from before PEP 600.
+_LEGACY_MANYLINUX: Final = {17: "manylinux2014", 12: "manylinux2010", 5: "manylinux1"}
+# manylinux starts at glibc 2.5 on x86 and at 2.17 everywhere else.
+_OLDEST_GLIBC_X86: Final = 5
+_OLDEST_GLIBC: Final = 17
+_X86: Final = frozenset({"x86_64", "i686"})
+# CPython dropped the "m" ABI flag in 3.8.
+_FIRST_WITHOUT_M: Final = 8
+# A patch number above any real one: "3.12" then stands for the newest 3.12.
+_NEWEST_PATCH: Final = 99
 
 
 class TargetError(ValueError):
-    pass
+    """A Python version or platform name is not understood."""
 
 
-def _parse_platform(name: str) -> tuple[list[str], dict[str, str]]:
-    """Return (platform tags in preference order, marker environment)."""
-    if m := re.fullmatch(r"linux-(\w+)-glibc2\.(\d+)", name):
-        arch, minor = m[1], int(m[2])
-        oldest = 5 if arch in ("x86_64", "i686") else 17
-        plats = []
-        for n in range(minor, oldest - 1, -1):
-            plats.append(f"manylinux_2_{n}_{arch}")
-            if n in _LEGACY_MANYLINUX:
-                plats.append(f"{_LEGACY_MANYLINUX[n]}_{arch}")
-        plats.append(f"linux_{arch}")
-        return plats, _env("posix", "linux", "Linux", arch)
-    if m := re.fullmatch(r"linux-(\w+)-musl1\.(\d+)", name):
-        arch = m[1]
-        plats = [f"musllinux_1_{n}_{arch}" for n in range(int(m[2]), -1, -1)]
-        return [*plats, f"linux_{arch}"], _env("posix", "linux", "Linux", arch)
-    if m := re.fullmatch(r"macos-(\d+)(?:\.(\d+))?-(arm64|x86_64)", name):
-        version = (int(m[1]), int(m[2] or 0))
-        return list(tags.mac_platforms(version, m[3])), _env("posix", "darwin", "Darwin", m[3])
-    if m := re.fullmatch(r"windows-(amd64|arm64|x86)", name):
-        plat = {"amd64": "win_amd64", "arm64": "win_arm64", "x86": "win32"}[m[1]]
-        return [plat], _env("nt", "win32", "Windows", {"x86": "x86"}.get(m[1], m[1].upper()))
-    raise TargetError(
-        f"unknown platform {name!r}; use for example linux-x86_64-glibc2.34, "
-        "linux-aarch64-musl1.2, windows-amd64 or macos-14-arm64"
+@dataclass(frozen=True, slots=True, eq=False)
+class Interpreter:
+    """One patch release of a target's Python.
+
+    Environment markers and ``Requires-Python`` are decided by a complete
+    version such as 3.12.4, which a target named "3.12" leaves open. Two
+    interpreters are only equal when they are the same object, because the
+    same version on another platform evaluates markers differently.
+    """
+
+    version: Version
+    _environment: Mapping[str, str] = field(repr=False)
+    _prepared: dict[str, dict[str, str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _supported: dict[SpecifierSet, bool] = field(
+        default_factory=dict, init=False, repr=False
     )
 
+    def supports(self, requires_python: SpecifierSet | None) -> bool:
+        """Say whether a ``Requires-Python`` value admits this interpreter."""
+        if requires_python is None:
+            return True
+        known = self._supported.get(requires_python)
+        if known is None:
+            known = requires_python.contains(self.version, prereleases=True)
+            self._supported[requires_python] = known
+        return known
 
-def _env(os_name: str, sys_platform: str, system: str, machine: str) -> dict[str, str]:
+    def applies(
+        self,
+        marker: Marker | None,
+        extras: frozenset[NormalizedName] = frozenset(),
+    ) -> bool:
+        """Say whether a requirement with this marker is needed here.
+
+        As in pip, the marker is tried with each extra in turn, and without
+        any when none is asked for.
+
+        Args:
+            marker: The requirement's environment marker, if it has one.
+            extras: The extras asked of the project that states the requirement.
+        """
+        if marker is None:
+            return True
+        return any(self._evaluate(marker, extra) for extra in extras or ("",))
+
+    def _evaluate(self, marker: Marker, extra: str) -> bool:
+        environment = self._prepared.get(extra)
+        if environment is None:
+            environment = self._prepared[extra] = {**self._environment, "extra": extra}
+        try:
+            return marker.evaluate_prepared(environment)
+        except (UndefinedComparison, UndefinedEnvironmentName):
+            # The marker asks about something that is only known on the real
+            # machine, such as the kernel release. One file too many in the
+            # cache is the cheaper mistake.
+            return True
+
+
+@dataclass(frozen=True)
+class Target:
+    """A Python version on a platform.
+
+    Attributes:
+        python: "3.12", "3.12.4" for one exact patch release, or "3.13t" for
+            a free-threaded build.
+        platform: For example "linux-x86_64-glibc2.28", "linux-aarch64-musl1.2",
+            "windows-amd64" or "macos-14-arm64". The platform tag of a wheel
+            means the same machine: "manylinux_2_28_x86_64", "win_amd64".
+        interpreters: The patch releases to plan for, the preferred one first.
+            A target without a patch number covers its newest and its first
+            release, because a marker may tell them apart.
+    """
+
+    python: str
+    platform: str
+    interpreters: tuple[Interpreter, ...] = field(init=False, repr=False, compare=False)
+    _ranks: Mapping[tags.Tag, int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Work out the wheel tags and marker environments of the target.
+
+        Raises:
+            TargetError: The Python version or the platform is not understood.
+        """
+        match = _PYTHON.fullmatch(self.python)
+        if match is None:
+            msg = (
+                f"unknown Python version {self.python!r}; "
+                "use for example 3.12, 3.12.4 or 3.13t"
+            )
+            raise TargetError(msg)
+        minor = int(match["minor"])
+        platforms, environment = _platform(self.platform)
+        interpreter = f"cp3{minor}"
+        abi = interpreter + (match["free"] or ("m" if minor < _FIRST_WITHOUT_M else ""))
+        ranks: dict[tags.Tag, int] = {}
+        for rank, tag in enumerate(_tags((3, minor), interpreter, abi, platforms)):
+            ranks.setdefault(tag, rank)
+        patches = (
+            (int(match["patch"]),) if match["patch"] is not None else (_NEWEST_PATCH, 0)
+        )
+        interpreters = tuple(
+            Interpreter(
+                Version(f"3.{minor}.{patch}"),
+                {
+                    **environment,
+                    "python_version": f"3.{minor}",
+                    "python_full_version": f"3.{minor}.{patch}",
+                    "implementation_version": f"3.{minor}.{patch}",
+                },
+            )
+            for patch in patches
+        )
+        object.__setattr__(self, "interpreters", interpreters)
+        object.__setattr__(self, "_ranks", ranks)
+
+    def __str__(self) -> str:
+        """Name the target the way log lines and statistics show it."""
+        return f"py{self.python}/{self.platform}"
+
+    def wheel_rank(self, wheel_tags: AbstractSet[tags.Tag]) -> int | None:
+        """Rank a wheel by its tags, as pip does: lower is better.
+
+        Returns:
+            None when the wheel does not install on this target.
+        """
+        ranks = [self._ranks[tag] for tag in wheel_tags if tag in self._ranks]
+        return min(ranks, default=None)
+
+
+def _tags(
+    version: tuple[int, int], interpreter: str, abi: str, platforms: list[str]
+) -> Iterator[tags.Tag]:
+    yield from tags.cpython_tags(version, abis=[abi], platforms=platforms)
+    yield from tags.compatible_tags(version, interpreter, platforms)
+
+
+def _platform(name: str) -> tuple[list[str], dict[str, str]]:
+    """Return a platform's wheel tags, best first, and its marker environment."""
+    written = name
+    for tag_form, platform_form in _TAG_FORMS:
+        if tag_form.fullmatch(name):
+            name = tag_form.sub(platform_form, name)
+            break
+    if match := _GLIBC.fullmatch(name):
+        arch = match["arch"]
+        return _manylinux(arch, int(match["minor"])), _environment(
+            "posix", "linux", "Linux", arch
+        )
+    if match := _MUSL.fullmatch(name):
+        arch = match["arch"]
+        musllinux = [
+            f"musllinux_1_{minor}_{arch}"
+            for minor in range(int(match["minor"]), -1, -1)
+        ]
+        return [f"linux_{arch}", *musllinux], _environment(
+            "posix", "linux", "Linux", arch
+        )
+    if match := _MACOS.fullmatch(name):
+        version = (int(match["major"]), int(match["minor"] or 0))
+        arch = match["arch"]
+        return list(tags.mac_platforms(version, arch)), _environment(
+            "posix", "darwin", "Darwin", arch
+        )
+    if match := _WINDOWS.fullmatch(name):
+        tag, machine = _WINDOWS_ARCH[match["arch"]]
+        return [tag], _environment("nt", "win32", "Windows", machine)
+    msg = (
+        f"unknown platform {written!r}; use for example linux-x86_64-glibc2.28, "
+        "linux-aarch64-musl1.2, windows-amd64 or macos-14-arm64"
+    )
+    raise TargetError(msg)
+
+
+def _manylinux(arch: str, glibc_minor: int) -> list[str]:
+    """List the manylinux tags of a glibc 2.x machine, as packaging orders them."""
+    oldest = _OLDEST_GLIBC_X86 if arch in _X86 else _OLDEST_GLIBC
+    platforms = [f"linux_{arch}"]
+    for minor in range(glibc_minor, oldest - 1, -1):
+        platforms.append(f"manylinux_2_{minor}_{arch}")
+        if legacy := _LEGACY_MANYLINUX.get(minor):
+            platforms.append(f"{legacy}_{arch}")
+    return platforms
+
+
+def _environment(
+    os_name: str, sys_platform: str, system: str, machine: str
+) -> dict[str, str]:
+    """Build the marker values that the platform decides.
+
+    The release and version of the operating system are not known for a machine
+    that is only described, so they stay empty.
+    """
     return {
         "os_name": os_name,
         "sys_platform": sys_platform,
@@ -55,67 +261,3 @@ def _env(os_name: str, sys_platform: str, system: str, machine: str) -> dict[str
         "implementation_name": "cpython",
         "platform_python_implementation": "CPython",
     }
-
-
-@dataclass(frozen=True)
-class Target:
-    python: str  # "3.12", or "3.13t" for free-threaded
-    platform: str
-    _rank: dict = field(init=False, repr=False, compare=False)
-    _envs: tuple = field(init=False, repr=False, compare=False)
-    _py_ok: dict = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        m = re.fullmatch(r"3\.(\d+)(t?)", self.python)
-        if not m:
-            raise TargetError(f"unknown Python version {self.python!r}; use for example 3.12 or 3.13t")
-        version = (3, int(m[1]))
-        platforms, env = _parse_platform(self.platform)
-        interpreter = f"cp3{m[1]}"
-        abi = interpreter + (m[2] or ("m" if version < (3, 8) else ""))
-        ordered = [
-            *tags.cpython_tags(version, abis=[abi], platforms=platforms),
-            *tags.compatible_tags(version, interpreter, platforms),
-        ]
-        rank: dict = {}
-        for i, tag in enumerate(ordered):
-            rank.setdefault(tag, i)
-        object.__setattr__(self, "_rank", rank)
-        # The exact patch release is unknown, so evaluate markers for an early
-        # and a late one and accept a dependency that either of them needs.
-        envs = tuple(
-            {**env, "python_version": f"3.{m[1]}", "python_full_version": f"3.{m[1]}.{patch}",
-             "implementation_version": f"3.{m[1]}.{patch}"}
-            for patch in (0, 99)
-        )
-        object.__setattr__(self, "_envs", envs)
-        object.__setattr__(self, "_py_ok", {})
-
-    def __str__(self) -> str:
-        return f"py{self.python}/{self.platform}"
-
-    def wheel_rank(self, wheel_tags) -> int | None:
-        """Lower is better; None means the wheel does not install here."""
-        ranks = [self._rank[t] for t in wheel_tags if t in self._rank]
-        return min(ranks) if ranks else None
-
-    def python_ok(self, requires_python: SpecifierSet | None) -> bool:
-        if requires_python is None:
-            return True
-        key = str(requires_python)
-        if (ok := self._py_ok.get(key)) is None:
-            ok = self._py_ok[key] = any(
-                requires_python.contains(e["python_full_version"]) for e in self._envs)
-        return ok
-
-    def marker_ok(self, marker: Marker | None, extras: frozenset[str]) -> bool:
-        """Does a requirement with this marker apply here, given the extras asked for?"""
-        if marker is None:
-            return True
-        try:
-            return any(marker.evaluate({**env, "extra": extra})
-                       for env in self._envs for extra in ("", *sorted(extras)))
-        except Exception:
-            # A marker that cannot be evaluated for a machine we only describe
-            # is kept: caching one file too many is the cheaper mistake.
-            return True
