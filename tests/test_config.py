@@ -128,6 +128,13 @@ sdist = "never"
     assert (tier.latest, tier.sdist) == (3, SdistPolicy.NEVER)
 
 
+def test_every_limit_on_what_a_run_takes_can_be_switched_off(tmp_path: Path) -> None:
+    names = ("gib_per_run", "files_per_run", "minutes_per_run", "max_file_gib")
+    text = MINIMAL + "[limits]\n" + "".join(f"{name} = 0\n" for name in names)
+    limits = load(tmp_path, text).limits
+    assert [getattr(limits, name) for name in names] == [0, 0, 0, 0]
+
+
 @pytest.mark.parametrize(("written", "method"), [("auto", None), ("abort", "abort")])
 def test_the_method_can_be_left_to_the_tool_or_fixed(
     tmp_path: Path, written: str, method: Method | None
@@ -167,6 +174,8 @@ def test_a_file_in_another_encoding_is_reported(tmp_path: Path) -> None:
         ("tier = []\n" + ARTIFACTORY, "tier: List should have at least 1 item"),
         (MINIMAL + "colour = 1", "tier.0.colour: Extra inputs are not permitted"),
         (MINIMAL + "[limits]\ndownloads = 0", "limits.downloads: Input should be"),
+        (MINIMAL + "[limits]\ngib_per_run = -1", "limits.gib_per_run: Input should"),
+        (MINIMAL + "[limits]\nfiles_per_run = -1", "limits.files_per_run: Input"),
         (MINIMAL + "[limits]\nspeed = 1", "limits.speed: Extra inputs are not"),
         (MINIMAL + '[pypi]\nfallback = "maybe"', "pypi.fallback: Input should be"),
         (

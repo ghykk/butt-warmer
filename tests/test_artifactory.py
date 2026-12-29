@@ -3,7 +3,13 @@
 
 import pytest
 
-from artiwarm.artifactory import Artifactory, ArtifactoryError, Attempt, Cached
+from artiwarm.artifactory import (
+    ELSEWHERE,
+    Artifactory,
+    ArtifactoryError,
+    Attempt,
+    Cached,
+)
 from artiwarm.config import ArtifactoryConfig, Method
 from artiwarm.http import Http
 from artiwarm.index import ACCEPT
@@ -393,6 +399,62 @@ async def test_a_metadata_address_that_is_no_url_is_an_answer_too(
     file = fake.add(WHEEL)
     attempt = await art.fetch_metadata(file.url + "\x00.metadata")
     assert attempt == Attempt(error="InvalidURL")
+
+
+@pytest.mark.parametrize(
+    "method", [Method.HEAD, Method.RANGE, Method.ABORT, Method.STREAM]
+)
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://files.pythonhosted.test/packages/demo-1.0-py3-none-any.whl",
+        # The same server's name on another port, and without encryption.
+        f"{URL.replace('.test', '.test:8443')}/api/pypi/{REPO}/packages/demo.whl",
+        f"{URL.replace('https:', 'http:')}/api/pypi/{REPO}/packages/demo.whl",
+    ],
+)
+async def test_a_file_whose_address_is_on_another_server_is_not_asked_for(
+    fake: FakeArtifactory, art: Artifactory, method: Method, address: str
+) -> None:
+    file = fake.add(WHEEL)
+    attempt = await art.fetch(method, file.key, address)
+    assert attempt == Attempt(error=ELSEWHERE)
+    assert not attempt.definite
+    assert not fake.requests
+
+
+async def test_the_sync_api_asks_artifactory_whatever_the_address_says(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    fake.caching = {Method.SYNC}
+    file = fake.add(WHEEL)
+    address = "https://files.pythonhosted.test/packages/demo-1.0-py3-none-any.whl"
+    attempt = await art.fetch(Method.SYNC, file.key, address)
+    assert attempt.ok
+    assert fake.holds(file)
+    assert all(request.url.host == "artifactory.test" for request in fake.requests)
+
+
+async def test_a_metadata_file_on_another_server_is_not_asked_for(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    address = "https://files.pythonhosted.test/packages/demo.whl.metadata"
+    assert await art.fetch_metadata(address) == Attempt(error=ELSEWHERE)
+    assert not fake.requests
+
+
+async def test_an_address_on_this_server_is_asked_however_it_is_written(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    fake.caching = {Method.HEAD}
+    file = fake.add(WHEEL)
+    shouting = file.url.replace(
+        "https://artifactory.test", "HTTPS://Artifactory.TEST:443"
+    )
+    assert shouting != file.url
+    attempt = await art.fetch(Method.HEAD, file.key, shouting)
+    assert attempt.ok
+    assert fake.holds(file)
 
 
 async def test_a_lost_connection_while_fetching_metadata_is_an_answer_too(

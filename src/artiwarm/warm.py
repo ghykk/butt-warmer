@@ -320,11 +320,13 @@ class Warmer:
         if self._too_large(size):
             self.totals.too_large += 1
             return False
-        # A file bigger than the whole allowance is still taken when the run
-        # has used nothing yet; otherwise it would hold up every later run.
-        if self._claimed and self._claimed + size > limits.gib_per_run * GIB:
+        # Either limit is none at 0. A file bigger than the whole allowance is
+        # still taken when the run has used nothing yet; otherwise it would
+        # hold up every later run.
+        room = limits.gib_per_run * GIB
+        if room and self._claimed and self._claimed + size > room:
             self._stop(f"the size limit of {limits.gib_per_run:g} GiB per run")
-        elif self._attempted >= limits.files_per_run:
+        elif limits.files_per_run and self._attempted >= limits.files_per_run:
             self._stop(f"the limit of {counted(limits.files_per_run, 'file')} per run")
         if self.totals.stop_reason:
             self.totals.deferred += 1

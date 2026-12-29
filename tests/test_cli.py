@@ -306,6 +306,33 @@ def test_a_plan_adds_up_the_sizes_an_index_gives(
     assert "To cache" in result.stderr
 
 
+NO_LIMIT = "A run has no limit on files or their size, so one run takes all of it"
+
+
+@pytest.mark.usefixtures("files")
+@pytest.mark.parametrize(
+    ("limits", "estimate"),
+    [
+        ("gib_per_run = 0\nfiles_per_run = 0", f"{NO_LIMIT}."),
+        (
+            "gib_per_run = 0\nfiles_per_run = 0\nminutes_per_run = 30",
+            f"{NO_LIMIT} unless its time limit of 30 min ends it first.",
+        ),
+        # With one of the two switched off, the other one still counts.
+        ("gib_per_run = 0\nfiles_per_run = 2", "takes about 2 runs."),
+        (f"gib_per_run = {40 / 1024**3}\nfiles_per_run = 0", "takes about 2 runs."),
+        # A time limit can only add runs.
+        ("files_per_run = 2\nminutes_per_run = 30", "takes at least 2 runs."),
+    ],
+)
+def test_a_plan_says_how_many_runs_the_limits_make_of_it(
+    cli: Cli, fake: FakeArtifactory, limits: str, estimate: str
+) -> None:
+    fake.json_index = True
+    cli.configure('projects = ["app"]', limits=limits)
+    assert estimate in cli("plan").stdout
+
+
 def test_a_run_caches_an_application_and_what_it_depends_on(
     cli: Cli, fake: FakeArtifactory, files: list[Upstream]
 ) -> None:
@@ -439,6 +466,16 @@ def test_a_run_says_why_it_stopped_early(cli: Cli) -> None:
     assert "The next run carries on." in result.stdout
     result = cli("run")
     assert "Warmed 1 file (" in result.stdout
+    assert "The whole plan was covered." in result.stdout
+
+
+@pytest.mark.usefixtures("files")
+def test_a_run_without_limits_goes_through_the_whole_plan(cli: Cli) -> None:
+    cli.configure('projects = ["app"]', limits="gib_per_run = 0\nfiles_per_run = 0")
+    result = cli("run")
+    assert result.exit_code == 0
+    assert "Warmed 3 files" in result.stdout
+    assert "Stopped early" not in result.stdout
     assert "The whole plan was covered." in result.stdout
 
 

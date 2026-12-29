@@ -18,7 +18,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from rich.text import Text
 
-from artiwarm.config import GIB, Tier
+from artiwarm.config import GIB, LimitsConfig, Tier
 from artiwarm.console import Terminal, counted, human
 from artiwarm.plan import Item, Planner
 from artiwarm.session import Session
@@ -73,6 +73,33 @@ class _TierPlan:
         if self.unsized and self.unsized == self.to_cache:
             return "unknown"
         return human(self.size) + (" +" if self.unsized else "")
+
+
+def _runs_text(limits: LimitsConfig, files: int, size: int, *, sized: bool) -> str:
+    """Say how many runs the limits per run make of the files to cache.
+
+    Args:
+        limits: The limits, each of which is none at 0.
+        files: How many files are to be cached.
+        size: Their size, as far as the index gives it.
+        sized: Whether the index gives the size of every one of them.
+    """
+    minutes = limits.minutes_per_run
+    if not (limits.gib_per_run or limits.files_per_run):
+        text = "A run has no limit on files or their size, so one run takes all of it"
+        if minutes:
+            text += f" unless its time limit of {minutes:g} min ends it first"
+        return f"{text}."
+    by_size, by_count = 1, 1
+    if limits.gib_per_run:
+        by_size = -(-size // max(1, int(limits.gib_per_run * GIB)))
+    if limits.files_per_run:
+        by_count = -(-files // limits.files_per_run)
+    # A size that the index does not give can only add runs, and so can a
+    # time limit.
+    about = "about" if sized and not minutes else "at least"
+    runs = counted(max(by_size, by_count), "run")
+    return f"Within the limits that takes {about} {runs}."
 
 
 async def plan(
@@ -130,10 +157,7 @@ async def plan(
     unsized = sum(tier.unsized for tier in plans.values())
     if files:
         size = sum(tier.size for tier in plans.values())
-        by_size = -(-size // max(1, int(cfg.limits.gib_per_run * GIB)))
-        runs = max(by_size, -(-files // cfg.limits.files_per_run))
-        about = "at least" if unsized else "about"
-        report.print(f"Within the limits that takes {about} {counted(runs, 'run')}.")
+        report.print(_runs_text(cfg.limits, files, size, sized=not unsized))
     if unsized:
         report.print(
             f"The index gives no size for {counted(unsized, 'file')}. "
