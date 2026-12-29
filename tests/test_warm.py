@@ -338,7 +338,7 @@ async def test_a_run_stops_at_its_time_limit(
         yield third.item()
 
     totals = await run.warmer(limits={"minutes_per_run": 30}).run(slowly())
-    assert totals.stop_reason == "the time limit of 30 minutes"
+    assert totals.stop_reason == "the time limit of 30 min per run"
     assert fake.holds(first)
     assert not fake.holds(third)
     # The second file was next in line, and stays there for the next run.

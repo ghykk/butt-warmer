@@ -23,8 +23,9 @@ warm it with the same account.
 It needs Python 3.11 or newer.
 
 ```console
-$ uv tool install git+https://github.com/ghykk/butt-warmer   # or: pipx install
-$ cp artiwarm.example.toml artiwarm.toml                     # set url, repo and tiers
+$ git clone https://github.com/ghykk/butt-warmer && cd butt-warmer
+$ uv tool install .                         # or: pipx install .
+$ cp artiwarm.example.toml artiwarm.toml    # set url, repo and tiers
 $ export ARTIFACTORY_TOKEN=...
 
 $ artiwarm probe     # once: find out how this server can be made to cache a file
@@ -174,6 +175,11 @@ A tier has `name`, `pythons`, `platforms`, and at least one of `top`, `projects`
 and `requirements`. `latest` defaults to 1. `sdist` is `fallback` (only where no
 wheel fits, the default), `never` or `always`.
 
+A requirements file may be the output of `pip freeze`, `pip-compile` or
+`uv pip compile`, hashes included. Lines that are not requirements by name, such
+as `-r other.txt`, `-e .`, an index option or a direct URL, are skipped with a
+warning.
+
 Credentials come from the environment, never from the file: `ARTIFACTORY_TOKEN`,
 or `ARTIFACTORY_USER` with `ARTIFACTORY_PASSWORD`. With neither the tool is
 anonymous. They are sent to Artifactory only, not to PyPI and not along a redirect
@@ -185,16 +191,17 @@ trust store, so a company CA that the system trusts needs no setting.
 
 The state file is an SQLite database next to the configuration. It holds what is
 cached and since when, what failed and when it is due again, which methods work,
-and the dependency metadata that was read. A failed file is tried again after six
-hours, then after twice as long each time, up to 14 days. Deleting the state file
-loses nothing that matters: the next run asks Artifactory, finds what is cached
-and records it again.
+and the dependency metadata that was read. A `.lock` file beside it keeps a second
+run out while one is going. A failed file is tried again after six hours, then
+after twice as long each time, up to 14 days. Deleting the state file loses
+nothing that matters: the next run asks Artifactory, finds what is cached and
+records it again.
 
 | Exit status | Meaning |
 | ----------- | ------- |
 | 0 | Done, or stopped at a limit |
 | 1 | A file failed and `--strict` was given, or the run gave up after 25 failures in a row, or `probe` found no method that works |
-| 2 | Wrong configuration or usage, rejected credentials, an Artifactory that cannot be used, or another run in progress |
+| 2 | Wrong configuration or usage, rejected credentials, an Artifactory or a state file that cannot be used, or another run in progress |
 | 130 | Interrupted. Everything cached up to then is recorded |
 
 ## Limits worth knowing

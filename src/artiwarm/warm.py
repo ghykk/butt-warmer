@@ -15,7 +15,7 @@ import httpx
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError, Attempt, Cached
 from artiwarm.config import GIB, MIB, Config, Method
-from artiwarm.console import human
+from artiwarm.console import counted, human
 from artiwarm.plan import Item
 from artiwarm.state import Skip, State
 
@@ -168,7 +168,7 @@ class Warmer:
                 async for item in items:
                     if limits.minutes_per_run and self.clock() > deadline:
                         self._stop(
-                            f"the time limit of {limits.minutes_per_run:g} minutes"
+                            f"the time limit of {limits.minutes_per_run:g} min per run"
                         )
                     if self.totals.stop_reason:
                         break
@@ -254,7 +254,7 @@ class Warmer:
         if self._claimed and self._claimed + size > limits.gib_per_run * GIB:
             self._stop(f"the size limit of {limits.gib_per_run:g} GiB per run")
         elif self._attempted >= limits.files_per_run:
-            self._stop(f"the limit of {limits.files_per_run} files per run")
+            self._stop(f"the limit of {counted(limits.files_per_run, 'file')} per run")
         if self.totals.stop_reason:
             self.totals.deferred += 1
             return False

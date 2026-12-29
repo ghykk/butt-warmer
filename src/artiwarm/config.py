@@ -3,6 +3,7 @@
 
 """The configuration file: what to cache, where, and how fast."""
 
+import codecs
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -64,8 +65,8 @@ class ArtifactoryConfig(_Section):
     """The ``[artifactory]`` table."""
 
     url: str
-    repo: str
-    cache_repo: str
+    repo: str = Field(min_length=1)
+    cache_repo: str = Field(min_length=1)
     method: Method | None = None
     ca_bundle: Path | None = None
     warm_timeout_seconds: PositiveFloat = 1800
@@ -269,6 +270,12 @@ def read(path: Path) -> Draft:
     except FileNotFoundError:
         msg = f"config file not found: {path}"
         raise ConfigError(msg) from None
+    except OSError as error:
+        msg = f"cannot read {path}: {error.strerror}"
+        raise ConfigError(msg) from None
+    except UnicodeDecodeError as error:
+        msg = f"{path}: not UTF-8 text, which a TOML file has to be ({error})"
+        raise ConfigError(msg) from None
     except tomllib.TOMLDecodeError as error:
         msg = f"{path}: {error}"
         raise ConfigError(msg) from None
@@ -315,9 +322,25 @@ def _is_url(text: str) -> bool:
     return text.startswith(("https://", "http://"))
 
 
+def _read_text(path: Path) -> str:
+    """Read a text file that somebody wrote by hand or with a shell.
+
+    That is UTF-8 with or without a mark at the start, or UTF-16 with one,
+    which is what Windows PowerShell writes when output is sent to a file.
+
+    Raises:
+        OSError: The file cannot be read.
+        UnicodeDecodeError: It is not text in one of these encodings.
+    """
+    with path.open("rb") as file:
+        start = file.read(2)
+    utf16 = start in {codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE}
+    return path.read_text(encoding="utf-16" if utf16 else "utf-8-sig")
+
+
 def _local_top_packages(path: Path) -> tuple[str, ...]:
     try:
-        return parse_top_packages(path.read_text(encoding="utf-8"))
+        return parse_top_packages(_read_text(path))
     except (OSError, ValueError) as error:
         msg = f"cannot read top_packages {path}: {error}"
         raise ConfigError(msg) from None
@@ -369,9 +392,12 @@ def _tier(
 def _requirement_set(path: Path, tier: str, warnings: list[str]) -> RequirementSet:
     """Read a requirements file, including pip-compile and uv output."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = _read_text(path)
     except OSError as error:
         msg = f"tier {tier!r}: cannot read {path}: {error.strerror}"
+        raise ConfigError(msg) from None
+    except UnicodeDecodeError as error:
+        msg = f"tier {tier!r}: {path} is not text: {error}"
         raise ConfigError(msg) from None
     requirements: list[Requirement] = []
     for raw in text.replace("\\\n", " ").splitlines():

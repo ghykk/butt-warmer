@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from artiwarm.console import human, open_terminal, setup_logging
+from artiwarm.console import counted, human, open_terminal, setup_logging
 
 
 @pytest.mark.parametrize(
@@ -24,6 +24,13 @@ from artiwarm.console import human, open_terminal, setup_logging
 )
 def test_sizes_are_shown_with_binary_units(size: int, text: str) -> None:
     assert human(size) == text
+
+
+@pytest.mark.parametrize(
+    ("number", "text"), [(0, "0 files"), (1, "1 file"), (2, "2 files")]
+)
+def test_one_thing_is_not_named_as_many(number: int, text: str) -> None:
+    assert counted(number, "file") == text
 
 
 @pytest.fixture

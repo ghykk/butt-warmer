@@ -56,6 +56,11 @@ def setup_logging(console: Console, *, verbose: bool) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def counted(number: int, noun: str) -> str:
+    """Name a number of things, such as ``1 file`` or ``3 files``."""
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
 def human(size: float) -> str:
     """Format a number of bytes with a binary unit, such as ``1.5 GiB``."""
     if size < KIB:

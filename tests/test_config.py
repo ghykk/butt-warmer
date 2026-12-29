@@ -57,9 +57,7 @@ def test_a_minimal_file_gets_the_defaults(tmp_path: Path) -> None:
     assert cfg.warnings == ()
     [tier] = cfg.tiers
     assert tier.name == "base"
-    assert [str(target) for target in tier.targets] == [
-        str(target) for target in tier.targets[:1]
-    ]
+    assert len(tier.targets) == 1
     assert [str(seed) for seed in tier.seeds] == ["requests"]
     assert tier.requirement_sets == ()
     assert (tier.latest, tier.sdist) == (1, SdistPolicy.FALLBACK)
@@ -143,9 +141,22 @@ def test_a_missing_file_is_reported(tmp_path: Path) -> None:
         read(tmp_path / "artiwarm.toml")
 
 
+def test_a_file_that_cannot_be_read_is_reported(tmp_path: Path) -> None:
+    # A folder cannot be opened as a file, whoever asks.
+    with pytest.raises(ConfigError, match=r"cannot read .+: \w"):
+        read(tmp_path)
+
+
 def test_broken_toml_is_reported_with_the_file_name(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"artiwarm\.toml: \w"):
         read(write(tmp_path, "[artifactory"))
+
+
+def test_a_file_in_another_encoding_is_reported(tmp_path: Path) -> None:
+    path = tmp_path / "artiwarm.toml"
+    path.write_text(MINIMAL, encoding="utf-16")
+    with pytest.raises(ConfigError, match=r"artiwarm\.toml: not UTF-8 text"):
+        read(path)
 
 
 @pytest.mark.parametrize(
@@ -163,6 +174,7 @@ def test_broken_toml_is_reported_with_the_file_name(tmp_path: Path) -> None:
             "artifactory.url: Value error, must start with https:// or http://",
         ),
         (TIER + '[artifactory]\nurl = "https://x.test"', "artifactory.repo: Field"),
+        (MINIMAL.replace("pypi-remote", ""), "artifactory.repo: String should have"),
         (
             MINIMAL.replace("[[tier]]", 'method = "magic"\n[[tier]]'),
             "artifactory.method: Value error, must be auto, head, sync, range, ",
@@ -251,6 +263,29 @@ def test_a_requirements_file_is_read_as_one_set(tmp_path: Path) -> None:
         "app.txt: skipped, not a plain requirement: -e .",
         "app.txt: skipped direct URL: internal",
     )
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_a_requirements_file_is_read_as_windows_tools_write_it(
+    tmp_path: Path, encoding: str
+) -> None:
+    # PowerShell writes "pip freeze > app.txt" as UTF-16 with a mark in front.
+    lines = "certifi==2026.11.20\r\nidna==3.20 \\\r\n    --hash=sha256:abc\r\n"
+    (tmp_path / "app.txt").write_bytes(lines.encode(encoding))
+    cfg = load(tmp_path, ARTIFACTORY + TIER + 'requirements = ["app.txt"]\n')
+    [requirements] = cfg.tiers[0].requirement_sets
+    assert [str(requirement) for requirement in requirements.requirements] == [
+        "certifi==2026.11.20",
+        "idna==3.20",
+    ]
+    assert cfg.warnings == ()
+
+
+def test_a_requirements_file_that_is_not_text_is_reported(tmp_path: Path) -> None:
+    (tmp_path / "app.txt").write_bytes(b"requests\n\xff\xfe\xfd")
+    text = ARTIFACTORY + TIER + 'requirements = ["app.txt"]\n'
+    with pytest.raises(ConfigError, match=r"tier 'base': .*app\.txt is not text"):
+        read(write(tmp_path, text))
 
 
 def test_a_missing_requirements_file_is_reported(tmp_path: Path) -> None:

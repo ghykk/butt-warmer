@@ -19,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from artiwarm.config import GIB, Tier
-from artiwarm.console import Terminal, human
+from artiwarm.console import Terminal, counted, human
 from artiwarm.plan import Item, Planner
 from artiwarm.session import Session
 from artiwarm.state import Skip, open_state
@@ -54,7 +54,7 @@ def _print_notes(planner: Planner, console: Console) -> None:
 
 def _progress_text(totals: Totals) -> str:
     return (
-        f"{totals.warmed} files warmed ({human(totals.warmed_bytes)}), "
+        f"{counted(totals.warmed, 'file')} warmed ({human(totals.warmed_bytes)}), "
         f"{totals.already_cached} already cached, {totals.failed} failed"
     )
 
@@ -78,7 +78,7 @@ class _TierPlan:
 async def plan(
     session: Session, tiers: Sequence[Tier], terminal: Terminal, *, list_files: bool
 ) -> int:
-    """Show what the next runs would cache; changes nothing.
+    """Show what the next runs would cache, without fetching any of it.
 
     Args:
         session: The open configuration, clients and state.
@@ -133,11 +133,11 @@ async def plan(
         by_size = -(-size // max(1, int(cfg.limits.gib_per_run * GIB)))
         runs = max(by_size, -(-files // cfg.limits.files_per_run))
         about = "at least" if unsized else "about"
-        report.print(f"Within the limits that takes {about} {runs} run(s).")
+        report.print(f"Within the limits that takes {about} {counted(runs, 'run')}.")
     if unsized:
         report.print(
-            f"The index gives no size for {unsized} file(s). "
-            "A run asks Artifactory for it before it fetches one."
+            f"The index gives no size for {counted(unsized, 'file')}. "
+            "A run asks Artifactory for the size before it fetches such a file."
         )
     report.print("Cached counts what the state file knows. A run asks Artifactory.")
     _print_notes(planner, report)
@@ -188,7 +188,7 @@ async def run(
             await planner.aclose()
 
     out.print(
-        f"Warmed {totals.warmed} files ({human(totals.warmed_bytes)}); "
+        f"Warmed {counted(totals.warmed, 'file')} ({human(totals.warmed_bytes)}); "
         f"{human(totals.transferred)} of file content came down to this machine "
         "for it."
     )
@@ -250,8 +250,9 @@ async def test_methods(session: Session, terminal: Terminal, *, every: bool) -> 
     if best is None:
         if trials[-1].works is None:
             out.print(
-                "There was nothing to test with: every planned file is cached "
-                "already, or none of the others is between 1 and 8 MiB."
+                "No method was seen to work, and nothing was left to test the "
+                "others with: the planned files are cached already, or too few "
+                "of the rest are between 1 and 8 MiB."
             )
         else:
             out.print(

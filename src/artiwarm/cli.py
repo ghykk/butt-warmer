@@ -133,7 +133,7 @@ def plan(
         bool, typer.Option("--list", help="Print every file still to be cached.")
     ] = False,
 ) -> None:
-    """Show what the next runs would cache, without changing anything."""
+    """Show what the next runs would cache, without fetching any of it."""
 
     async def command(session: Session, terminal: Terminal) -> int:
         tiers = session.cfg.select(tier)

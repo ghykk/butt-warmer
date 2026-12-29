@@ -265,8 +265,8 @@ def test_a_plan_counts_what_a_run_would_fetch_and_fetches_nothing(
     result = cli("plan")
     assert result.exit_code == 0
     assert cells(result, "base") == ["base", "3", "unknown", "0", "0"]
-    assert "takes at least 1 run(s)" in result.stdout
-    assert "The index gives no size for 3 file(s)" in result.stdout
+    assert "takes at least 1 run." in result.stdout
+    assert "The index gives no size for 3 files." in result.stdout
     assert not fake.cached
     assert not fake.sent("HEAD", URL)
     downloads = [
@@ -284,7 +284,7 @@ def test_a_plan_adds_up_the_sizes_an_index_gives(
     cli.configure('projects = ["app"]', limits="files_per_run = 2")
     result = cli("plan")
     assert cells(result, "base") == ["base", "3", "70 B", "0", "0"]
-    assert "takes about 2 run(s)" in result.stdout
+    assert "takes about 2 runs." in result.stdout
     assert "no size" not in result.stdout
     result = cli("plan", "--list")
     assert result.stdout.splitlines() == [
@@ -402,7 +402,7 @@ def test_a_run_says_why_it_stopped_early(cli: Cli) -> None:
     assert "Stopped early: the limit of 2 files per run." in result.stdout
     assert "The next run carries on." in result.stdout
     result = cli("run")
-    assert "Warmed 1 files" in result.stdout
+    assert "Warmed 1 file (" in result.stdout
     assert "The whole plan was covered." in result.stdout
 
 
@@ -430,7 +430,7 @@ def test_progress_goes_to_the_log_when_there_is_no_terminal(
 ) -> None:
     monkeypatch.setattr("artiwarm.commands.PROGRESS_LOG_SECONDS", 0.0)
     result = cli("run")
-    assert "So far: 1 files warmed (10 B), 0 already cached, 0 failed." in result.stderr
+    assert "So far: 1 file warmed (10 B), 0 already cached, 0 failed." in result.stderr
     assert "So far: 3 files warmed" in result.stderr
 
 
@@ -624,7 +624,7 @@ def test_probe_says_when_there_is_nothing_to_test_with(
         fake.store(file)
     result = cli("probe")
     assert result.exit_code == 1
-    assert "There was nothing to test with" in result.stdout
+    assert "nothing was left to test the others with" in result.stdout
 
 
 def test_probe_says_when_nothing_ever_reaches_the_cache(
