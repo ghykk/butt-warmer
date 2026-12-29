@@ -1001,7 +1001,10 @@ async def test_a_configured_url_that_is_none_to_httpx_fails_when_a_page_is_asked
     pypi: Linking, catalogs: Catalogs, art: Artifactory
 ) -> None:
     pypi.add_wheel("demo", "1.0")
-    catalog = catalogs(None, art=configured(art, f"https://{HOST}:port/artifactory"))
+    # Not through the checks of a configuration file, which may refuse such a
+    # URL: this is what the catalog does with one, however it got there.
+    cfg = art.cfg.model_copy(update={"url": f"https://{HOST}:port/artifactory"})
+    catalog = catalogs(None, art=Artifactory(cfg, art.http))
     with pytest.raises(httpx.InvalidURL, match="Invalid port"):
         await catalog.releases(DEMO)
     assert not pypi.requests
