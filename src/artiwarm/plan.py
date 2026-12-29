@@ -20,7 +20,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from artiwarm.artifactory import Artifactory
-from artiwarm.catalog import Catalog, note
+from artiwarm.catalog import Catalog, Memo, note
 from artiwarm.config import Config, SdistPolicy, Tier
 from artiwarm.http import Http
 from artiwarm.index import DistFile
@@ -28,6 +28,9 @@ from artiwarm.metadata import DEFAULT_BUILD_REQUIRES
 from artiwarm.resolve import Candidate, Need, Selector, resolve, run_all
 from artiwarm.state import State
 from artiwarm.targets import Interpreter, Target
+
+# How many build environments are kept in memory, each a few pins.
+MAX_BUILDS: Final = 50_000
 
 NO_SOLUTION: Final = (
     "installs without a consistent set of versions (newest of each planned)"
@@ -81,6 +84,20 @@ class _Install:
     latest: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class _Planned:
+    """What was planned for one patch release of a target's Python.
+
+    Attributes:
+        pins: One candidate per file.
+        patch_sensitive: Whether another patch release of the same Python
+            could get other files.
+    """
+
+    pins: tuple[Candidate, ...] = ()
+    patch_sensitive: bool = False
+
+
 class Planner:
     """Works out which files to cache for a tier."""
 
@@ -107,16 +124,19 @@ class Planner:
                 that must change nothing leaves this off.
         """
         self.stats: Counter[str] = Counter()
-        self._art = art
         self._exclude = cfg.exclude
         self._ahead = 2 * cfg.limits.lookups
         self._catalog = Catalog(
             cfg, art, state, pypi, read_files=read_files, stats=self.stats
         )
         self._selectors: dict[tuple[Interpreter, bool], Selector] = {}
+        self._builds: Memo[tuple[str, Selector], _Planned] = Memo(
+            MAX_BUILDS, lambda _: 1
+        )
 
     async def aclose(self) -> None:
         """Stop whatever the planner still has running."""
+        await self._builds.aclose()
         await self._catalog.aclose()
 
     async def plan(self, tier: Tier) -> AsyncGenerator[Item]:
@@ -147,7 +167,7 @@ class Planner:
                 for pin, file in chosen:
                     if file.key not in seen:
                         seen.add(file.key)
-                        yield self._item(pin, file, tier)
+                        yield _item(pin, file, tier)
         finally:
             for task in running:
                 task.cancel()
@@ -167,74 +187,129 @@ class Planner:
     ) -> list[tuple[Candidate, DistFile]]:
         """Plan one install on one target, for each patch release that matters."""
         pins: list[Candidate] = []
+        wanted = False
+        sensitive = self._patch_decides(install.requirements, target)
         for interpreter in target.interpreters:
-            preferred = interpreter is target.interpreters[0]
             selector = self._selector(target, interpreter, tier.sdist)
             roots = self._needs(install.requirements, interpreter)
-            sensitive = False
-            for release in range(install.latest):
-                if not roots:
-                    break
-                resolution = await resolve(roots, selector, self._catalog)
-                sensitive = sensitive or resolution.patch_sensitive
-                if not resolution.pins:
-                    if preferred and release == 0:
-                        self._note(NOT_INSTALLABLE, install, target)
-                    break
-                if preferred and not resolution.consistent:
-                    self._note(NO_SOLUTION, install, target)
-                found = [*resolution.pins]
-                if tier.sdist is SdistPolicy.ALWAYS:
-                    found += _sdists_beside_wheels(resolution.pins, selector)
-                pins += found
-                pins += await self._build_requirements(found, selector, frozenset())
-                # Next the release before this one, as an install of its own.
-                newest = resolution.pins[0].version
-                roots = tuple(replace(need, below=newest) for need in roots)
+            wanted = wanted or bool(roots)
+            planned = await self._newest_releases(install, tier, selector, roots)
+            pins += planned.pins
+            sensitive = sensitive or planned.patch_sensitive
             if not sensitive:
                 break  # every patch release of this Python gets the same files
+        if wanted and not pins:
+            self._note(NOT_INSTALLABLE, install.name, target)
         return [(pin, pin.file) for pin in pins]
 
+    async def _newest_releases(
+        self, install: _Install, tier: Tier, selector: Selector, roots: tuple[Need, ...]
+    ) -> _Planned:
+        """Plan one install on one patch release, for each release that is wanted.
+
+        Args:
+            install: What is installed, and in how many of its newest releases.
+            tier: The tier, which says when sdists are planned.
+            selector: The interpreter and platform to install on.
+            roots: The requirements of the install that apply there.
+        """
+        if not roots:
+            return _Planned()
+        preferred = selector.interpreter is selector.target.interpreters[0]
+        pins: list[Candidate] = []
+        sensitive = False
+        for _ in range(install.latest):
+            resolution = await resolve(roots, selector, self._catalog)
+            sensitive = sensitive or resolution.patch_sensitive
+            if not resolution.pins:
+                break
+            if preferred and not resolution.consistent:
+                self._note(NO_SOLUTION, install.name, selector.target)
+            found = [*resolution.pins]
+            if tier.sdist is SdistPolicy.ALWAYS:
+                found += _sdists_beside_wheels(resolution.pins, selector)
+            builds = await self._build_requirements(found, selector)
+            pins += found
+            pins += builds.pins
+            sensitive = sensitive or builds.patch_sensitive
+            # Next the release before this one, as an install of its own.
+            newest = resolution.pins[0].version
+            roots = tuple(replace(need, below=newest) for need in roots)
+        return _Planned(tuple(pins), sensitive)
+
     async def _build_requirements(
-        self, pins: Sequence[Candidate], selector: Selector, building: frozenset[str]
-    ) -> list[Candidate]:
+        self, pins: Sequence[Candidate], selector: Selector
+    ) -> _Planned:
         """Plan what building the sdists among some pins needs.
 
         pip builds each sdist in an environment of its own that holds nothing
-        but the build requirements, so each set is resolved by itself.
+        but the build requirements, so each set is resolved by itself. What
+        is installed from source there is built the same way, and so on
+        outwards. Each sdist is looked at once, which is also what ends the
+        search where sdists need each other to be built.
 
         Args:
             pins: What is going to be installed.
-            selector: The interpreter and platform the build runs on.
-            building: The sdists whose build led here, which are not built again.
+            selector: The interpreter and platform the builds run on.
         """
-        sdists = [
-            pin
-            for pin in pins
-            if not pin.file.is_wheel and pin.file.filename not in building
-        ]
-        found = await run_all(
-            self._build_environment(sdist, selector, building) for sdist in sdists
-        )
-        return [pin for environment in found for pin in environment]
+        found: list[Candidate] = []
+        sensitive = False
+        seen: set[str] = set()
+        level = pins
+        while level:
+            sdists = {
+                pin.file.filename: pin
+                for pin in level
+                if not pin.file.is_wheel and pin.file.filename not in seen
+            }
+            seen.update(sdists)
+            environments = await run_all(
+                self._build_environment(sdist, selector) for sdist in sdists.values()
+            )
+            level = [pin for environment in environments for pin in environment.pins]
+            found += level
+            sensitive = sensitive or any(
+                environment.patch_sensitive for environment in environments
+            )
+        return _Planned(tuple(found), sensitive)
 
     async def _build_environment(
-        self, sdist: Candidate, selector: Selector, building: frozenset[str]
-    ) -> list[Candidate]:
+        self, sdist: Candidate, selector: Selector
+    ) -> _Planned:
+        """Return what building one sdist needs, worked out once per interpreter.
+
+        That is the sdist's own build environment, without what the sdists
+        in it need to be built. An answer that waited for theirs would wait
+        for itself where sdists need each other.
+        """
+        return await self._builds.get(
+            (sdist.file.filename, selector),
+            lambda: self._resolve_build(sdist, selector),
+        )
+
+    async def _resolve_build(self, sdist: Candidate, selector: Selector) -> _Planned:
+        """Resolve what building one sdist needs, and count it if that cannot be had."""
         dependencies = await self._catalog.dependencies(sdist)
         requirements = (
             DEFAULT_BUILD_REQUIRES
             if dependencies is None
             else dependencies.build_requires
         )
+        target = selector.target
+        sensitive = self._patch_decides(requirements, target)
         roots = self._needs(requirements, selector.interpreter)
         if not roots:
-            return []
+            return _Planned(patch_sensitive=sensitive)
         resolution = await resolve(roots, selector, self._catalog)
-        inner = await self._build_requirements(
-            resolution.pins, selector, building | {sdist.file.filename}
-        )
-        return [*resolution.pins, *inner]
+        if selector.interpreter is target.interpreters[0]:
+            # Said once per target, for its preferred patch release.
+            name = f"what building {sdist.file.filename} needs,"
+            pinned = {pin.project for pin in resolution.pins}
+            if any(need.project not in pinned for need in roots):
+                self._note(NOT_INSTALLABLE, name, target)
+            elif not resolution.consistent:
+                self._note(NO_SOLUTION, name, target)
+        return _Planned(resolution.pins, sensitive or resolution.patch_sensitive)
 
     def _needs(
         self, requirements: Sequence[Requirement], interpreter: Interpreter
@@ -248,6 +323,16 @@ class Planner:
             and interpreter.applies(requirement.marker)
         )
 
+    def _patch_decides(
+        self, requirements: Sequence[Requirement], target: Target
+    ) -> bool:
+        """Say whether the patch release decides which requirements apply."""
+        kept = {
+            self._needs(requirements, interpreter)
+            for interpreter in target.interpreters
+        }
+        return len(kept) > 1
+
     def _selector(
         self, target: Target, interpreter: Interpreter, policy: SdistPolicy
     ) -> Selector:
@@ -260,24 +345,22 @@ class Planner:
             self._selectors[interpreter, sdists] = selector
         return selector
 
-    def _note(self, what: str, install: _Install, target: Target) -> None:
-        note(self.stats, what, f"{install.name} on {target}")
+    def _note(self, what: str, name: str, target: Target) -> None:
+        note(self.stats, what, f"{name} on {target}")
 
-    def _item(self, pin: Candidate, file: DistFile, tier: Tier) -> Item:
-        # A page that had to be read from PyPI links to PyPI. The file is
-        # still fetched through Artifactory, where its path is the same.
-        own = file.url.startswith(f"{self._art.cfg.url}/")
-        return Item(
-            key=file.key,
-            url=file.url if own else self._art.file_url(file.key),
-            project=pin.project,
-            version=str(pin.version),
-            filename=file.filename,
-            size=file.size,
-            sha256=file.sha256,
-            tier=tier.name,
-            metadata_url=f"{file.url}.metadata" if own and file.has_metadata else "",
-        )
+
+def _item(pin: Candidate, file: DistFile, tier: Tier) -> Item:
+    return Item(
+        key=file.key,
+        url=file.url,
+        project=pin.project,
+        version=str(pin.version),
+        filename=file.filename,
+        size=file.size,
+        sha256=file.sha256,
+        tier=tier.name,
+        metadata_url=f"{file.url}.metadata" if file.has_metadata else "",
+    )
 
 
 def _installs(tier: Tier) -> Iterator[_Install]:

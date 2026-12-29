@@ -12,15 +12,23 @@ import asyncio
 import logging
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from typing import Final, Generic, TypeVar
 
 import httpx
-from packaging.utils import NormalizedName
+from packaging.utils import NormalizedName, canonicalize_name
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.config import Config
 from artiwarm.http import Http
-from artiwarm.index import ACCEPT, EMPTY, IndexFormatError, Releases, parse
+from artiwarm.index import (
+    ACCEPT,
+    EMPTY,
+    UNAVAILABLE,
+    IndexFormatError,
+    Releases,
+    parse,
+)
 from artiwarm.metadata import Dependencies, MetadataReader
 from artiwarm.resolve import Candidate
 from artiwarm.state import State
@@ -34,9 +42,15 @@ MAX_FILES: Final = 200_000
 MAX_RECORDS: Final = 50_000
 # How often one kind of problem is reported in full before it is only counted.
 _SHOWN: Final = 5
-# When this many index pages have failed or were not found and none has been
-# served yet, Artifactory is taken not to serve the index at all.
+# When this many index pages have failed, were not found or listed no file, and
+# none has been served yet, Artifactory may not serve its index at all.
 _HOPELESS: Final = 5
+# A project that every PyPI index has. Its page tells an Artifactory that does
+# not serve its index from one that was asked for projects it does not have.
+_PROBE: Final = canonicalize_name("pip")
+# After this many requests in a row that did not reach PyPI, it is not asked
+# for pages any more.
+_PYPI_FAILURES: Final = 3
 
 INDEX_UNAVAILABLE: Final = "projects whose index page could not be read"
 INDEX_FROM_PYPI: Final = "index pages read from PyPI instead of Artifactory"
@@ -45,7 +59,7 @@ K = TypeVar("K")
 V = TypeVar("V")
 
 
-class _Memo(Generic[K, V]):
+class Memo(Generic[K, V]):
     """Values that are loaded once and kept while recently used.
 
     Callers that ask for the same key while it is loading share one load. A
@@ -53,6 +67,13 @@ class _Memo(Generic[K, V]):
     """
 
     def __init__(self, capacity: int, weigh: Callable[[V], int]) -> None:
+        """Start with nothing kept.
+
+        Args:
+            capacity: What the kept values may weigh together. The value that
+                was loaded last is kept whatever it weighs.
+            weigh: Says what one value weighs.
+        """
         self._capacity = capacity
         self._weigh = weigh
         self._held = 0
@@ -60,6 +81,14 @@ class _Memo(Generic[K, V]):
         self._loading: dict[K, asyncio.Task[V]] = {}
 
     async def get(self, key: K, load: Callable[[], Awaitable[V]]) -> V:
+        """Return the value of a key, loading it unless it is kept or on its way.
+
+        Args:
+            key: What the value is kept under.
+            load: Loads the value. What it raises reaches every caller that
+                waits for this load and is not kept, so the next call loads
+                again.
+        """
         if key in self._values:
             self._values.move_to_end(key)
             return self._values[key]
@@ -67,15 +96,11 @@ class _Memo(Generic[K, V]):
         if task is None:
             task = asyncio.ensure_future(self._load(key, load))
             self._loading[key] = task
-            # Mark a failure as seen even if every caller has gone away.
-            task.add_done_callback(lambda done: done.cancelled() or done.exception())
+            task.add_done_callback(lambda done: self._loaded(key, done))
         return await asyncio.shield(task)
 
     async def _load(self, key: K, load: Callable[[], Awaitable[V]]) -> V:
-        try:
-            value = await load()
-        finally:
-            del self._loading[key]
+        value = await load()
         self._values[key] = value
         self._held += self._weigh(value)
         while self._held > self._capacity and len(self._values) > 1:
@@ -83,11 +108,36 @@ class _Memo(Generic[K, V]):
             self._held -= self._weigh(dropped)
         return value
 
+    def _loaded(self, key: K, task: asyncio.Task[V]) -> None:
+        # Only the task can tell that a load is over: one that is cancelled
+        # before its first step never runs a line of its own.
+        del self._loading[key]
+        # Mark a failure as seen even if every caller has gone away.
+        if not task.cancelled():
+            task.exception()
+
     async def aclose(self) -> None:
+        """Stop the loads that are still running. What is kept stays."""
         tasks = list(self._loading.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _Answer:
+    """What Artifactory answered when it was asked for a project's page.
+
+    Attributes:
+        releases: The page, if one came that could be read.
+        problem: Why the answer does not show that Artifactory serves its
+            index; "" for a page that lists files.
+        missing: Whether Artifactory said that it does not have the project.
+    """
+
+    releases: Releases | None = None
+    problem: str = ""
+    missing: bool = False
 
 
 class Catalog:
@@ -117,6 +167,8 @@ class Catalog:
         self._art = art
         self._pypi = pypi
         self._pypi_url = cfg.pypi.url
+        self._pypi_failures = 0
+        self._pypi_given_up = False
         self._stats = stats
         self._slots = asyncio.Semaphore(cfg.limits.lookups)
         self._served = False
@@ -129,22 +181,32 @@ class Catalog:
             read_files=read_files,
             stats=stats,
         )
-        self._pages: _Memo[NormalizedName, Releases] = _Memo(
+        self._pages: Memo[NormalizedName, Releases] = Memo(
             MAX_FILES, lambda releases: releases.count + 1
         )
-        self._records: _Memo[str, Dependencies | None] = _Memo(MAX_RECORDS, lambda _: 1)
+        self._records: Memo[str, Dependencies | None] = Memo(MAX_RECORDS, lambda _: 1)
+        # What Artifactory answers for the page that every index has. It is
+        # asked for once, however many failing pages wait for the answer.
+        self._probe: Memo[NormalizedName, _Answer] = Memo(1, lambda _: 1)
 
     async def aclose(self) -> None:
         """Stop the loads that are still running."""
         await self._pages.aclose()
+        await self._probe.aclose()
         await self._records.aclose()
 
     async def releases(self, project: NormalizedName) -> Releases:
-        """Return a project's releases; none at all if its page cannot be had.
+        """Return a project's releases, every file with its address on Artifactory.
+
+        Returns:
+            The releases. There are none for a project that Artifactory does
+            not have, and for one whose page no source could deliver the
+            answer is ``UNAVAILABLE``, which is as empty and means that the
+            project may well have files.
 
         Raises:
-            ArtifactoryError: Artifactory rejected the credentials, or failed
-                on every index page that was asked for so far.
+            ArtifactoryError: Artifactory rejected the credentials, or serves
+                no index page at all.
         """
         return await self._pages.get(project, lambda: self._load_page(project))
 
@@ -159,58 +221,123 @@ class Catalog:
 
     async def _load_page(self, project: NormalizedName) -> Releases:
         async with self._slots:
-            missing = False
-            try:
-                response = await self._art.get_index(project)
-            except httpx.HTTPError as error:
-                problem = type(error).__name__
-            else:
-                missing = response.status_code == httpx.codes.NOT_FOUND
-                problem = f"Artifactory answered HTTP {response.status_code}"
-                if response.status_code == httpx.codes.OK:
-                    try:
-                        releases = await _parsed(response, project)
-                    except IndexFormatError as error:
-                        problem = str(error)
-                    else:
-                        self._served = True
-                        return releases
-            self._refused += 1
-            if not self._served and self._refused >= _HOPELESS:
-                msg = (
-                    f"Artifactory does not serve its index: the first "
-                    f"{self._refused} project pages all failed, the last with: "
-                    f"{problem} ({self._art.index_url(project)}). "
-                    "Not found for every project usually means that the "
-                    "account may read the repository but not make it fetch "
-                    "from PyPI, which takes the Deploy/Cache permission."
-                )
-                raise ArtifactoryError(msg)
-            if missing:
+            answer = await self._ask(project)
+            if answer.releases:
+                self._served = True
+                return answer.releases
+            await self._refuse(project, answer.problem)
+            if answer.releases is not None:
+                return answer.releases  # the page came, and it lists no file
+            if answer.missing:
                 # Artifactory does not have the project, so it cannot serve
                 # the project's files either, whatever PyPI lists.
                 self._count(INDEX_UNAVAILABLE, f"{project}: not in Artifactory")
                 return EMPTY
             # Artifactory has trouble with this page. PyPI lists the same files.
             if (releases := await self._page_from_pypi(project)) is not None:
-                self._count(INDEX_FROM_PYPI, f"{project}: {problem}")
+                self._count(INDEX_FROM_PYPI, f"{project}: {answer.problem}")
                 return releases
-            self._count(INDEX_UNAVAILABLE, f"{project}: {problem}")
-            return EMPTY
+            self._count(INDEX_UNAVAILABLE, f"{project}: {answer.problem}")
+            return UNAVAILABLE
+
+    async def _ask(self, project: NormalizedName) -> _Answer:
+        """Ask Artifactory for a project's page.
+
+        Raises:
+            ArtifactoryError: Artifactory rejected the credentials.
+        """
+        try:
+            response = await self._art.get_index(project)
+        except httpx.HTTPError as error:
+            return _Answer(problem=type(error).__name__)
+        if response.status_code != httpx.codes.OK:
+            return _Answer(
+                problem=f"Artifactory answered HTTP {response.status_code}",
+                missing=response.status_code == httpx.codes.NOT_FOUND,
+            )
+        try:
+            releases = await _parsed(response, project)
+        except IndexFormatError as error:
+            return _Answer(problem=str(error))
+        # A proxy's sign-in page is answered with 200 as well, and lists nothing.
+        return _Answer(releases, "" if releases else "a page that lists no file")
+
+    async def _refuse(self, project: NormalizedName, problem: str) -> None:
+        """Count a page that Artifactory did not serve; give up if it serves none.
+
+        Failures alone do not tell: the first pages that are answered may all
+        be of projects that Artifactory does not have. So before giving up,
+        Artifactory is asked for a page that every index has. That request
+        runs in the place of the failed one, which holds its slot meanwhile.
+
+        Raises:
+            ArtifactoryError: Artifactory serves no index page at all, or
+                rejected the credentials.
+        """
+        self._refused += 1
+        if self._served or self._refused < _HOPELESS:
+            return
+        probe = await self._probe.get(_PROBE, lambda: self._ask(_PROBE))
+        self._served = self._served or bool(probe.releases)
+        if not self._served:
+            msg = (
+                f"Artifactory does not serve its index: {self._refused} project "
+                f"pages failed and none was served, the last with: {problem} "
+                f"({self._art.index_url(project)}). The page of {_PROBE}, which "
+                f"every index has, failed as well: {probe.problem}. "
+                "Not found for every project usually means that the "
+                "account may read the repository but not make it fetch "
+                "from PyPI, which takes the Deploy/Cache permission."
+            )
+            raise ArtifactoryError(msg)
 
     async def _page_from_pypi(self, project: NormalizedName) -> Releases | None:
-        if self._pypi is None:
+        """Read a project's page from PyPI, as if Artifactory had served it."""
+        if self._pypi is None or self._pypi_given_up:
             return None
         url = f"{self._pypi_url}/{project}/"
         try:
             response = await self._pypi.request(
                 "GET", url, headers={"Accept": ACCEPT}, retries=1
             )
-            if response.status_code == httpx.codes.OK:
-                return await _parsed(response, project)
-        except (httpx.HTTPError, IndexFormatError):
-            pass
-        return None
+        except httpx.HTTPError:
+            self._pypi_failed()
+            return None
+        self._pypi_failures = 0
+        if response.status_code != httpx.codes.OK:
+            return None
+        try:
+            releases = await _parsed(response, project)
+        except IndexFormatError:
+            return None
+        return self._on_artifactory(releases)
+
+    def _on_artifactory(self, releases: Releases) -> Releases:
+        """Address the files of a page from PyPI where Artifactory serves them.
+
+        A file has the same path there. Artifactory's own page did not come,
+        so it offered no metadata file; the digest that PyPI gives for that
+        file stays, because it is the digest of the same file.
+        """
+        files = {
+            version: tuple(
+                replace(file, url=self._art.file_url(file.key), has_metadata=False)
+                for file in found
+            )
+            for version, found in releases.files.items()
+        }
+        return Releases(files, releases.versions, releases.count)
+
+    def _pypi_failed(self) -> None:
+        self._pypi_failures += 1
+        if self._pypi_failures >= _PYPI_FAILURES and not self._pypi_given_up:
+            # A flag of its own: an answer that was under way when the count
+            # was reached sets the count back, and must not bring PyPI back.
+            self._pypi_given_up = True
+            log.warning(
+                "PyPI cannot be reached from here. For the rest of this run "
+                "index pages are read from Artifactory only."
+            )
 
     def _count(self, what: str, detail: str) -> None:
         note(self._stats, what, detail)

@@ -15,13 +15,13 @@ from typing import Final
 import httpx
 import pytest
 from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
+from packaging.utils import NormalizedName, canonicalize_name
 from packaging.version import Version
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
-from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE, Catalog, note
+from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE, Catalog, Memo, note
 from artiwarm.http import Http, new_client
-from artiwarm.index import ACCEPT, DistFile, Releases
+from artiwarm.index import ACCEPT, EMPTY, UNAVAILABLE, DistFile, Releases
 from artiwarm.metadata import FROM_SIBLING, READ_THROUGH_ARTIFACTORY, UNREADABLE
 from artiwarm.resolve import Candidate
 from artiwarm.state import State
@@ -39,15 +39,19 @@ from tests.fake_pypi import (
 DEMO: Final = canonicalize_name("demo")
 OTHER: Final = canonicalize_name("other")
 PAGES: Final = f"{URL}/api/pypi/{REPO}/simple/"
-# The ways in which Artifactory does not give a page, and what the log calls each.
+# The ways in which Artifactory does not give a page, and what the log calls each
+# for the project whose name stands in the braces.
 TROUBLES: Final = {
     "HTTP 404": "Artifactory answered HTTP 404",
     "HTTP 500": "Artifactory answered HTTP 500",
-    "a garbled page": "unreadable index page for demo",
+    "a garbled page": "unreadable index page for {}",
     "no connection": "ConnectError",
 }
 # Those that leave PyPI as a place to read the page from.
 PASSING: Final = ["HTTP 500", "a garbled page", "no connection"]
+# What a proxy in front of Artifactory answers, with status 200, to whoever has
+# not signed in.
+SIGN_IN: Final = "<html><body><form action='/login'>Sign in</form></body></html>"
 
 
 async def no_sleep(_: float) -> None:
@@ -64,20 +68,24 @@ class Door:
     """The way to the fake Artifactory, which a test can shut and watch.
 
     Attributes:
+        inside: What answers the requests that get through. A test may put
+            another server there.
         waiting: How many requests have arrived and are not answered yet.
         most: The largest number that this ever was.
     """
 
     def __init__(self, inside: httpx.AsyncBaseTransport) -> None:
-        self._inside = inside
+        self.inside = inside
         self._open = asyncio.Event()
         self._open.set()
+        self._held = ""
         self._arrival = asyncio.Event()
         self.waiting = 0
         self.most = 0
 
-    def shut(self) -> None:
-        """Hold every request up from now on."""
+    def shut(self, part: str = "") -> None:
+        """Hold up, from now on, every request whose URL contains a text."""
+        self._held = part
         self._open.clear()
 
     def open(self) -> None:
@@ -96,8 +104,9 @@ class Door:
         self.most = max(self.most, self.waiting)
         self._arrival.set()
         try:
-            await self._open.wait()
-            return await self._inside.handle_async_request(request)
+            if self._held in str(request.url):
+                await self._open.wait()
+            return await self.inside.handle_async_request(request)
         finally:
             self.waiting -= 1
 
@@ -169,15 +178,30 @@ async def catalogs(
     await catalogs.aclose()
 
 
-def spoil(pypi: FakePyPI, trouble: str, project: str = "demo") -> None:
-    """Make Artifactory fail on a project's page; "*" is every project."""
+def spoil(pypi: FakePyPI, trouble: str, *projects: str) -> None:
+    """Make Artifactory fail on the pages of some projects, or else on that of demo.
+
+    An Artifactory without a connection fails on every page.
+    """
+    spoilt = projects or ("demo",)
     match trouble:
         case "no connection":
             pypi.unreachable.add(HOST)
         case "a garbled page":
-            pypi.garbled.add(project)
+            pypi.garbled.update(spoilt)
         case _:
-            pypi.index_status[project] = int(trouble.removeprefix("HTTP "))
+            status = int(trouble.removeprefix("HTTP "))
+            pypi.index_status.update(dict.fromkeys(spoilt, status))
+
+
+def said(trouble: str, project: str = "demo") -> str:
+    """Return what the log and an error call a trouble with a project's page."""
+    return TROUBLES[trouble].format(project)
+
+
+def names(letters: str) -> list[NormalizedName]:
+    """Name one project per letter."""
+    return [canonicalize_name(letter) for letter in letters]
 
 
 def pages_asked(pypi: FakePyPI) -> list[str]:
@@ -268,7 +292,8 @@ async def test_a_project_that_artifactory_does_not_have_has_no_releases(
     pypi.add_wheel("demo", "1.0")
     pypi.index_status["demo"] = 404
     releases = await catalogs(direct).releases(DEMO)
-    assert not releases
+    # Absent, which is not the same as a page that could not be read.
+    assert releases is EMPTY
     assert releases.versions == ()
     assert catalogs.stats == {INDEX_UNAVAILABLE: 1}
     assert f"{INDEX_UNAVAILABLE}: demo: not in Artifactory" in caplog.messages
@@ -284,15 +309,44 @@ async def test_a_page_that_artifactory_fails_on_is_read_from_pypi(
     caplog: pytest.LogCaptureFixture,
     trouble: str,
 ) -> None:
-    hosted = pypi.add_wheel("demo", "1.0")
+    pypi.add_wheel("demo", "1.0")
     spoil(pypi, trouble)
     releases = await catalogs(direct).releases(DEMO)
-    assert [file.url for file in releases.files[Version("1.0")]] == [hosted.pypi_url]
+    assert releases.versions == (Version("1.0"),)
     assert catalogs.stats == {INDEX_FROM_PYPI: 1}
-    assert f"{INDEX_FROM_PYPI}: demo: {TROUBLES[trouble]}" in caplog.text
+    assert f"{INDEX_FROM_PYPI}: demo: {said(trouble)}" in caplog.text
     [request] = pypi.sent("GET", PYPI_SIMPLE)
     assert request.url == f"{PYPI_SIMPLE}/demo/"
     assert request.headers["Accept"] == ACCEPT
+
+
+async def test_the_files_of_a_page_from_pypi_are_addressed_on_artifactory(
+    pypi: FakePyPI, catalogs: Catalogs, direct: Http, art: Artifactory
+) -> None:
+    old = pypi.add_wheel("demo", "1.0")
+    new = pypi.add_wheel("demo", "2.0")
+    source = pypi.add_sdist("demo", "2.0", {})
+    pypi.index_status["demo"] = 500
+    releases = await catalogs(direct).releases(DEMO)
+    assert releases.versions == (Version("2.0"), Version("1.0"))
+    assert releases.count == 3
+    listed = [*releases.files[Version("2.0")], *releases.files[Version("1.0")]]
+    assert [file.url for file in listed] == [
+        art.file_url(new.key),
+        art.file_url(source.key),
+        art.file_url(old.key),
+    ]
+    assert listed[0].url == new.artifactory_url
+    assert [file.key for file in listed] == [new.key, source.key, old.key]
+    assert [file.sha256 for file in listed] == [new.sha256, source.sha256, old.sha256]
+    # PyPI offers the metadata of its wheels on their own. Artifactory's page,
+    # which did not come, has offered nothing. The digest holds for both.
+    assert [file.has_metadata for file in listed] == [False, False, False]
+    assert [file.metadata_sha256 for file in listed] == [
+        new.metadata_sha256,
+        "",
+        old.metadata_sha256,
+    ]
 
 
 @pytest.mark.parametrize("trouble", PASSING)
@@ -304,9 +358,12 @@ async def test_without_pypi_a_page_that_artifactory_fails_on_is_given_up(
 ) -> None:
     pypi.add_wheel("demo", "1.0")
     spoil(pypi, trouble)
-    assert not await catalogs(None).releases(DEMO)
+    releases = await catalogs(None).releases(DEMO)
+    # Not read, which is not the same as a project without files.
+    assert releases is UNAVAILABLE
+    assert not releases
     assert catalogs.stats == {INDEX_UNAVAILABLE: 1}
-    assert f"{INDEX_UNAVAILABLE}: demo: {TROUBLES[trouble]}" in caplog.text
+    assert f"{INDEX_UNAVAILABLE}: demo: {said(trouble)}" in caplog.text
 
 
 async def test_a_page_that_pypi_cannot_be_reached_for_either_is_given_up(
@@ -315,7 +372,7 @@ async def test_a_page_that_pypi_cannot_be_reached_for_either_is_given_up(
     pypi.add_wheel("demo", "1.0")
     pypi.index_status["demo"] = 500
     pypi.unreachable.add(PYPI_HOST)
-    assert not await catalogs(direct).releases(DEMO)
+    assert await catalogs(direct).releases(DEMO) is UNAVAILABLE
     assert catalogs.stats == {INDEX_UNAVAILABLE: 1}
     assert pypi.sent("GET", PYPI_SIMPLE)
 
@@ -324,7 +381,7 @@ async def test_a_page_that_pypi_does_not_have_either_is_given_up(
     pypi: FakePyPI, catalogs: Catalogs, direct: Http
 ) -> None:
     pypi.index_status["demo"] = 500
-    assert not await catalogs(direct).releases(DEMO)
+    assert await catalogs(direct).releases(DEMO) is UNAVAILABLE
     assert catalogs.stats == {INDEX_UNAVAILABLE: 1}
     assert pypi.sent("GET", PYPI_SIMPLE)
 
@@ -338,9 +395,22 @@ async def test_a_page_that_pypi_garbles_as_well_is_given_up(
     pypi.index_status["demo"] = 500
     garbling = Http(new_client(transport=httpx.MockTransport(garble)), retries=0)
     try:
-        assert not await catalogs(garbling).releases(DEMO)
+        assert await catalogs(garbling).releases(DEMO) is UNAVAILABLE
     finally:
         await garbling.aclose()
+    assert catalogs.stats == {INDEX_UNAVAILABLE: 1}
+
+
+async def test_a_page_that_could_not_be_read_is_not_asked_for_again(
+    pypi: FakePyPI, catalogs: Catalogs
+) -> None:
+    pypi.add_wheel("demo", "1.0")
+    pypi.index_status["demo"] = 500
+    catalog = catalogs(None)
+    assert await catalog.releases(DEMO) is UNAVAILABLE
+    del pypi.index_status["demo"]
+    assert await catalog.releases(DEMO) is UNAVAILABLE
+    assert pages_asked(pypi) == ["demo"]
     assert catalogs.stats == {INDEX_UNAVAILABLE: 1}
 
 
@@ -368,24 +438,214 @@ async def test_a_page_that_could_not_be_loaded_is_asked_for_again(
     assert pages_asked(pypi) == ["demo", "demo"]
 
 
+# -- a PyPI that cannot be reached ---------------------------------------------
+
+
+async def test_pypi_is_not_asked_for_pages_any_more_once_three_did_not_reach_it(
+    pypi: FakePyPI, catalogs: Catalogs, direct: Http, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in ("demo", *"abcdef"):
+        pypi.add_wheel(name, "1.0")
+    pypi.index_status.update({"*": 500, "demo": 200})
+    pypi.unreachable.add(PYPI_HOST)
+    catalog = catalogs(direct)
+    assert await catalog.releases(DEMO)
+    for name in names("abcde"):
+        assert await catalog.releases(name) is UNAVAILABLE
+    # For the rest of the run, whatever becomes of PyPI.
+    pypi.unreachable.clear()
+    assert await catalog.releases(canonicalize_name("f")) is UNAVAILABLE
+    # Each of the three was tried twice.
+    assert [request.url.path for request in pypi.sent("GET", PYPI_SIMPLE)] == [
+        "/simple/a/",
+        "/simple/a/",
+        "/simple/b/",
+        "/simple/b/",
+        "/simple/c/",
+        "/simple/c/",
+    ]
+    assert catalogs.stats == {INDEX_UNAVAILABLE: 6}
+    assert caplog.text.count("PyPI cannot be reached from here") == 1
+
+
+async def test_an_answer_from_pypi_whatever_it_says_starts_the_count_afresh(
+    pypi: FakePyPI, catalogs: Catalogs, direct: Http
+) -> None:
+    for name in ("demo", *"abcde"):
+        pypi.add_wheel(name, "1.0")
+    pypi.index_status.update({"*": 500, "demo": 200})
+    catalog = catalogs(direct)
+    assert await catalog.releases(DEMO)
+    pypi.unreachable.add(PYPI_HOST)
+    for name in names("ab"):
+        assert await catalog.releases(name) is UNAVAILABLE
+    pypi.unreachable.clear()
+    # PyPI answers that it does not have this one, which is an answer.
+    assert await catalog.releases(canonicalize_name("ghost")) is UNAVAILABLE
+    pypi.unreachable.add(PYPI_HOST)
+    for name in names("cd"):
+        assert await catalog.releases(name) is UNAVAILABLE
+    pypi.unreachable.clear()
+    assert await catalog.releases(canonicalize_name("e"))
+    assert catalogs.stats == {INDEX_UNAVAILABLE: 5, INDEX_FROM_PYPI: 1}
+
+
+async def test_an_answer_that_was_under_way_does_not_bring_pypi_back(
+    pypi: FakePyPI, catalogs: Catalogs
+) -> None:
+    inside = pypi.pypi()
+    asked = asyncio.Event()
+    answer = asyncio.Event()
+
+    async def slow_for_one(request: httpx.Request) -> httpx.Response:
+        if "/slow/" not in request.url.path:
+            return await inside.handle_async_request(request)
+        asked.set()
+        await answer.wait()
+        return httpx.Response(404)
+
+    for name in ("demo", *"abcd"):
+        pypi.add_wheel(name, "1.0")
+    pypi.index_status.update({"*": 500, "demo": 200})
+    pypi.unreachable.add(PYPI_HOST)
+    client = new_client(transport=httpx.MockTransport(slow_for_one))
+    direct = Http(client, retries=0, sleep=no_sleep)
+    try:
+        catalog = catalogs(direct)
+        assert await catalog.releases(DEMO)
+        slow = asyncio.ensure_future(catalog.releases(canonicalize_name("slow")))
+        async with asyncio.timeout(10):
+            await asked.wait()
+        for name in names("abc"):
+            assert await catalog.releases(name) is UNAVAILABLE
+        answer.set()
+        assert await slow is UNAVAILABLE
+        pypi.unreachable.clear()
+        assert await catalog.releases(canonicalize_name("d")) is UNAVAILABLE
+    finally:
+        await direct.aclose()
+    assert not pypi.sent("GET", f"{PYPI_SIMPLE}/d/")
+
+
 # -- an Artifactory that serves no index at all --------------------------------
 
 
-@pytest.mark.parametrize("trouble", ["HTTP 404", "HTTP 500", "no connection"])
-async def test_artifactory_is_given_up_on_when_none_of_its_first_pages_can_be_had(
+@pytest.mark.parametrize("trouble", list(TROUBLES))
+async def test_artifactory_is_given_up_on_when_it_serves_no_page_and_not_that_of_pip(
     pypi: FakePyPI, catalogs: Catalogs, trouble: str
 ) -> None:
-    spoil(pypi, trouble, "*")
+    spoil(pypi, trouble, *"abcdef", "pip")
     catalog = catalogs(None)
-    for name in "abcd":
-        assert not await catalog.releases(canonicalize_name(name))
+    for name in names("abcd"):
+        assert not await catalog.releases(name)
     with pytest.raises(ArtifactoryError) as failure:
         await catalog.releases(canonicalize_name("e"))
     message = str(failure.value)
-    assert "the first 5 project pages all failed" in message
-    assert f"the last with: {TROUBLES[trouble]} ({PAGES}e/)" in message
+    assert "5 project pages failed and none was served" in message
+    assert f"the last with: {said(trouble, 'e')}" in message
+    assert f"({PAGES}e/)" in message
+    assert "The page of pip, which every index has, failed as well" in message
+    assert f"failed as well: {said(trouble, 'pip')}" in message
     assert "takes the Deploy/Cache permission" in message
+    assert pages_asked(pypi) == [*"abcde", "pip"]
+    # That is settled. The next page that fails says so again, without asking.
+    with pytest.raises(ArtifactoryError, match="6 project pages failed"):
+        await catalog.releases(canonicalize_name("f"))
+    assert pages_asked(pypi) == [*"abcde", "pip", "f"]
     assert catalogs.stats == {INDEX_UNAVAILABLE: 4}
+
+
+async def test_projects_that_artifactory_does_not_have_do_not_mean_that_it_serves_none(
+    pypi: FakePyPI, catalogs: Catalogs
+) -> None:
+    pypi.add_wheel("pip", "26.0")
+    pypi.add_wheel("demo", "1.0")
+    catalog = catalogs(None)
+    for name in names("abcdefgh"):
+        assert await catalog.releases(name) is EMPTY
+    assert await catalog.releases(DEMO)
+    # The fifth failure in a row made the catalog ask, once and for all.
+    assert pages_asked(pypi) == [*"abcde", "pip", *"fgh", "demo"]
+    assert catalogs.stats == {INDEX_UNAVAILABLE: 8}
+
+
+async def test_failures_that_are_answered_before_the_first_good_page_are_no_error(
+    pypi: FakePyPI, door: Door, catalogs: Catalogs
+) -> None:
+    pypi.add_wheel("pip", "26.0")
+    pypi.add_wheel("demo", "1.0")
+    catalog = catalogs(None, lookups=12)
+    door.shut("/demo/")
+    good = asyncio.ensure_future(catalog.releases(DEMO))
+    await door.crowd(1)
+    absent = await asyncio.gather(*map(catalog.releases, names("abcdefg")))
+    assert all(releases is EMPTY for releases in absent)
+    door.open()
+    assert (await good).versions == (Version("1.0"),)
+    assert catalogs.stats == {INDEX_UNAVAILABLE: 7}
+
+
+async def test_the_page_of_pip_is_asked_for_once_however_many_failures_wait_for_it(
+    pypi: FakePyPI, door: Door, catalogs: Catalogs
+) -> None:
+    pypi.add_wheel("pip", "26.0")
+    catalog = catalogs(None, lookups=12)
+    door.shut("/pip/")
+    loading = asyncio.gather(*map(catalog.releases, names("abcdefg")))
+    await door.crowd(1)
+    await settle()
+    door.open()
+    assert all(releases is EMPTY for releases in await loading)
+    assert pages_asked(pypi).count("pip") == 1
+
+
+async def test_every_failure_that_waited_for_the_page_of_pip_ends_in_the_same_error(
+    pypi: FakePyPI, door: Door, catalogs: Catalogs
+) -> None:
+    catalog = catalogs(None, lookups=12)
+    door.shut("/pip/")
+    loading = asyncio.gather(
+        *map(catalog.releases, names("abcdefg")), return_exceptions=True
+    )
+    await door.crowd(1)
+    await settle()
+    door.open()
+    answers = await loading
+    assert all(answer is EMPTY for answer in answers[:4])
+    assert [type(answer) for answer in answers[4:]] == [ArtifactoryError] * 3
+    assert all("7 project pages failed" in str(answer) for answer in answers[4:])
+    assert pages_asked(pypi).count("pip") == 1
+
+
+async def test_a_page_that_is_served_while_that_of_pip_is_waited_for_is_proof_enough(
+    pypi: FakePyPI, door: Door, catalogs: Catalogs
+) -> None:
+    pypi.add_wheel("demo", "1.0")
+    catalog = catalogs(None, lookups=12)
+    door.shut("/pip/")
+    absent = asyncio.gather(*map(catalog.releases, names("abcde")))
+    await door.crowd(1)
+    assert await catalog.releases(DEMO)
+    # Artifactory does not have pip either, which no longer matters.
+    door.open()
+    assert all(releases is EMPTY for releases in await absent)
+    assert await catalog.releases(canonicalize_name("f")) is EMPTY
+
+
+async def test_the_page_of_pip_is_asked_for_in_the_place_of_the_page_that_failed(
+    pypi: FakePyPI, door: Door, catalogs: Catalogs
+) -> None:
+    pypi.add_wheel("pip", "26.0")
+    catalog = catalogs(None, lookups=1)
+    door.shut("/pip/")
+    loading = asyncio.gather(*map(catalog.releases, names("abcdefg")))
+    await door.crowd(1)
+    await settle()
+    # No more requests are under way than there may be: the rest wait their turn.
+    assert pages_asked(pypi) == [*"abcde"]
+    door.open()
+    assert all(releases is EMPTY for releases in await loading)
+    assert pages_asked(pypi) == [*"abcde", "pip", *"fg"]
 
 
 async def test_pages_read_from_pypi_do_not_show_that_artifactory_serves_its_index(
@@ -395,11 +655,32 @@ async def test_pages_read_from_pypi_do_not_show_that_artifactory_serves_its_inde
         pypi.add_wheel(name, "1.0")
     pypi.index_status["*"] = 500
     catalog = catalogs(direct)
-    for name in "abcd":
-        assert await catalog.releases(canonicalize_name(name))
+    for name in names("abcd"):
+        assert await catalog.releases(name)
     with pytest.raises(ArtifactoryError, match="does not serve its index"):
         await catalog.releases(canonicalize_name("e"))
     assert catalogs.stats == {INDEX_FROM_PYPI: 4}
+
+
+async def test_a_sign_in_page_for_every_project_does_not_pass_for_an_index(
+    pypi: FakePyPI, door: Door, catalogs: Catalogs, direct: Http
+) -> None:
+    for name in "abcde":
+        pypi.add_wheel(name, "1.0")
+    door.inside = httpx.MockTransport(lambda _: httpx.Response(200, html=SIGN_IN))
+    catalog = catalogs(direct)
+    for name in names("abcd"):
+        releases = await catalog.releases(name)
+        # A page came and was read. That it lists nothing is its answer.
+        assert not releases
+        assert releases is not UNAVAILABLE
+    with pytest.raises(ArtifactoryError) as failure:
+        await catalog.releases(canonicalize_name("e"))
+    message = str(failure.value)
+    assert f"the last with: a page that lists no file ({PAGES}e/)" in message
+    assert "failed as well: a page that lists no file." in message
+    assert not catalogs.stats
+    assert not pypi.sent("GET", PYPI_SIMPLE)
 
 
 @pytest.mark.parametrize("status", [404, 500])
@@ -409,12 +690,13 @@ async def test_after_one_page_was_served_no_number_of_failures_is_an_error(
     pypi.add_wheel("demo", "1.0")
     pypi.index_status.update({"*": status, "demo": 200})
     catalog = catalogs(None)
-    for name in "abcd":
-        assert not await catalog.releases(canonicalize_name(name))
+    for name in names("abcd"):
+        assert not await catalog.releases(name)
     assert await catalog.releases(DEMO)
-    for name in "efghijkl":
-        assert not await catalog.releases(canonicalize_name(name))
+    for name in names("efghijkl"):
+        assert not await catalog.releases(name)
     assert catalogs.stats == {INDEX_UNAVAILABLE: 12}
+    assert "pip" not in pages_asked(pypi)
 
 
 # -- dependencies --------------------------------------------------------------
@@ -586,6 +868,41 @@ async def test_closing_the_catalog_stops_the_loads_that_are_still_running(
         await page
     with pytest.raises(asyncio.CancelledError):
         await record
+
+
+async def test_a_load_that_was_stopped_before_it_began_starts_when_asked_for() -> None:
+    loads = 0
+
+    async def load() -> str:
+        nonlocal loads
+        loads += 1
+        return "value"
+
+    memo: Memo[str, str] = Memo(10, len)
+    caller = asyncio.ensure_future(memo.get("key", load))
+    # The caller has put the load on the list. The load has not taken a step.
+    await asyncio.sleep(0)
+    await memo.aclose()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert loads == 0
+    assert await memo.get("key", load) == "value"
+    assert loads == 1
+
+
+async def test_a_closed_catalog_loads_a_page_that_it_was_only_about_to_load(
+    pypi: FakePyPI, catalogs: Catalogs
+) -> None:
+    pypi.add_wheel("demo", "1.0")
+    catalog = catalogs(None)
+    caller = asyncio.ensure_future(catalog.releases(DEMO))
+    await asyncio.sleep(0)
+    await catalog.aclose()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert not pypi.requests
+    assert (await catalog.releases(DEMO)).versions == (Version("1.0"),)
+    assert pages_asked(pypi) == ["demo"]
 
 
 async def test_a_caller_that_gives_up_does_not_stop_the_load_for_the_others(
