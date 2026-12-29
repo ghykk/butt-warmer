@@ -4,6 +4,9 @@
 name: CI
 
 on:
+  # No "branches" filter on purpose. A pull request stacked on another one targets
+  # that one's branch, not master, and is checked like any other. Each run tests
+  # the pull request merged into the branch it targets at that moment.
   pull_request:
   push:
     branches: [master]
@@ -135,8 +138,13 @@ jobs:
           # trust store. They get the oldest and the newest Python.
           - { os: windows-latest, python: "3.11" }
           - { os: windows-latest, python: "3.15" }
-          - { os: macos-latest, python: "3.11" }
-          - { os: macos-latest, python: "3.15" }
+          # Intel Macs, because GitHub is short of the Apple silicon ones that
+          # macos-latest asks for: since November 2026 a job can wait 15 minutes
+          # for one and then be cancelled, which fails the whole run. This is the
+          # same macOS on the other processor, and what the tests need is macOS.
+          # Go back to macos-latest when the shortage is over.
+          - { os: macos-26-intel, python: "3.11" }
+          - { os: macos-26-intel, python: "3.15" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
