@@ -22,7 +22,7 @@ from packaging.version import Version
 from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE, Catalog, Memo, note
 from artiwarm.http import Http, new_client
-from artiwarm.index import ACCEPT, EMPTY, UNAVAILABLE, DistFile, Releases
+from artiwarm.index import ACCEPT, EMPTY, UNAVAILABLE, DistFile, Releases, parse
 from artiwarm.metadata import FROM_SIBLING, READ_THROUGH_ARTIFACTORY, UNREADABLE
 from artiwarm.resolve import Candidate
 from artiwarm.state import State
@@ -348,6 +348,25 @@ async def test_the_files_of_a_page_from_pypi_are_addressed_on_artifactory(
         "",
         old.metadata_sha256,
     ]
+
+
+async def test_a_page_from_artifactory_is_read_off_the_event_loop(
+    pypi: FakePyPI, catalogs: Catalogs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads: set[int] = set()
+
+    def watched(
+        body: str, content_type: str, base_url: str, project: NormalizedName
+    ) -> Releases:
+        threads.add(threading.get_ident())
+        return parse(body, content_type, base_url, project)
+
+    monkeypatch.setattr("artiwarm.catalog.parse", watched)
+    pypi.add_wheel("demo", "1.0")
+    assert (await catalogs(None).releases(DEMO)).count == 1
+    # A large page takes long enough to keep the downloads waiting.
+    assert threads
+    assert threading.get_ident() not in threads
 
 
 async def test_the_files_of_a_page_from_pypi_are_addressed_off_the_event_loop(
@@ -1061,6 +1080,26 @@ async def test_the_page_used_longest_ago_makes_room_for_a_new_one(
     assert pages_asked(pypi) == ["a", "b", "c"]
     await catalog.releases(second)
     assert pages_asked(pypi) == ["a", "b", "c", "b"]
+
+
+@pytest.mark.parametrize("trouble", ["HTTP 404", "HTTP 500"])
+async def test_a_project_without_a_page_is_counted_once_whatever_made_room_since(
+    pypi: FakePyPI,
+    catalogs: Catalogs,
+    monkeypatch: pytest.MonkeyPatch,
+    trouble: str,
+) -> None:
+    # There is room for one page with a file.
+    monkeypatch.setattr("artiwarm.catalog.MAX_FILES", 2)
+    spoil(pypi, trouble)
+    pypi.add_wheel("other", "1.0")
+    catalog = catalogs(None)
+    first = await catalog.releases(DEMO)
+    assert not first
+    await catalog.releases(OTHER)
+    assert await catalog.releases(DEMO) is first
+    assert pages_asked(pypi) == ["demo", "other"]
+    assert catalogs.stats == {INDEX_UNAVAILABLE: 1}
 
 
 async def test_a_page_with_many_files_takes_the_room_of_several(

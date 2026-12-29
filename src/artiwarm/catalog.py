@@ -184,6 +184,11 @@ class Catalog:
         self._pages: Memo[NormalizedName, Releases] = Memo(
             MAX_FILES, lambda releases: releases.count + 1
         )
+        # The projects without a page, each with what was answered for it.
+        # They are kept apart from the pages, which make room for each other:
+        # a project that is asked for again is neither looked up nor counted
+        # again.
+        self._absent: dict[NormalizedName, Releases] = {}
         self._records: Memo[str, Dependencies | None] = Memo(MAX_RECORDS, lambda _: 1)
         # What Artifactory answers for the page that every index has. It is
         # asked for once, however many failing pages wait for the answer.
@@ -220,6 +225,8 @@ class Catalog:
         return await self._records.get(candidate.file.filename, load)
 
     async def _load_page(self, project: NormalizedName) -> Releases:
+        if (absent := self._absent.get(project)) is not None:
+            return absent
         async with self._slots:
             answer = await self._ask(project)
             if answer.releases:
@@ -232,12 +239,14 @@ class Catalog:
                 # Artifactory does not have the project, so it cannot serve
                 # the project's files either, whatever PyPI lists.
                 self._count(INDEX_UNAVAILABLE, f"{project}: not in Artifactory")
+                self._absent[project] = EMPTY
                 return EMPTY
             # Artifactory has trouble with this page. PyPI lists the same files.
             if (releases := await self._page_from_pypi(project)) is not None:
                 self._count(INDEX_FROM_PYPI, f"{project}: {answer.problem}")
                 return releases
             self._count(INDEX_UNAVAILABLE, f"{project}: {answer.problem}")
+            self._absent[project] = UNAVAILABLE
             return UNAVAILABLE
 
     async def _ask(self, project: NormalizedName) -> _Answer:

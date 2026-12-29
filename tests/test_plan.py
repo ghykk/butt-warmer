@@ -994,6 +994,25 @@ async def test_a_build_requirement_that_only_the_first_patch_releases_have_is_pl
     assert not planner.stats
 
 
+async def test_an_sdist_that_every_patch_release_lacks_something_to_build_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # Each patch release has what the other lacks, and none can build app.
+    members = source("app", "1.0", requires=["lib"], build=["early", "late"])
+    app = pypi.add_sdist("app", "1.0", members)
+    # Another sdist that every patch release can build does not help.
+    lib = pypi.add_sdist("lib", "1.0", source("lib", "1.0", build=[]))
+    early = pypi.add_wheel("early", "1.0", requires_python="<3.12.3")
+    late = pypi.add_wheel("late", "1.0", requires_python=">=3.12.3")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        lib.filename,
+        late.filename,
+        early.filename,
+    ]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+
+
 async def test_a_build_requirement_is_missing_whatever_another_sdist_is_built_with(
     pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1027,6 +1046,120 @@ async def test_both_kinds_of_trouble_with_building_one_sdist_are_counted(
         new.filename,
     ]
     assert planner.stats == {NO_SOLUTION: 1, NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_what_the_first_patch_release_cannot_build_an_sdist_with_is_no_trouble(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker"]))
+    maker = pypi.add_wheel("maker", "1.0", requires=["helper"])
+    helper = pypi.add_wheel("helper", "1.0", requires_python=">=3.12.3")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        maker.filename,
+        helper.filename,
+    ]
+    assert not planner.stats
+
+
+async def test_what_the_later_patch_releases_cannot_build_an_sdist_with_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker"]))
+    maker = pypi.add_wheel("maker", "1.0", requires=["helper"])
+    helper = pypi.add_wheel("helper", "1.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        maker.filename,
+        helper.filename,
+    ]
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_build_requirements_that_do_not_fit_where_each_has_a_file_are_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The newest patch release lacks maker, so it does not tell whether the
+    # rest fits; the first ones have a file of each.
+    build = ["maker", "lib<2", "lib>=2"]
+    pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    pypi.add_wheel("maker", "1.0", requires_python="<3.12.3")
+    pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("lib", "2.0")
+    planned = await plan(planner, make_tier("app"))
+    assert [item.project for item in planned] == ["app", "lib", "lib", "maker"]
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+@pytest.mark.parametrize("python", ["3.12", "3.12.0"])
+async def test_build_needs_of_the_first_patch_releases_that_do_not_fit_are_counted(
+    pypi: FakePyPI, planner: Planner, python: str
+) -> None:
+    # The newest patch release, which is planned for first, needs none of them.
+    early = 'python_full_version < "3.12.5"'
+    build = [f"maker<2; {early}", f"maker>=2; {early}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    old = pypi.add_wheel("maker", "1.0")
+    new = pypi.add_wheel("maker", "2.0")
+    assert await files(planner, make_tier("app", pythons=(python,))) == [
+        app.filename,
+        old.filename,
+        new.filename,
+    ]
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_each_sdist_is_judged_by_what_building_it_needs(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    members = source("app", "1.0", requires=["lib"], build=["maker"])
+    pypi.add_sdist("app", "1.0", members)
+    lib = pypi.add_sdist(
+        "lib", "1.0", source("lib", "1.0", build=["tool<2", "tool>=2"])
+    )
+    pypi.add_wheel("maker", "1.0")
+    pypi.add_wheel("tool", "1.0")
+    pypi.add_wheel("tool", "2.0")
+    planned = await plan(planner, make_tier("app"))
+    assert [item.project for item in planned] == ["app", "lib", "maker", "tool", "tool"]
+    # What app is built with fits, and says nothing about lib.
+    assert planner.stats == {NO_SOLUTION: 1}
+    said = f"what building {lib.filename} needs, on py3.12/{LINUX}"
+    assert f"{NO_SOLUTION}: {said}" in caplog.messages
+
+
+async def test_the_sdist_of_any_release_that_cannot_be_built_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    newest = pypi.add_sdist("app", "2.0", source("app", "2.0", build=["ghost"]))
+    before = pypi.add_wheel("app", "1.0")
+    assert await files(planner, make_tier("app", latest=2)) == [
+        newest.filename,
+        before.filename,
+    ]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_an_sdist_that_another_is_built_with_and_cannot_be_built_is_counted(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker"]))
+    maker = pypi.add_sdist("maker", "1.0", source("maker", "1.0", build=["ghost"]))
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+    said = f"what building {maker.filename} needs, on py3.12/{LINUX}"
+    assert f"{NOT_INSTALLABLE}: {said}" in caplog.messages
+
+
+async def test_one_build_requirement_that_no_patch_release_has_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The later patch releases lack both; the first ones have maker and do
+    # not ask for modern.
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker", MODERN]))
+    maker = pypi.add_wheel("maker", "1.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
 
 
 async def test_a_build_environment_that_cannot_be_had_is_counted_once_per_target(
@@ -1222,6 +1355,51 @@ async def test_requirements_of_the_first_patch_releases_that_do_not_fit_are_coun
         new_lib.filename,
         old_lib.filename,
     ]
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_a_line_that_the_first_patch_release_cannot_have_is_no_trouble(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # As cryptography from 44.0.0 on, which does not install on Python 3.9.0
+    # and 3.9.1: pip installs the file on every patch release after those.
+    lib = pypi.add_wheel("lib", "2.0", requires_python=">=3.12.3")
+    pypi.add_wheel("lib", "1.0")
+    app = pypi.add_wheel("app", "1.0")
+    tier = make_tier(files={"requirements.txt": ["lib==2.0", "app"]})
+    assert await files(planner, tier) == [lib.filename, app.filename]
+    assert not planner.stats
+
+
+async def test_requirements_that_do_not_fit_on_the_later_patch_releases_are_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The first patch releases, which are planned for last, do not need old.
+    late = 'python_full_version >= "3.12.5"'
+    app = pypi.add_wheel("app", "1.0", requires=["lib>=2", f"old; {late}"])
+    old = pypi.add_wheel("old", "1.0", requires=["lib<2"])
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        new_lib.filename,
+        old.filename,
+        old_lib.filename,
+    ]
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_a_package_of_the_first_patch_releases_whose_needs_do_not_fit_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The newest patch release asks for app and has no file of it.
+    needs = ["lib>=2", "tool"]
+    pypi.add_wheel("app", "1.0", requires=needs, requires_python="<3.12.3")
+    pypi.add_wheel("tool", "1.0", requires=["lib<2"])
+    pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("lib", "2.0")
+    planned = await plan(planner, make_tier("app"))
+    assert [item.project for item in planned] == ["app", "lib", "tool", "lib"]
     assert planner.stats == {NO_SOLUTION: 1}
 
 
