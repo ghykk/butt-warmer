@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from packaging.requirements import Requirement
 from typing_extensions import override
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
@@ -2060,6 +2061,22 @@ async def test_numbers_with_more_digits_than_python_reads_do_not_end_the_plan(
     # Counted are what building src needs, for maker, and what the tier itself
     # asks of tool.
     assert planner.stats == {NOT_INSTALLABLE: 2}
+
+
+@pytest.mark.parametrize("written", ["lib>=1,<{0}", "lib<{0},>=1", "lib>={0},<{0}"])
+async def test_a_requirement_that_cannot_be_written_out_is_called_by_its_project(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture, written: str
+) -> None:
+    # packaging compares the parts of such a requirement to write it out, and
+    # Python refuses to read a number of so many digits.
+    seed = written.format("9" * 5000)
+    with pytest.raises(ValueError, match="Exceeds the limit"):
+        str(Requirement(seed))
+    pypi.add_wheel("lib", "1.0")
+    app = pypi.add_wheel("app", "1.0")
+    assert await files(planner, make_tier(seed, "app")) == [app.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    assert f"{NOT_INSTALLABLE}: lib on py3.12/{LINUX}" in caplog.messages
 
 
 # -- what is kept of an sdist, and what is not ---------------------------------

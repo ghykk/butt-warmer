@@ -470,7 +470,21 @@ def _installs(tier: Tier) -> Iterator[_Install]:
     for requirement_set in tier.requirement_sets:
         yield _Install(requirement_set.name, requirement_set.requirements)
     for seed in tier.seeds:
-        yield _Install(str(seed), (seed,), tier.latest)
+        yield _Install(_called(seed), (seed,), tier.latest)
+
+
+def _called(seed: Requirement) -> str:
+    """Return what log lines call the install of one requirement.
+
+    That is the requirement as packaging writes it. packaging cannot write
+    one that limits its versions in several parts, one of them with a number
+    of more digits than Python reads: to write the parts it compares them.
+    Such a requirement is called by its project.
+    """
+    try:
+        return str(seed)
+    except ValueError:
+        return seed.name
 
 
 def _sdists_beside_wheels(
