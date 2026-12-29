@@ -1014,8 +1014,14 @@ def test_a_file_that_pip_would_not_install_for_the_project_is_left_out(
     assert in_json.count == in_html.count == 1
 
 
-@pytest.mark.parametrize("extension", [".tar.gz", ".zip"])
-def test_an_sdist_is_listed_in_the_archive_formats_that_are_read(
+@pytest.mark.parametrize(
+    "extension",
+    [
+        *(".tar.gz", ".tgz", ".tar", ".zip", ".tar.bz2", ".tbz"),
+        *(".tar.xz", ".txz", ".tlz", ".tar.lz", ".tar.lzma"),
+    ],
+)
+def test_an_sdist_is_listed_in_every_archive_format_that_pip_installs(
     extension: str,
 ) -> None:
     filename = f"demo-1.0{extension}"
@@ -1024,25 +1030,6 @@ def test_an_sdist_is_listed_in_the_archive_formats_that_are_read(
     assert in_json.filename == in_html.filename == filename
     assert in_json.version == in_html.version == Version("1.0")
     assert not in_json.is_wheel
-
-
-@pytest.mark.parametrize(
-    "extension",
-    [
-        *(".tgz", ".tar", ".tar.bz2", ".tbz"),
-        *(".tar.xz", ".txz", ".tlz", ".tar.lz", ".tar.lzma"),
-    ],
-)
-def test_an_sdist_in_an_archive_format_that_is_not_read_is_left_out(
-    extension: str,
-) -> None:
-    # pip installs from these as well. Listed, such a file would stand in for
-    # a readable sdist of its release, and its dependencies would be unknown.
-    filename = f"demo-1.0{extension}"
-    in_json = read_json(entry(filename), entry("demo-1.0.zip"))
-    in_html = read_html(link(filename), link("demo-1.0.zip"))
-    assert names(in_json) == names(in_html) == ["demo-1.0.zip"]
-    assert in_json.count == in_html.count == 1
 
 
 @pytest.mark.parametrize(
@@ -1064,7 +1051,7 @@ def test_an_sdist_in_an_archive_format_that_is_not_read_is_left_out(
         ("foo-bar", "foo_bar-1.0.tar.gz", "1.0"),
         ("foo-bar", "Foo.Bar-1.0.zip", "1.0"),
         ("foo-bar", "foo-bar-1.0-1.tar.gz", "1.0.post1"),
-        ("foo-bar", "foo_bar-2.0-rc1.zip", "2.0rc1"),
+        ("foo-bar", "foo_bar-2.0-rc1.tar.bz2", "2.0rc1"),
         ("foo-bar", "Foo_Bar-1.0-py3-none-any.whl", "1.0"),
         ("a-b-c", "a-b_c-2.0.post-1.tar.gz", "2.0.post1"),
     ],

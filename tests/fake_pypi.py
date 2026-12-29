@@ -148,10 +148,31 @@ def file_key(filename: str) -> str:
     return f"{digest[:2]}/{digest[2:4]}/{digest[4:]}/{filename}"
 
 
+# Every archive format that pip installs an sdist from, each before the one
+# that its name ends with.
+_SDIST_EXTENSIONS: Final = (
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tbz",
+    ".tar.xz",
+    ".txz",
+    ".tar.lzma",
+    ".tar.lz",
+    ".tlz",
+    ".tar",
+    ".zip",
+)
+
+
 def _version_of(filename: str) -> tuple[NormalizedName, Version]:
     if filename.endswith(".whl"):
         name, version, _, _ = parse_wheel_filename(filename)
         return name, version
+    for extension in _SDIST_EXTENSIONS:
+        if filename.endswith(extension):
+            # packaging reads the name of an sdist in two of the formats only.
+            return parse_sdist_filename(filename.removesuffix(extension) + ".tar.gz")
     return parse_sdist_filename(filename)
 
 
@@ -424,7 +445,7 @@ def serve(request: httpx.Request, content: bytes, ranges: Ranges) -> httpx.Respo
     wanted = request.headers.get("Range")
     total = len(content)
     if wanted is None or ranges == "ignored":
-        return httpx.Response(200, content=content)
+        return _unread(200, content, {})
     first, _, last = wanted.removeprefix("bytes=").partition("-")
     if first:
         start, end = int(first), min(int(last), total - 1)
@@ -442,7 +463,15 @@ def serve(request: httpx.Request, content: bytes, ranges: Ranges) -> httpx.Respo
     headers = {"Content-Range": f"bytes {start}-{end}/{total}"}
     if ranges == "no-content-range":
         del headers["Content-Range"]
-    return httpx.Response(206, content=body, headers=headers)
+    return _unread(206, body, headers)
+
+
+def _unread(status: int, body: bytes, headers: Mapping[str, str]) -> httpx.Response:
+    """Answer with a body that is still to be read, as that of a server is."""
+    length = {"Content-Length": str(len(body))}
+    return httpx.Response(
+        status, headers={**headers, **length}, stream=httpx.ByteStream(body)
+    )
 
 
 # -- configuration ------------------------------------------------------------

@@ -41,7 +41,10 @@ log = logging.getLogger(__name__)
 # How many files the index pages in memory may list in total. The largest
 # projects list a few thousand each.
 MAX_FILES: Final = 200_000
-# How many metadata records are kept in memory. All of them are in the state file.
+# How many answers about what a file depends on are kept in memory. One that
+# is dropped comes from the state file the next time, without a request. An
+# answer that is not stored there, because it is none or rests on an
+# assumption, is worked out and counted again.
 MAX_RECORDS: Final = 50_000
 # How often one kind of problem is reported in full before it is only counted.
 _SHOWN: Final = 5
