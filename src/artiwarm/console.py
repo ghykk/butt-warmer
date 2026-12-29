@@ -12,8 +12,10 @@ from rich.logging import RichHandler
 KIB: Final = 1024
 UNITS: Final = ("KiB", "MiB", "GiB", "TiB")
 
-out: Final = Console()
-err: Final = Console(stderr=True)
+# Markup is off because much of what is printed comes from elsewhere: a
+# requirement such as "requests[socks]" would lose its extra to it.
+out: Final = Console(markup=False, highlight=False)
+err: Final = Console(stderr=True, markup=False, highlight=False)
 
 
 def setup_logging(*, verbose: bool) -> None:

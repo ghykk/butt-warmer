@@ -126,6 +126,7 @@ class Totals:
     too_large: int = 0
     deferred: int = 0
     stop_reason: str = ""
+    gave_up: bool = False
 
     @property
     def already_cached(self) -> int:
@@ -266,9 +267,9 @@ class Warmer:
             if self._unverified >= UNVERIFIED_LIMIT and not seen_any:
                 msg = (
                     "downloads succeed, but no file shows up in "
-                    f"{self.cfg.artifactory.cache_repo}; check artifactory.repo "
-                    "(it must be the remote repository, not a virtual one) "
-                    "and artifactory.cache_repo"
+                    f"{self.cfg.artifactory.cache_repo}; artifactory.cache_repo "
+                    "must name the cache of the remote repository that fetches "
+                    "from PyPI"
                 )
                 raise ArtifactoryError(msg)
         return None, attempt
@@ -326,6 +327,7 @@ class Warmer:
         )
         log.log(level, "Failed %s: %s", item.filename, error)
         if self._streak >= ABORT_AFTER:
+            self.totals.gave_up = True
             self._stop(f"{ABORT_AFTER} failures in a row, the last one: {error}")
 
 

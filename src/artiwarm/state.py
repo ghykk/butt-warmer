@@ -13,7 +13,7 @@ from typing import Final, Protocol
 
 import aiosqlite
 from filelock import FileLock, Timeout
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from artiwarm.config import Method
 
@@ -32,7 +32,13 @@ CREATE INDEX IF NOT EXISTS files_status ON files(status);
 CREATE TABLE IF NOT EXISTS metadata (filename TEXT PRIMARY KEY, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+TOP_PACKAGES_DAYS: Final = 30
 _VERDICTS: Final = TypeAdapter(dict[Method, bool])
+
+
+class _TopPackages(BaseModel):
+    fetched_at: float
+    names: tuple[str, ...]
 
 
 class StateLockedError(Exception):
@@ -143,6 +149,26 @@ class State:
     async def set_layout(self, layout: str) -> None:
         """Remember the path prefix of cached files."""
         await self._set_fact("layout", layout)
+
+    async def top_packages(
+        self, *, even_if_old: bool = False
+    ) -> tuple[str, ...] | None:
+        """Return the downloaded list of most-downloaded projects.
+
+        Args:
+            even_if_old: Return a copy that is due for a refresh too.
+        """
+        text = await self._fact("top_packages")
+        if text is None:
+            return None
+        stored = _TopPackages.model_validate_json(text)
+        fresh = time.time() - stored.fetched_at < TOP_PACKAGES_DAYS * DAY
+        return stored.names if fresh or even_if_old else None
+
+    async def set_top_packages(self, names: tuple[str, ...]) -> None:
+        """Keep the list of most-downloaded projects for the next runs."""
+        stored = _TopPackages(fetched_at=time.time(), names=names)
+        await self._set_fact("top_packages", stored.model_dump_json())
 
     async def get_metadata(self, filename: str) -> str | None:
         """Return what was stored about a distribution file, if anything."""

@@ -6,7 +6,7 @@
 import asyncio
 import os
 import ssl
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Final
@@ -86,11 +86,22 @@ class Http:
     """One server's client with a retry policy for passing failures."""
 
     def __init__(
-        self, client: httpx.AsyncClient, *, retries: int = DEFAULT_RETRIES
+        self,
+        client: httpx.AsyncClient,
+        *,
+        retries: int = DEFAULT_RETRIES,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
-        """Wrap a client that this object then owns and closes."""
+        """Wrap a client that this object then owns and closes.
+
+        Args:
+            client: The client to send requests with.
+            retries: How often a request is tried again after a passing failure.
+            sleep: Waits between tries; tests replace it.
+        """
         self._client = client
         self._retries = retries
+        self._sleep = sleep
 
     async def aclose(self) -> None:
         """Close the client and its connections."""
@@ -129,11 +140,11 @@ class Http:
                     method, url, headers=headers, timeout=_timeout(read)
                 )
             except httpx.TransportError:
-                await asyncio.sleep(delay)
+                await self._sleep(delay)
                 continue
             if response.status_code not in RETRY_STATUS:
                 return response
-            await asyncio.sleep(_retry_after(response) or delay)
+            await self._sleep(_retry_after(response) or delay)
         return await self._client.request(
             method, url, headers=headers, timeout=_timeout(read)
         )

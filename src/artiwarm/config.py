@@ -141,6 +141,15 @@ class Document(_Section):
         return any(table.top for table in self.tier)
 
 
+class _TopPackages(BaseModel):
+    """The JSON that the top-pypi-packages project publishes."""
+
+    class Row(BaseModel):
+        project: str
+
+    rows: list[Row]
+
+
 @dataclass(frozen=True, slots=True)
 class RequirementSet:
     """The requirements of one file, to be installed together."""
@@ -188,15 +197,65 @@ class Config:
         return tuple(tier for tier in self.tiers if tier.name in names)
 
 
-def read(path: Path) -> Document:
-    """Read the configuration file and check what is written in it.
+@dataclass(frozen=True, slots=True)
+class Draft:
+    """The configuration file and the files it names, read and checked.
+
+    What may still be missing is the list of most-downloaded projects, which
+    has to be downloaded unless ``top_packages`` names a local file.
+    """
+
+    document: Document
+    base: Path
+    requirement_sets: tuple[tuple[RequirementSet, ...], ...]
+    top: tuple[str, ...] | None
+    warnings: tuple[str, ...]
+
+    @property
+    def state(self) -> Path:
+        """Where the state file is kept."""
+        return self.base / self.document.state
+
+    def complete(self, top: Sequence[str]) -> Config:
+        """Turn the draft into the configuration the tool works with.
+
+        Args:
+            top: Project names, most downloaded first.
+
+        Raises:
+            ConfigError: A tier is wrong.
+        """
+        warnings = list(self.warnings)
+        tiers = tuple(
+            _tier(table, sets, top, warnings)
+            for table, sets in zip(
+                self.document.tier, self.requirement_sets, strict=True
+            )
+        )
+        if len({tier.name for tier in tiers}) != len(tiers):
+            msg = "two tiers have the same name"
+            raise ConfigError(msg)
+        document = self.document
+        return Config(
+            artifactory=document.artifactory,
+            pypi=document.pypi,
+            limits=document.limits,
+            exclude=frozenset(canonicalize_name(name) for name in document.exclude),
+            state=self.state,
+            tiers=tiers,
+            warnings=tuple(warnings),
+        )
+
+
+def read(path: Path) -> Draft:
+    """Read the configuration file and every file it names.
 
     Raises:
-        ConfigError: The file is missing or something in it is wrong.
+        ConfigError: A file is missing or something in one is wrong.
     """
     try:
         with path.open("rb") as file:
-            return Document.model_validate(tomllib.load(file))
+            document = Document.model_validate(tomllib.load(file))
     except FileNotFoundError:
         msg = f"config file not found: {path}"
         raise ConfigError(msg) from None
@@ -206,33 +265,47 @@ def read(path: Path) -> Document:
     except ValidationError as error:
         msg = f"{path}: {_explain(error)}"
         raise ConfigError(msg) from None
+    base = path.resolve().parent
+    warnings: list[str] = []
+    requirement_sets = tuple(
+        tuple(
+            _requirement_set(base / file, table.name, warnings)
+            for file in table.requirements
+        )
+        for table in document.tier
+    )
+    top = None
+    if document.wants_top_packages and not _is_url(document.top_packages):
+        top = _local_top_packages(base / document.top_packages)
+    return Draft(document, base, requirement_sets, top, tuple(warnings))
 
 
-def build(document: Document, base: Path, top: Sequence[str]) -> Config:
-    """Turn the written configuration into what the tool works with.
+def parse_top_packages(text: str) -> tuple[str, ...]:
+    """Read project names, most downloaded first.
 
-    Args:
-        document: The checked content of the configuration file.
-        base: The folder that relative paths in the file start from.
-        top: Project names, most downloaded first, for tiers that use ``top``.
+    Accepts the JSON that the top-pypi-packages project publishes, or plain
+    text with one name per line.
 
     Raises:
-        ConfigError: A tier is wrong or a requirements file cannot be used.
+        ValueError: The text is JSON of another shape.
     """
-    warnings: list[str] = []
-    tiers = tuple(_tier(table, base, top, warnings) for table in document.tier)
-    if len({tier.name for tier in tiers}) != len(tiers):
-        msg = "two tiers have the same name"
-        raise ConfigError(msg)
-    return Config(
-        artifactory=document.artifactory,
-        pypi=document.pypi,
-        limits=document.limits,
-        exclude=frozenset(canonicalize_name(name) for name in document.exclude),
-        state=base / document.state,
-        tiers=tiers,
-        warnings=tuple(warnings),
-    )
+    if text.lstrip().startswith("{"):
+        rows = _TopPackages.model_validate_json(text).rows
+        return tuple(row.project for row in rows)
+    lines = (line.strip() for line in text.splitlines())
+    return tuple(line for line in lines if line and not line.startswith("#"))
+
+
+def _is_url(text: str) -> bool:
+    return text.startswith(("https://", "http://"))
+
+
+def _local_top_packages(path: Path) -> tuple[str, ...]:
+    try:
+        return parse_top_packages(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        msg = f"cannot read top_packages {path}: {error}"
+        raise ConfigError(msg) from None
 
 
 def _explain(error: ValidationError) -> str:
@@ -244,7 +317,10 @@ def _explain(error: ValidationError) -> str:
 
 
 def _tier(
-    table: TierTable, base: Path, top: Sequence[str], warnings: list[str]
+    table: TierTable,
+    requirement_sets: tuple[RequirementSet, ...],
+    top: Sequence[str],
+    warnings: list[str],
 ) -> Tier:
     where = f"tier {table.name!r}"
     try:
@@ -262,9 +338,6 @@ def _tier(
             f"{where}: top = {table.top}, but the list has only {len(top)} names"
         )
     seeds += [Requirement(project) for project in top[: table.top]]
-    requirement_sets = tuple(
-        _requirement_set(base / file, where, warnings) for file in table.requirements
-    )
     if not seeds and not requirement_sets:
         msg = f"{where} selects nothing; set top, projects or requirements"
         raise ConfigError(msg)
@@ -278,12 +351,12 @@ def _tier(
     )
 
 
-def _requirement_set(path: Path, where: str, warnings: list[str]) -> RequirementSet:
+def _requirement_set(path: Path, tier: str, warnings: list[str]) -> RequirementSet:
     """Read a requirements file, including pip-compile and uv output."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
-        msg = f"{where}: cannot read {path}: {error.strerror}"
+        msg = f"tier {tier!r}: cannot read {path}: {error.strerror}"
         raise ConfigError(msg) from None
     requirements: list[Requirement] = []
     for raw in text.replace("\\\n", " ").splitlines():
@@ -300,6 +373,6 @@ def _requirement_set(path: Path, where: str, warnings: list[str]) -> Requirement
             continue
         requirements.append(requirement)
     if not requirements:
-        msg = f"{where}: {path} contains no requirements"
+        msg = f"tier {tier!r}: {path} contains no requirements"
         raise ConfigError(msg)
     return RequirementSet(name=path.name, requirements=tuple(requirements))
