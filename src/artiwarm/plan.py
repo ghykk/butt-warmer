@@ -48,6 +48,10 @@ class Item:
         size: The size in bytes, or 0 when the index does not tell.
         sha256: The digest the index gives, or "".
         tier: The name of the tier that asked for the file first.
+        metadata_url: Where Artifactory serves the file's metadata on its own
+            (PEP 658), or "" when its index does not offer that. pip and uv
+            fetch it instead of the file when they resolve, and fail if it
+            cannot be had.
     """
 
     key: str
@@ -58,6 +62,7 @@ class Item:
     size: int
     sha256: str
     tier: str
+    metadata_url: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +276,7 @@ class Planner:
             size=file.size,
             sha256=file.sha256,
             tier=tier.name,
+            metadata_url=f"{file.url}.metadata" if own and file.has_metadata else "",
         )
 
 

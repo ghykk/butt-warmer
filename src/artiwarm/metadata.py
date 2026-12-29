@@ -6,12 +6,14 @@
 For a wheel the answer is in its METADATA file. It is looked for in the state
 file, then as the separate ``.metadata`` file of PEP 658 on Artifactory and on
 PyPI, then inside the wheel itself with Range requests. For an sdist it is in
-PKG-INFO and pyproject.toml near the start of the archive.
+PKG-INFO, in the requires.txt that older setuptools wrote instead, and in
+pyproject.toml, all of which are read from the archive without building it.
 
 Reading from PyPI changes nothing. Reading a wheel or sdist through Artifactory
 makes Artifactory cache that file, so it only happens when the caller allows it.
 """
 
+import hashlib
 import logging
 import tomllib
 from collections import Counter
@@ -21,6 +23,7 @@ from typing import Final, Self
 from urllib.parse import quote
 
 import httpx
+from packaging.markers import InvalidMarker, Marker
 from packaging.metadata import parse_email
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
@@ -43,6 +46,7 @@ DEFAULT_BUILD_REQUIRES: Final = (Requirement("setuptools>=40.8.0"),)
 _STATIC_METADATA: Final = Version("2.2")
 _PKG_INFO: Final = "PKG-INFO"
 _PYPROJECT: Final = "pyproject.toml"
+_REQUIRES_TXT: Final = "requires.txt"
 # Stop asking Artifactory for unadvertised .metadata files after this many
 # misses without a hit, and stop asking PyPI after this many failures in a row.
 _BLIND_TRIES: Final = 3
@@ -53,6 +57,7 @@ READ_THROUGH_ARTIFACTORY: Final = (
     "files partly downloaded through Artifactory to read their dependencies"
 )
 FROM_SIBLING: Final = "sdists whose dependencies were taken from a wheel of the release"
+UNSTATED: Final = "sdists that do not state their dependencies (none assumed)"
 BUILD_UNKNOWN: Final = (
     "sdists whose build requirements could not be read (setuptools assumed)"
 )
@@ -170,14 +175,74 @@ def parse_build_requires(pyproject: bytes | None) -> tuple[Requirement, ...]:
     return _requirements(document.build_system.requires)
 
 
+def parse_requires_txt(data: bytes) -> tuple[Requirement, ...]:
+    """Read the requirements that setuptools wrote into an sdist's egg-info.
+
+    Older setuptools put them there and not into PKG-INFO. A section header
+    holds what a marker would say today: ``[extra]``, ``[:marker]`` or
+    ``[extra:marker]``.
+    """
+    found: list[Requirement] = []
+    section: Marker | None = None
+    usable = True
+    for raw in data.decode("utf-8", "replace").splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            try:
+                section = _section_marker(line[1:-1])
+            except InvalidMarker:
+                usable = False  # leave out what the section holds
+            else:
+                usable = True
+        elif line and not line.startswith("#") and usable:
+            try:
+                requirement = Requirement(line)
+            except InvalidRequirement:
+                continue
+            if section is not None:
+                own = requirement.marker
+                requirement.marker = section if own is None else own & section
+            found.append(requirement)
+    return tuple(found)
+
+
+def _section_marker(header: str) -> Marker | None:
+    extra, _, condition = (part.strip() for part in header.partition(":"))
+    parts = [f"({condition})"] if condition else []
+    if extra:
+        parts.append(f'extra == "{extra}"')
+    return Marker(" and ".join(parts)) if parts else None
+
+
+def _plain_names(members: Mapping[str, bytes]) -> dict[str, bytes]:
+    """Name the members of an sdist by file name; the outermost of a name wins."""
+    deepest_first = sorted(members, key=lambda name: name.count("/"), reverse=True)
+    return {name.rpartition("/")[2]: members[name] for name in deepest_first}
+
+
+def _settled(members: Mapping[str, bytes]) -> bool:
+    """Whether the start of an sdist already says all that the rest could."""
+    plain = _plain_names(members)
+    if _PKG_INFO not in plain or _PYPROJECT not in plain:
+        return False
+    core = parse_core_metadata(plain[_PKG_INFO])
+    return core.static or bool(core.requires) or _REQUIRES_TXT in plain
+
+
+def _intact(data: bytes, sha256: str) -> bool:
+    """Whether data has the digest the index gave for it, if it gave one."""
+    return not sha256 or hashlib.sha256(data).hexdigest() == sha256
+
+
 def _is_wheel_metadata(name: str) -> bool:
     directory, _, filename = name.partition("/")
     return filename == "METADATA" and directory.endswith(".dist-info")
 
 
 def _is_sdist_member(name: str) -> bool:
-    _, found, filename = name.removeprefix("./").partition("/")
-    return bool(found) and filename in {_PKG_INFO, _PYPROJECT}
+    _, found, path = name.removeprefix("./").partition("/")
+    at_top = path in {_PKG_INFO, _PYPROJECT}
+    return bool(found) and (at_top or path.endswith(f".egg-info/{_REQUIRES_TXT}"))
 
 
 class MetadataReader:
@@ -271,7 +336,8 @@ class MetadataReader:
         if blind:
             self._blind_hits += ok
             self._blind_misses += not ok
-        return response.content if ok else None
+        intact = ok and _intact(response.content, file.metadata_sha256)
+        return response.content if intact else None
 
     async def _metadata_file_from_pypi(self, file: DistFile) -> bytes | None:
         if (pypi := self._usable_pypi()) is None:
@@ -284,7 +350,9 @@ class MetadataReader:
             self._pypi_failed()
             return None
         self._pypi_failures = 0
-        return response.content if response.status_code == httpx.codes.OK else None
+        ok = response.status_code == httpx.codes.OK
+        intact = ok and _intact(response.content, file.metadata_sha256)
+        return response.content if intact else None
 
     async def _metadata_from_wheel(self, file: DistFile) -> bytes | None:
         for http, url in self._file_sources(file):
@@ -308,15 +376,18 @@ class MetadataReader:
         info = members.get(_PKG_INFO) if members else None
         core = None if info is None else parse_core_metadata(info)
         if core is None or not (core.static or core.requires):
-            # The sdist does not settle its dependencies. A wheel of the same
-            # release, for whatever platform, almost always states the same.
-            wheel = next((other for other in siblings if other.is_wheel), None)
-            sibling = None if wheel is None else await self.read(wheel)
-            if sibling is not None:
-                self._stats[FROM_SIBLING] += 1
+            # PKG-INFO does not settle the dependencies.
+            if members is not None and _REQUIRES_TXT in members:
                 core = _CoreMetadata(
-                    sibling.requires, sibling.requires_python, static=True
+                    parse_requires_txt(members[_REQUIRES_TXT]),
+                    None if core is None else core.requires_python,
+                    static=False,
                 )
+            elif (sibling := await self._sibling(siblings)) is not None:
+                core = sibling
+            elif core is not None:
+                # Only running its setup.py would tell, which is not done.
+                self._stats[UNSTATED] += 1
         if core is None:
             return None
         if members is None:
@@ -326,8 +397,21 @@ class MetadataReader:
             core.requires, core.requires_python, parse_build_requires(pyproject)
         )
 
+    async def _sibling(self, siblings: Sequence[DistFile]) -> _CoreMetadata | None:
+        """Take the dependencies from a wheel of the same release.
+
+        A wheel for whatever platform almost always states the same as the
+        sdist would, markers included.
+        """
+        wheel = next((other for other in siblings if other.is_wheel), None)
+        found = None if wheel is None else await self.read(wheel)
+        if found is None:
+            return None
+        self._stats[FROM_SIBLING] += 1
+        return _CoreMetadata(found.requires, found.requires_python, static=True)
+
     async def _sdist_members(self, file: DistFile) -> Mapping[str, bytes] | None:
-        """Return PKG-INFO and pyproject.toml of an sdist, by plain name."""
+        """Return PKG-INFO, requires.txt and pyproject.toml of an sdist, by name."""
         for http, url in self._file_sources(file):
             try:
                 if file.filename.endswith(".zip"):
@@ -335,12 +419,14 @@ class MetadataReader:
                         http, url, _is_sdist_member, file.size
                     )
                 else:
-                    members = await read_tar_members(http, url, _is_sdist_member, 2)
+                    members = await read_tar_members(
+                        http, url, _is_sdist_member, _settled
+                    )
             except httpx.HTTPError:
                 self._note_failure(http)
                 continue
             if members is not None:
-                return {name.rpartition("/")[2]: data for name, data in members.items()}
+                return _plain_names(members)
         return None
 
     # -- sources ----------------------------------------------------------

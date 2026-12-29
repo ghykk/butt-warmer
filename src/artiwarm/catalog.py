@@ -34,8 +34,8 @@ MAX_FILES: Final = 200_000
 MAX_RECORDS: Final = 50_000
 # How often one kind of problem is reported in full before it is only counted.
 _SHOWN: Final = 5
-# When this many index pages have failed and none has been served yet,
-# Artifactory is taken not to serve the index at all.
+# When this many index pages have failed or were not found and none has been
+# served yet, Artifactory is taken not to serve the index at all.
 _HOPELESS: Final = 5
 
 INDEX_UNAVAILABLE: Final = "projects whose index page could not be read"
@@ -159,15 +159,13 @@ class Catalog:
 
     async def _load_page(self, project: NormalizedName) -> Releases:
         async with self._slots:
+            missing = False
             try:
                 response = await self._art.get_index(project)
             except httpx.HTTPError as error:
                 problem = type(error).__name__
             else:
-                if response.status_code == httpx.codes.NOT_FOUND:
-                    self._served = True
-                    self._count(INDEX_UNAVAILABLE, f"{project}: not in Artifactory")
-                    return EMPTY
+                missing = response.status_code == httpx.codes.NOT_FOUND
                 problem = f"Artifactory answered HTTP {response.status_code}"
                 if response.status_code == httpx.codes.OK:
                     try:
@@ -182,9 +180,17 @@ class Catalog:
                 msg = (
                     f"Artifactory does not serve its index: the first "
                     f"{self._refused} project pages all failed, the last with: "
-                    f"{problem} ({self._art.index_url(project)})"
+                    f"{problem} ({self._art.index_url(project)}). "
+                    "Not found for every project usually means that the "
+                    "account may read the repository but not make it fetch "
+                    "from PyPI, which takes the Deploy/Cache permission."
                 )
                 raise ArtifactoryError(msg)
+            if missing:
+                # Artifactory does not have the project, so it cannot serve
+                # the project's files either, whatever PyPI lists.
+                self._count(INDEX_UNAVAILABLE, f"{project}: not in Artifactory")
+                return EMPTY
             # Artifactory has trouble with this page. PyPI lists the same files.
             if (releases := await self._page_from_pypi(project)) is not None:
                 self._count(INDEX_FROM_PYPI, f"{project}: {problem}")

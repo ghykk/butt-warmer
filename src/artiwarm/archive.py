@@ -35,7 +35,9 @@ WHOLE_FILE_LIMIT: Final = 32 * MIB
 PART_LIMIT: Final = 8 * MIB
 # The directory, then one request per wanted member, and some slack.
 _MAX_REQUESTS: Final = 6
+# A stream is unpacked from its start at every look, so looks are spaced out.
 _TAR_FIRST_LOOK: Final = 256 * KIB
+_TAR_LOOK_GROWTH: Final = 4
 _CONTENT_RANGE: Final = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 _UNSATISFIED_RANGE: Final = re.compile(r"bytes \*/(\d+)")
 _IDENTITY: Final = {"Accept-Encoding": "identity"}
@@ -68,7 +70,7 @@ class _Part:
 class _SparseFile:
     """A read-only file of known size of which only some parts are present.
 
-    It offers the three methods zipfile needs of a file it reads.
+    It offers the methods zipfile needs of a file it reads.
     """
 
     def __init__(self, size: int) -> None:
@@ -83,6 +85,9 @@ class _SparseFile:
         return any(
             first <= start and end <= first + len(data) for first, data in self._parts
         )
+
+    def seekable(self) -> bool:
+        return True
 
     def tell(self) -> int:
         return self._position
@@ -222,18 +227,18 @@ async def _get_range(http: Http, url: str, spec: str) -> _Part | None:
 
 
 async def read_tar_members(
-    http: Http, url: str, select: Select, wanted: int
+    http: Http, url: str, select: Select, enough: Callable[[Mapping[str, bytes]], bool]
 ) -> Mapping[str, bytes] | None:
     """Read the selected members of a remote ``.tar.gz`` file from its start.
 
-    The download stops as soon as ``wanted`` members are found, and at
+    The download stops once what was found is enough, and at
     ``WHOLE_FILE_LIMIT`` at the latest.
 
     Args:
         http: The client for the server that has the file.
         url: The file's URL.
         select: Says for a member name whether its content is wanted.
-        wanted: How many members to look for at most.
+        enough: Says for the members found so far whether to stop there.
 
     Returns:
         The content of each selected member that was found, or None when the
@@ -242,7 +247,6 @@ async def read_tar_members(
     Raises:
         httpx.HTTPError: The transport failed.
     """
-    found: dict[str, bytes] = {}
     async with http.stream("GET", url, headers=_IDENTITY) as response:
         if response.status_code != httpx.codes.OK:
             return None
@@ -252,9 +256,9 @@ async def read_tar_members(
             data += chunk
             if len(data) >= look_at:
                 found = await asyncio.to_thread(_tar_members, bytes(data), select)
-                if len(found) >= wanted or len(data) >= WHOLE_FILE_LIMIT:
+                if enough(found) or len(data) >= WHOLE_FILE_LIMIT:
                     return found
-                look_at = WHOLE_FILE_LIMIT
+                look_at *= _TAR_LOOK_GROWTH
     return await asyncio.to_thread(_tar_members, bytes(data), select)
 
 
