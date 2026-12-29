@@ -127,7 +127,8 @@ def plan(
     ctx: typer.Context,
     *,
     tier: Annotated[
-        list[str] | None, typer.Option(help="Only this tier; may be repeated.")
+        list[str] | None,
+        typer.Option(metavar="<name>", help="Only this tier; may be repeated."),
     ] = None,
     list_files: Annotated[
         bool, typer.Option("--list", help="Print every file still to be cached.")
@@ -147,7 +148,8 @@ def run(
     ctx: typer.Context,
     *,
     tier: Annotated[
-        list[str] | None, typer.Option(help="Only this tier; may be repeated.")
+        list[str] | None,
+        typer.Option(metavar="<name>", help="Only this tier; may be repeated."),
     ] = None,
     strict: Annotated[
         bool, typer.Option("--strict", help="Exit with status 1 if a file failed.")

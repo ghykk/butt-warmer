@@ -202,6 +202,13 @@ def test_help_lists_the_commands_and_nothing_about_exporting() -> None:
     assert "manifest" not in result.stdout
 
 
+@pytest.mark.parametrize("command", ["plan", "run"])
+def test_help_names_what_a_tier_option_takes(command: str) -> None:
+    result = invoke(command, "--help")
+    assert "<name>" in result.stdout
+    assert "list[str]" not in result.stdout
+
+
 def test_the_version_is_the_installed_one() -> None:
     result = invoke("--version")
     assert result.exit_code == 0
