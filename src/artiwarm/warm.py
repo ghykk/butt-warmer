@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -143,6 +144,7 @@ class Warmer:
     state: State
     methods: Methods
     on_progress: Callable[[Totals], None] | None = None
+    clock: Callable[[], float] = time.monotonic
     totals: Totals = field(default_factory=Totals)
     _reserved: int = 0
     _attempted: int = 0
@@ -157,13 +159,12 @@ class Warmer:
             ArtifactoryError: Artifactory will not work with us at all.
         """
         limits = self.cfg.limits
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + limits.minutes_per_run * 60
+        deadline = self.clock() + limits.minutes_per_run * 60
         slots = asyncio.Semaphore(limits.downloads)
         async with aclosing(items), asyncio.TaskGroup() as tasks:
             try:
                 async for item in items:
-                    if limits.minutes_per_run and loop.time() > deadline:
+                    if limits.minutes_per_run and self.clock() > deadline:
                         self._stop(
                             f"the time limit of {limits.minutes_per_run:g} minutes"
                         )

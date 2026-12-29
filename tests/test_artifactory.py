@@ -8,6 +8,7 @@ from artiwarm.config import ArtifactoryConfig, Method
 from artiwarm.http import Http
 from artiwarm.index import ACCEPT
 from tests.fake_artifactory import REPO, URL, FakeArtifactory
+from tests.helpers import Clock
 
 WHEEL = "demo-1.0-py3-none-any.whl"
 
@@ -241,14 +242,8 @@ async def test_a_head_answer_without_a_length_gives_no_size(
     assert len(fake.requests) == 1
 
 
-@pytest.fixture
-def quick_polls(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("artiwarm.artifactory.FIRST_POLL_SECONDS", 0.001)
-
-
-@pytest.mark.usefixtures("quick_polls")
 async def test_waiting_looks_again_until_the_file_shows_up(
-    fake: FakeArtifactory, art: Artifactory
+    fake: FakeArtifactory, art: Artifactory, clock: Clock
 ) -> None:
     fake.settle_lookups = 4
     file = fake.add(WHEEL)
@@ -256,21 +251,26 @@ async def test_waiting_looks_again_until_the_file_shows_up(
     found = await art.wait_cached(file.key, 30)
     assert found is not None
     assert found.sha256 == file.sha256
+    # Each wait is twice the one before: a small file is seen soon, and a
+    # large one does not cost a request every quarter of a second.
+    assert clock.waits == [0.25, 0.5, 1, 2]
 
 
-@pytest.mark.usefixtures("quick_polls")
 async def test_waiting_ends_when_the_time_is_up(
-    fake: FakeArtifactory, art: Artifactory
+    fake: FakeArtifactory, art: Artifactory, clock: Clock
 ) -> None:
     file = fake.add(WHEEL)
-    assert await art.wait_cached(file.key, 0.02) is None
-    assert len(fake.requests) > 3
+    assert await art.wait_cached(file.key, 30) is None
+    # One more wait of ten seconds would end after the thirty are over.
+    assert clock.waits == [0.25, 0.5, 1, 2, 4, 8, 10]
+    assert len(fake.requests) == 3 * 8
 
 
 async def test_no_patience_means_one_look(
-    fake: FakeArtifactory, art: Artifactory
+    fake: FakeArtifactory, art: Artifactory, clock: Clock
 ) -> None:
     file = fake.add(WHEEL)
     assert await art.wait_cached(file.key, 0) is None
     # One request for each place the file could be in.
     assert len(fake.requests) == 3
+    assert clock.waits == []

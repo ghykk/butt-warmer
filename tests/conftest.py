@@ -22,29 +22,25 @@ def fake() -> FakeArtifactory:
     return FakeArtifactory()
 
 
-async def _no_sleep(_: float) -> None:
-    """Return at once."""
+@pytest.fixture
+def clock() -> Clock:
+    """Return the only clock there is: no test reads or waits on a real one."""
+    return Clock()
 
 
 @pytest.fixture
-async def http(fake: FakeArtifactory) -> AsyncGenerator[Http]:
-    """Return a client for the fake Artifactory that never waits to retry."""
-    http = Http(new_client(transport=fake.transport()), retries=0, sleep=_no_sleep)
+async def http(fake: FakeArtifactory, clock: Clock) -> AsyncGenerator[Http]:
+    """Return a client for the fake Artifactory that does not try again."""
+    http = Http(new_client(transport=fake.transport()), retries=0, sleep=clock.sleep)
     yield http
     await http.aclose()
 
 
 @pytest.fixture
-def art(http: Http) -> Artifactory:
+def art(http: Http, clock: Clock) -> Artifactory:
     """Return the tool's view of the fake Artifactory."""
     cfg = ArtifactoryConfig.model_validate({"url": URL, "repo": REPO})
-    return Artifactory(cfg, http)
-
-
-@pytest.fixture
-def clock() -> Clock:
-    """Return the clock that the state goes by."""
-    return Clock()
+    return Artifactory(cfg, http, clock=clock, sleep=clock.sleep)
 
 
 @pytest.fixture

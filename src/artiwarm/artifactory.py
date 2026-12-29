@@ -5,6 +5,8 @@
 
 import asyncio
 import logging
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import quote
@@ -79,7 +81,13 @@ class Artifactory:
     """One PyPI remote repository and its cache."""
 
     def __init__(
-        self, cfg: ArtifactoryConfig, http: Http, *, layout: str | None = None
+        self,
+        cfg: ArtifactoryConfig,
+        http: Http,
+        *,
+        layout: str | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
         """Set up access to a repository.
 
@@ -87,10 +95,14 @@ class Artifactory:
             cfg: The ``[artifactory]`` settings.
             http: The client for the Artifactory server.
             layout: The path prefix of cached files, if an earlier run found it.
+            clock: Tells the time in seconds; tests replace it.
+            sleep: Waits between looks into the cache; tests replace it.
         """
         self.cfg = cfg
         self.http = http
         self.layout = layout
+        self._clock = clock
+        self._sleep = sleep
         self._storage_api = True
 
     def index_url(self, project: str) -> str:
@@ -170,14 +182,13 @@ class Artifactory:
             ArtifactoryError: The cache cannot be inspected with this account.
             httpx.HTTPError: The transport failed.
         """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + seconds
+        deadline = self._clock() + seconds
         delay = FIRST_POLL_SECONDS
         while True:
             found = await self.lookup(key)
-            if found is not None or loop.time() + delay > deadline:
+            if found is not None or self._clock() + delay > deadline:
                 return found
-            await asyncio.sleep(delay)
+            await self._sleep(delay)
             delay = min(delay * 2, LONGEST_POLL_SECONDS)
 
     async def fetch(self, method: Method, key: str, url: str) -> Attempt:

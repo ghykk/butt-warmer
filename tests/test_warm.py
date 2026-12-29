@@ -12,6 +12,7 @@ from artiwarm.plan import Item
 from artiwarm.state import Skip, State
 from artiwarm.warm import Methods, Totals, Trial, Warmer, probe, settle_seconds
 from tests.fake_artifactory import CACHE, FakeArtifactory, Upstream
+from tests.helpers import Clock
 
 pytestmark = pytest.mark.usefixtures("no_waiting")
 
@@ -45,9 +46,12 @@ def medium(fake: FakeArtifactory, count: int) -> list[Upstream]:
 class Run:
     """Everything one run needs, with limits that tests set."""
 
-    def __init__(self, art: Artifactory, state: State, tmp_path: Path) -> None:
+    def __init__(
+        self, art: Artifactory, state: State, clock: Clock, tmp_path: Path
+    ) -> None:
         self.art = art
         self.state = state
+        self.clock = clock
         self.path = tmp_path / "state.sqlite3"
 
     def warmer(
@@ -65,15 +69,16 @@ class Run:
             tiers=(),
             warnings=(),
         )
-        return Warmer(cfg, self.art, self.state, Methods(verdicts or {}, forced))
+        methods = Methods(verdicts or {}, forced)
+        return Warmer(cfg, self.art, self.state, methods, clock=self.clock)
 
     async def __call__(self, *files: Upstream | Item, **limits: float) -> Totals:
         return await self.warmer(limits=limits).run(feed(*files))
 
 
 @pytest.fixture
-def run(art: Artifactory, state: State, tmp_path: Path) -> Run:
-    return Run(art, state, tmp_path)
+def run(art: Artifactory, state: State, clock: Clock, tmp_path: Path) -> Run:
+    return Run(art, state, clock, tmp_path)
 
 
 def test_a_method_is_only_tried_out_on_files_of_a_middling_size() -> None:
@@ -299,11 +304,38 @@ async def test_a_run_stops_at_its_file_limit(fake: FakeArtifactory, run: Run) ->
     assert totals.stop_reason == "the limit of 2 files per run"
 
 
-async def test_a_run_stops_at_its_time_limit(fake: FakeArtifactory, run: Run) -> None:
-    totals = await run(*small(fake, 2), minutes_per_run=1e-9)
-    assert totals.planned == 0
-    assert totals.stop_reason == "the time limit of 1e-09 minutes"
-    assert not fake.requests
+async def test_a_run_stops_at_its_time_limit(
+    fake: FakeArtifactory, run: Run, clock: Clock
+) -> None:
+    first, second, third = small(fake, 3)
+
+    async def slowly() -> AsyncGenerator[Item]:
+        yield first.item()
+        yield second.item()
+        await clock.sleep(31 * 60)
+        yield third.item()
+
+    totals = await run.warmer(limits={"minutes_per_run": 30}).run(slowly())
+    assert totals.stop_reason == "the time limit of 30 minutes"
+    assert fake.holds(first)
+    assert not fake.holds(third)
+    # The second file was next in line, and stays there for the next run.
+    assert (totals.planned, totals.warmed, totals.deferred) == (2, 1, 1)
+    assert not fake.sent("GET", second.key)
+
+
+async def test_a_run_inside_its_time_limit_is_not_stopped(
+    fake: FakeArtifactory, run: Run, clock: Clock
+) -> None:
+    first, second = small(fake, 2)
+
+    async def slowly() -> AsyncGenerator[Item]:
+        yield first.item()
+        await clock.sleep(29 * 60)
+        yield second.item()
+
+    totals = await run.warmer(limits={"minutes_per_run": 30}).run(slowly())
+    assert (totals.warmed, totals.stop_reason) == (2, "")
 
 
 async def test_a_file_over_the_size_cap_is_left_out(
