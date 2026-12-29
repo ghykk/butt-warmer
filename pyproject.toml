@@ -107,6 +107,7 @@ enabled-ignores = ["pyrefly"]
 [tool.pyrefly.errors]
 # On top of the strict preset: kinds Pyrefly leaves off by default.
 # A value whose type was lost must not pass silently.
+explicit-any = "error"
 no-any-return = "error"
 unannotated-return = "error"
 unknown-argument-type = "error"
