@@ -60,6 +60,9 @@ _NO_EXTRAS: Final[frozenset[NormalizedName]] = frozenset()
 # whose own metadata states a Requires-Python requires it.
 _PYTHON: Final = NormalizedName("<python>")
 _UPPER_BOUNDS: Final = frozenset({"<", "<=", "~="})
+# What no version satisfies: none is both older and newer than another.
+_NOTHING: Final = SpecifierSet("<0,>0")
+_SOME_VERSION: Final = Version("0")
 
 T = TypeVar("T")
 
@@ -70,7 +73,9 @@ class Need:
 
     Attributes:
         project: The normalized project name.
-        specifier: The versions that are acceptable.
+        specifier: The versions that are acceptable. A specifier whose
+            versions cannot be compared is replaced by one that no version
+            satisfies: pip cannot install such a requirement either.
         extras: The extras that are asked of the project.
         exact: If set, the only acceptable version, whatever the specifier says.
         below: If set, an upper limit that excludes this version itself.
@@ -81,6 +86,11 @@ class Need:
     extras: frozenset[NormalizedName] = _NO_EXTRAS
     exact: Version | None = None
     below: Version | None = None
+
+    def __post_init__(self) -> None:
+        """Let a specifier whose versions cannot be compared admit no version."""
+        if not _comparable(self.specifier):
+            object.__setattr__(self, "specifier", _NOTHING)
 
     @classmethod
     def of(cls, requirement: Requirement) -> Self:
@@ -99,7 +109,15 @@ class Need:
     @property
     def names_prerelease(self) -> bool:
         """Whether the requirement itself asks for a pre-release (PEP 440)."""
-        return self.exact is not None or bool(self.specifier.prereleases)
+        if self.exact is not None:
+            return True
+        try:
+            return bool(self.specifier.prereleases)
+        except ValueError:
+            # "===" with a number that Python refuses to read. Versions are
+            # not compared with it, but packaging reads it to answer this,
+            # and no release is written so.
+            return False
 
     @property
     def pinned(self) -> bool:
@@ -427,12 +445,10 @@ class Selector:
             need = Need.of(requirement)
             if need.project not in self._exclude:
                 needs.extend(need.split())
-        # Like pip, no requirement for a Requires-Python that says nothing.
-        python = (
-            Need(_PYTHON, dependencies.requires_python)
-            if dependencies.requires_python
-            else None
-        )
+        # Like pip, no requirement for a Requires-Python that says nothing. One
+        # that cannot be read limits nothing either, as on an index page.
+        stated = dependencies.requires_python
+        python = Need(_PYTHON, stated) if stated and _comparable(stated) else None
         return _Expansion(tuple(needs), python, sensitive)
 
 
@@ -1003,6 +1019,23 @@ async def run_all(coroutines: Iterable[Coroutine[object, Never, T]]) -> list[T]:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+
+
+def _comparable(specifier: SpecifierSet) -> bool:
+    """Say whether versions can be compared with every part of a specifier.
+
+    packaging reads the version of a part when it first needs it, and Python
+    refuses to read a number with thousands of digits. Whoever uploads a
+    package can write one.
+    """
+    try:
+        for part in specifier:
+            # Each part is asked by itself: of all together, the answer of
+            # one can spare the others.
+            part.contains(_SOME_VERSION, prereleases=True)
+    except ValueError:
+        return False
+    return True
 
 
 def _identifier(project: NormalizedName, extras: frozenset[NormalizedName]) -> str:

@@ -1639,3 +1639,29 @@ async def test_a_page_that_could_not_be_read_does_not_get_older_releases_planned
         newest.filename,
     ]
     assert planner.stats == {INDEX_UNAVAILABLE: 1}
+
+
+async def test_numbers_with_more_digits_than_python_reads_do_not_end_the_plan(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    absurd = "9" * 5000
+    # pip ends on Python's ValueError at each of these. Here a requirement on
+    # such a version is one that no release meets, and such a Requires-Python
+    # limits nothing.
+    pypi.add_wheel("app", "2.0", requires=[f"lib>={absurd}"])
+    app = pypi.add_wheel("app", "1.0", requires=["lib", "src"])
+    lib = pypi.add_wheel("lib", "1.0", requires_python=f">=3.{absurd}")
+    build = [f"maker>={absurd}", "tool"]
+    src = pypi.add_sdist("src", "1.0", source("src", "1.0", build=build))
+    pypi.add_wheel("maker", "1.0")
+    tool = pypi.add_wheel("tool", "1.0")
+    tier = make_tier("app", f"tool!={absurd}")
+    assert await files(planner, tier) == [
+        app.filename,
+        lib.filename,
+        src.filename,
+        tool.filename,
+    ]
+    # Counted are what building src needs, for maker, and what the tier itself
+    # asks of tool.
+    assert planner.stats == {NOT_INSTALLABLE: 2}

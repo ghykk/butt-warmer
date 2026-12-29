@@ -52,10 +52,32 @@ WINDOWS: Final = "a-1-cp312-cp312-win_amd64.whl"
 # version of the target, and which of its interpreters.
 NEWEST_3_12: Final = ("3.12", 0)
 FIRST_3_12: Final = ("3.12", 1)
+# More digits than Python turns into a number.
+ABSURD: Final = "9" * 5000
+# Requirements on b that cannot be compared with any version: where N stands,
+# each has that number.
+ABSURD_REQUIREMENTS: Final = (
+    "b>=1N",
+    "b==N",
+    "b<N",
+    "b~=N.0",
+    "b!=N",
+    "b===N",
+    "b>N",
+    "b<=N",
+    "b==N.*",
+    "b>=1,<N",
+    "b[x]>=N",
+)
 
 
 def needs(*requirements: str) -> list[Need]:
     return [Need.of(Requirement(requirement)) for requirement in requirements]
+
+
+def absurd(written: str) -> str:
+    """Write the number that Python refuses to read where N stands."""
+    return written.replace("N", ABSURD)
 
 
 def extras(*names: str) -> frozenset[NormalizedName]:
@@ -1573,6 +1595,140 @@ async def test_unreadable_files_are_also_named_when_there_is_no_solution(
     assert found.unreadable == {"a-1-py3-none-any.whl"}
 
 
+# -- numbers with more digits than Python reads ---------------------------------
+
+# Whoever uploads a package can write such a number wherever a version stands.
+# pip 26.3.1 ends on Python's ValueError when it has to read one: in a
+# requirement of a release or of the command line, whatever the operator, in a
+# marker, in a Requires-Python of a file's metadata or of a page, and in the
+# version or the build number of a file name on a page. Here nothing ends on it.
+
+
+@pytest.mark.parametrize("written", ABSURD_REQUIREMENTS)
+async def test_a_requirement_on_a_version_that_cannot_be_read_admits_no_release(
+    catalog: MemoryCatalog, written: str
+) -> None:
+    release(catalog, "a-2", absurd(written))
+    release(catalog, "a-1")
+    release(catalog, "b-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    # As with a requirement that no release of b meets, a-2 is given up.
+    assert found.consistent
+    assert versions(found) == {"a": "1"}
+
+
+@pytest.mark.parametrize("written", ABSURD_REQUIREMENTS)
+async def test_without_a_solution_a_requirement_that_cannot_be_read_is_passed_over(
+    catalog: MemoryCatalog, written: str
+) -> None:
+    release(catalog, "a-1", absurd(written), "c")
+    release(catalog, "b-1")
+    release(catalog, "c-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert not found.consistent
+    assert versions(found) == {"a": "1", "c": "1"}
+
+
+@pytest.mark.parametrize("written", ABSURD_REQUIREMENTS)
+async def test_a_requirement_to_install_that_cannot_be_read_gets_no_pin(
+    catalog: MemoryCatalog, written: str
+) -> None:
+    # What building an sdist needs is resolved as requirements to install too.
+    release(catalog, "a-1")
+    release(catalog, "b-1")
+    alone = await resolve(needs(absurd(written)), selector(), catalog)
+    assert alone == Resolution((), consistent=False)
+    beside = await resolve(needs(absurd(written), "a"), selector(), catalog)
+    assert not beside.consistent
+    assert versions(beside) == {"a": "1"}
+
+
+async def test_a_requirement_of_an_extra_that_cannot_be_read_counts_with_the_extra(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-2", absurd('b>=N; extra == "x"'))
+    release(catalog, "a-1")
+    release(catalog, "b-1")
+    asked_for = await resolve(needs("a[x]"), selector(), catalog)
+    assert asked_for.consistent
+    assert versions(asked_for) == {"a": "1"}
+    # pip installs a-2 as well when the extra is not asked for.
+    left_out = await resolve(needs("a"), selector(), catalog)
+    assert left_out.consistent
+    assert versions(left_out) == {"a": "2"}
+
+
+async def test_a_requirement_whose_marker_cannot_be_decided_is_followed(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1", absurd('b; python_version >= "N"'))
+    release(catalog, "b-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "1", "b": "1"}
+
+
+@pytest.mark.parametrize("written", [">=N", ">=3.N", "!=N", "==N.*", ">=3.13,<N"])
+async def test_a_python_requirement_of_a_file_that_cannot_be_read_limits_nothing(
+    catalog: MemoryCatalog, written: str
+) -> None:
+    catalog.add(
+        "a-2-py3-none-any.whl",
+        requires=["b"],
+        requires_python=absurd(written),
+        page_requires_python="",
+    )
+    release(catalog, "a-1")
+    release(catalog, "b-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "2", "b": "1"}
+    assert not found.patch_sensitive
+
+
+async def test_a_python_requirement_for_just_that_number_rules_the_interpreter_out(
+    catalog: MemoryCatalog,
+) -> None:
+    # "===" compares what is written, and no Python is written so. pip 26.3.1
+    # gives a-2 up for it as well.
+    catalog.add(
+        "a-2-py3-none-any.whl",
+        requires_python=absurd("===N"),
+        page_requires_python="",
+    )
+    release(catalog, "a-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "1"}
+
+
+@pytest.mark.parametrize("written", [">=N", ">=3.N", "!=N", "==N.*"])
+async def test_a_python_requirement_of_a_page_that_cannot_be_read_limits_nothing(
+    catalog: MemoryCatalog, written: str
+) -> None:
+    catalog.add(
+        "a-2-py3-none-any.whl", requires=["b"], page_requires_python=absurd(written)
+    )
+    release(catalog, "a-1")
+    release(catalog, "b-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "2", "b": "1"}
+    assert not found.patch_sensitive
+
+
+def test_a_wheel_whose_build_number_cannot_be_read_is_no_file_to_install() -> None:
+    # No release has a version with such a number: packaging makes none, and
+    # the index leaves a file with one in its name out. The number of a build
+    # is the other one in a file name.
+    named = f"a-2-{ABSURD}-py3-none-any.whl"
+    unreadable = replace(dist_file("a-2-py3-none-any.whl"), filename=named)
+    older = dist_file("a-1-py3-none-any.whl")
+    page = releases_of([unreadable, older])
+    assert selector().pick(page, Version("2")).file is None
+    assert selector().pick(page, Version("1")).file is older
+
+
 # -- patch releases of the same Python ------------------------------------------
 
 
@@ -2554,6 +2710,22 @@ def test_a_need_below_a_version_does_not_admit_that_version_or_newer_ones() -> N
     assert not need.admits(Version("2.0"))
     assert not need.admits(Version("3.0"))
     assert not need.admits(Version("0.5"))
+
+
+@pytest.mark.parametrize("written", ABSURD_REQUIREMENTS)
+def test_a_need_on_a_version_that_cannot_be_read_admits_no_version(
+    written: str,
+) -> None:
+    requirement = Requirement(absurd(written))
+    # However the need is made: from the requirement, or with its specifier.
+    need = Need.of(requirement)
+    plain = Need(canonicalize_name("b"), requirement.specifier)
+    for version in ("0.dev0", "0", "1.0rc1", "1", "2!3"):
+        assert not need.admits(Version(version))
+        assert not plain.admits(Version(version))
+    assert not need.names_prerelease
+    # It is a need like any other: one of two that are equal is kept in a set.
+    assert {plain, replace(need, extras=extras())} == {plain}
 
 
 @pytest.mark.parametrize("requirement", ["a", "a>=2", "a[x]"])
