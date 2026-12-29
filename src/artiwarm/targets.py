@@ -68,8 +68,8 @@ class Interpreter:
 
     version: Version
     _environment: Mapping[str, str] = field(repr=False)
-    _prepared: dict[frozenset[NormalizedName], dict[str, str | AbstractSet[str]]] = (
-        field(default_factory=dict, init=False, repr=False)
+    _prepared: dict[str, dict[str, str]] = field(
+        default_factory=dict, init=False, repr=False
     )
     _supported: dict[SpecifierSet, bool] = field(
         default_factory=dict, init=False, repr=False
@@ -92,17 +92,21 @@ class Interpreter:
     ) -> bool:
         """Say whether a requirement with this marker is needed here.
 
+        As in pip, the marker is tried with each extra in turn, and without
+        any when none is asked for.
+
         Args:
             marker: The requirement's environment marker, if it has one.
             extras: The extras asked of the project that states the requirement.
         """
         if marker is None:
             return True
-        environment = self._prepared.get(extras)
+        return any(self._evaluate(marker, extra) for extra in extras or ("",))
+
+    def _evaluate(self, marker: Marker, extra: str) -> bool:
+        environment = self._prepared.get(extra)
         if environment is None:
-            environment = dict[str, str | AbstractSet[str]](self._environment)
-            environment["extra"] = extras or ""
-            self._prepared[extras] = environment
+            environment = self._prepared[extra] = {**self._environment, "extra": extra}
         try:
             return marker.evaluate_prepared(environment)
         except (UndefinedComparison, UndefinedEnvironmentName):
