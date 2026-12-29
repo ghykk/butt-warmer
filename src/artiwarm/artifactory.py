@@ -1,171 +1,265 @@
-"""HTTP access to Artifactory and, optionally, to PyPI."""
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
 
-from __future__ import annotations
+"""Talking to Artifactory: the index, the cache, and ways to fill it."""
 
+import asyncio
 import logging
-import threading
-import time
 from dataclasses import dataclass
+from typing import Final
 from urllib.parse import quote
 
-import requests
+import httpx
+from pydantic import BaseModel
 
-from . import __version__
-from .config import ArtifactoryConfig
-from .index import ACCEPT
+from artiwarm.config import MIB, ArtifactoryConfig, Method
+from artiwarm.http import Http
+from artiwarm.index import ACCEPT
 
-log = logging.getLogger("artiwarm")
+log = logging.getLogger(__name__)
 
-RETRY_STATUS = {429, 500, 502, 503, 504}
 # Where a PyPI file can sit inside the repository, most likely first. JFrog does
-# not document this, so the tool finds out which one applies and remembers it.
-LAYOUTS = ("packages/", "", "packages/packages/")
+# not document this, so the first file found in the cache settles it.
+LAYOUTS: Final = ("packages/", "", "packages/packages/")
+SYNC_MARK_BYTES: Final = MIB
+FIRST_POLL_SECONDS: Final = 0.25
+LONGEST_POLL_SECONDS: Final = 10.0
+IDENTITY: Final = {"Accept-Encoding": "identity"}
 
 
-class Fatal(Exception):
-    """Continuing the run would only repeat the same failure."""
+class ArtifactoryError(Exception):
+    """Artifactory will not work with this account or configuration at all."""
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class Cached:
+    """A file in the cache repository."""
+
     path: str
     size: int
     sha256: str
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class Attempt:
-    status: int  # 0: no response
+    """What a request to fetch a file came back with."""
+
+    status: int = 0
     received: int = 0
+    size: int = 0
     error: str = ""
 
     @property
     def ok(self) -> bool:
-        return 200 <= self.status < 300
+        """Whether Artifactory answered with success."""
+        return httpx.codes.is_success(self.status)
+
+    def __str__(self) -> str:
+        """Describe the answer in a few words."""
+        return f"HTTP {self.status}" if self.status else self.error
 
 
-class Http:
-    """One requests session per thread, with retries for transient failures."""
+class _FileInfo(BaseModel):
+    """The part of the storage API's file info that is used here."""
 
-    def __init__(self, token=None, basic=None, ca_bundle="", retries=4) -> None:
-        self._local = threading.local()
-        self._token, self._basic, self._ca, self._retries = token, basic, ca_bundle, retries
+    class Checksums(BaseModel):
+        sha256: str = ""
 
-    def _session(self) -> requests.Session:
-        s = getattr(self._local, "session", None)
-        if s is None:
-            s = self._local.session = requests.Session()
-            s.headers["User-Agent"] = f"artiwarm/{__version__}"
-            if self._token:
-                s.headers["Authorization"] = f"Bearer {self._token}"
-            elif self._basic:
-                s.auth = self._basic
-        return s
+    size: int = 0
+    checksums: Checksums = Checksums()
 
-    def request(self, method: str, url: str, *, retries: int | None = None, **kw) -> requests.Response:
-        kw.setdefault("timeout", (10, 60))
-        if self._ca:
-            kw.setdefault("verify", self._ca)  # the config wins over REQUESTS_CA_BUNDLE
-        retries = self._retries if retries is None else retries
-        for attempt in range(retries + 1):
-            wait = min(60.0, 2.0**attempt)
-            try:
-                r = self._session().request(method, url, **kw)
-                if r.status_code not in RETRY_STATUS or attempt == retries:
-                    return r
-                if (after := r.headers.get("Retry-After", "")).isdigit():
-                    wait = min(300.0, float(after))
-                r.close()
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == retries:
-                    raise
-            time.sleep(wait)
-        raise AssertionError("unreachable")
+
+def _check_credentials(response: httpx.Response) -> None:
+    if response.status_code == httpx.codes.UNAUTHORIZED:
+        msg = f"Artifactory rejected the credentials ({response.url})"
+        raise ArtifactoryError(msg)
 
 
 class Artifactory:
-    def __init__(self, cfg: ArtifactoryConfig, http: Http | None = None) -> None:
-        self.cfg = cfg
-        if http is None:
-            token, basic = cfg.credentials()
-            http = Http(token, basic, cfg.ca_bundle)
-        self.http = http
-        self.layout: str | None = None
+    """One PyPI remote repository and its cache."""
 
-    # -- index ------------------------------------------------------------
+    def __init__(
+        self, cfg: ArtifactoryConfig, http: Http, *, layout: str | None = None
+    ) -> None:
+        """Set up access to a repository.
+
+        Args:
+            cfg: The ``[artifactory]`` settings.
+            http: The client for the Artifactory server.
+            layout: The path prefix of cached files, if an earlier run found it.
+        """
+        self.cfg = cfg
+        self.http = http
+        self.layout = layout
+        self._storage_api = True
+
     def index_url(self, project: str) -> str:
+        """Return the URL of a project's page in the simple index."""
         return f"{self.cfg.url}/api/pypi/{self.cfg.repo}/simple/{project}/"
 
     def file_url(self, key: str) -> str:
+        """Return the download URL of a file, as Artifactory's own index has it."""
         return f"{self.cfg.url}/api/pypi/{self.cfg.repo}/packages/packages/{quote(key)}"
 
-    def get_index(self, project: str) -> requests.Response:
-        r = self.http.request("GET", self.index_url(project), headers={"Accept": ACCEPT})
-        self._check_auth(r, f"the index of {self.cfg.repo}")
-        return r
+    async def get_index(self, project: str) -> httpx.Response:
+        """Fetch a project's page from the simple index, as JSON if offered.
 
-    # -- cache inspection --------------------------------------------------
-    def lookup(self, key: str) -> Cached | None:
-        """Return what the cache holds for a file, or None when it is not cached."""
-        for layout in (self.layout,) if self.layout is not None else LAYOUTS:
-            path = layout + key
-            url = f"{self.cfg.url}/api/storage/{self.cfg.cache_repo}/{quote(path)}"
-            r = self.http.request("GET", url)
-            self._check_auth(r, f"the storage API for {self.cfg.cache_repo}")
-            if r.status_code == 200:
+        Raises:
+            ArtifactoryError: The credentials were rejected.
+            httpx.HTTPError: The transport failed.
+        """
+        url = self.index_url(project)
+        response = await self.http.request("GET", url, headers={"Accept": ACCEPT})
+        _check_credentials(response)
+        return response
+
+    async def lookup(self, key: str) -> Cached | None:
+        """Find a file in the cache; this never makes Artifactory fetch it.
+
+        Raises:
+            ArtifactoryError: The cache cannot be inspected with this account.
+            httpx.HTTPError: The transport failed.
+        """
+        layouts = LAYOUTS if self.layout is None else (self.layout,)
+        for layout in layouts:
+            found = await self._inspect(layout + key)
+            if found is not None:
                 self.layout = layout
-                info = r.json()
-                return Cached(path, int(info.get("size", 0)), info.get("checksums", {}).get("sha256", ""))
-            if r.status_code != 404:
-                raise requests.HTTPError(f"storage API answered {r.status_code}", response=r)
+                return found
         return None
 
-    def wait_cached(self, key: str, seconds: float) -> Cached | None:
-        deadline, delay = time.monotonic() + seconds, 0.25
-        while True:
-            if found := self.lookup(key):
-                return found
-            if time.monotonic() + delay > deadline:
+    async def _inspect(self, path: str) -> Cached | None:
+        """Ask for one path in the cache, by storage API or else by HEAD."""
+        cache = f"{self.cfg.cache_repo}/{quote(path)}"
+        if self._storage_api:
+            url = f"{self.cfg.url}/api/storage/{cache}"
+            response = await self.http.request("GET", url)
+            _check_credentials(response)
+            if response.status_code == httpx.codes.OK:
+                info = _FileInfo.model_validate_json(response.content)
+                return Cached(path, info.size, info.checksums.sha256)
+            if response.status_code == httpx.codes.NOT_FOUND:
                 return None
-            time.sleep(delay)
-            delay = min(delay * 2, 15)
+            self._storage_api = False
+            log.info(
+                "The storage API answered HTTP %d; "
+                "checking the cache with HEAD requests instead.",
+                response.status_code,
+            )
+        response = await self.http.request("HEAD", f"{self.cfg.url}/{cache}")
+        _check_credentials(response)
+        if response.status_code == httpx.codes.OK:
+            size = int(response.headers.get("Content-Length", "0"))
+            return Cached(path, size, response.headers.get("X-Checksum-Sha256", ""))
+        if response.status_code == httpx.codes.NOT_FOUND:
+            return None
+        msg = (
+            f"cannot see what is cached: {self.cfg.cache_repo} answered "
+            f"HTTP {response.status_code}; the account needs to read it"
+        )
+        raise ArtifactoryError(msg)
 
-    # -- the three ways to make Artifactory fetch a file -------------------
-    def trigger(self, method: str, key: str, url: str) -> Attempt:
-        """Ask for one file. Says what the server answered, not whether it is cached."""
-        timeout = (10, self.cfg.warm_timeout_seconds)
+    async def wait_cached(self, key: str, seconds: float) -> Cached | None:
+        """Look for a file in the cache until it shows up or time runs out.
+
+        Args:
+            key: The file's identity.
+            seconds: How long to keep looking; 0 looks once.
+
+        Raises:
+            ArtifactoryError: The cache cannot be inspected with this account.
+            httpx.HTTPError: The transport failed.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        delay = FIRST_POLL_SECONDS
+        while True:
+            found = await self.lookup(key)
+            if found is not None or loop.time() + delay > deadline:
+                return found
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, LONGEST_POLL_SECONDS)
+
+    async def fetch(self, method: Method, key: str, url: str) -> Attempt:
+        """Ask Artifactory for a file in a way that may make it cache the file.
+
+        Whether the file ended up in the cache is for the caller to check.
+
+        Args:
+            method: How to ask.
+            key: The file's identity.
+            url: The file's download URL from the index.
+        """
         try:
-            if method == "sync":
-                return self._sync(key, timeout)
-            verb = "HEAD" if method == "head" else "GET"
-            with self.http.request(verb, url, stream=True, allow_redirects=True, timeout=timeout,
-                                   retries=1, headers={"Accept-Encoding": "identity"}) as r:
-                return self._drain(r)
-        except requests.RequestException as e:
-            return Attempt(0, 0, type(e).__name__)
+            return await self._fetch(method, key, url)
+        except httpx.HTTPError as error:
+            return Attempt(error=type(error).__name__)
 
-    def _sync(self, key: str, timeout) -> Attempt:
-        # "Artifact Sync Download": Artifactory fetches the file and sends back
-        # progress marks instead of the content. One mark per MiB keeps the
-        # connection busy, so a reverse proxy does not cut a long download off
-        # as idle, which content=none would risk.
-        params = {"content": "progress", "mark": str(1 << 20)}
-        attempt = Attempt(0)
-        for layout in (self.layout,) if self.layout is not None else LAYOUTS:
-            url = f"{self.cfg.url}/api/download/{self.cfg.repo}/{quote(layout + key)}"
-            with self.http.request("GET", url, params=params, stream=True, timeout=timeout, retries=1) as r:
-                attempt = self._drain(r)
-            if attempt.status not in (400, 404):
+    async def _fetch(self, method: Method, key: str, url: str) -> Attempt:
+        match method:
+            case Method.HEAD:
+                return await self._head(url)
+            case Method.SYNC:
+                return await self._sync(key)
+            case Method.RANGE:
+                return await self._get(url, first_byte_only=True)
+            case Method.ABORT:
+                return await self._get(url, read=False)
+            case Method.STREAM:
+                return await self._get(url)
+
+    async def _head(self, url: str) -> Attempt:
+        patience = self.cfg.warm_timeout_seconds
+        response = await self.http.request(
+            "HEAD", url, retries=1, read_timeout=patience
+        )
+        size = response.headers.get("Content-Length", "")
+        return Attempt(response.status_code, size=int(size) if size.isdecimal() else 0)
+
+    async def _get(
+        self, url: str, *, read: bool = True, first_byte_only: bool = False
+    ) -> Attempt:
+        """Download a file, or as little of it as the server lets us get away with.
+
+        Args:
+            url: The file's download URL.
+            read: Read the body. Without it the connection is closed as soon as
+                the status line and headers have arrived.
+            first_byte_only: Ask for one byte with a Range header, and read
+                nothing if the server sends the whole file anyway.
+        """
+        headers = {**IDENTITY, "Range": "bytes=0-0"} if first_byte_only else IDENTITY
+        async with self.http.stream(
+            "GET", url, headers=headers, read_timeout=self.cfg.warm_timeout_seconds
+        ) as response:
+            partial = response.status_code == httpx.codes.PARTIAL_CONTENT
+            received = 0
+            if response.is_success and read and (partial or not first_byte_only):
+                async for chunk in response.aiter_bytes():
+                    received += len(chunk)
+            return Attempt(response.status_code, received)
+
+    async def _sync(self, key: str) -> Attempt:
+        """Use the Artifact Sync Download API, which returns no file content.
+
+        Artifactory fetches the file and sends progress marks meanwhile. One
+        mark per MiB keeps the connection busy, so that a proxy in front does
+        not cut a long download off as idle.
+        """
+        params = {"content": "progress", "mark": str(SYNC_MARK_BYTES)}
+        patience = self.cfg.warm_timeout_seconds
+        attempt = Attempt()
+        for layout in LAYOUTS if self.layout is None else (self.layout,):
+            path = quote(layout + key)
+            url = f"{self.cfg.url}/api/download/{self.cfg.repo}/{path}"
+            async with self.http.stream(
+                "GET", url, params=params, read_timeout=patience
+            ) as response:
+                received = 0
+                if response.is_success:
+                    async for chunk in response.aiter_bytes():
+                        received += len(chunk)
+                attempt = Attempt(response.status_code, received)
+            if attempt.status not in {httpx.codes.BAD_REQUEST, httpx.codes.NOT_FOUND}:
                 break
         return attempt
-
-    @staticmethod
-    def _drain(r: requests.Response) -> Attempt:
-        received = sum(len(chunk) for chunk in r.iter_content(1 << 20)) if r.ok else 0
-        return Attempt(r.status_code, received, "" if r.ok else r.reason or "")
-
-    def _check_auth(self, r: requests.Response, what: str) -> None:
-        if r.status_code == 401:
-            raise Fatal(f"Artifactory rejected the credentials for {what} (401)")
-        if r.status_code == 403 and "/api/storage/" in r.url:
-            raise Fatal(f"the account may not read {what} (403); it needs Read and Deploy/Cache on {self.cfg.repo}")

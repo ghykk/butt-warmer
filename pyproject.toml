@@ -1,24 +1,39 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "artiwarm"
-version = "0.1.0"
+version = "0.2.0"
 description = "Warm an Artifactory PyPI pull-through cache with a useful, growing subset of PyPI"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["requests>=2.31", "packaging>=24.0"]
-
-[project.optional-dependencies]
-test = ["pytest>=8"]
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "filelock>=4.7.0",
+    "httpx>=0.29.0",
+    "packaging>=26.4",
+    "pydantic>=2.14.4",
+    "resolvelib>=1.2.1",
+    "rich>=15.0.0",
+    "truststore>=0.10.5",
+    "typer>=0.30.3",
+]
 
 [project.scripts]
-artiwarm = "artiwarm.cli:main"
+artiwarm = "artiwarm.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/artiwarm"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+strict = true
+filterwarnings = ["error"]
+asyncio_mode = "auto"
 testpaths = ["tests"]
