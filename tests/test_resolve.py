@@ -8,10 +8,10 @@ import gc
 import sys
 import threading
 import weakref
-from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Coroutine, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
-from typing import Final
+from typing import Final, Never
 
 import pytest
 from packaging.requirements import Requirement
@@ -134,6 +134,17 @@ async def test_pins_keep_the_order_of_the_requirements_when_one_asks_for_extras(
     release(catalog, "c-1")
     found = await resolve(needs("a[x]", "b"), selector(), catalog)
     assert [pin.project for pin in found.pins] == ["a", "b", "c"]
+
+
+async def test_what_one_release_requires_is_pinned_in_the_order_of_the_names(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1", "g", "c", "h", "e", "b", "f", "d")
+    for name in "bcdefgh":
+        release(catalog, f"{name}-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert found.consistent
+    assert [pin.project for pin in found.pins] == list("abcdefgh")
 
 
 async def test_a_project_that_two_others_need_is_pinned_once(
@@ -361,6 +372,32 @@ async def test_what_pip_leaves_out_after_pinning_a_release_twice_is_left_out(
     found = await resolve(needs("b"), selector(), catalog)
     assert found.consistent
     assert versions(found) == {"b": "1", "d": "2"}
+
+
+async def test_a_search_that_ends_with_two_releases_of_one_project_has_no_solution(
+    catalog: MemoryCatalog,
+) -> None:
+    # Nothing asks for e[x] any more when the search has gone back, and like
+    # pip it pins e-3 in its place. Then e-1 is pinned, which asks for e[x]
+    # with its extra y, and e-3 stays. pip 26.3.1 ends on an internal error
+    # there ("Candidate is not for this requirement e vs e[x]").
+    release(
+        catalog,
+        "a-3",
+        'b[y]; extra == "y"',
+        "c[y]",
+        'e[y]; extra == "y"',
+        "f[x,y]>=1",
+    )
+    release(catalog, "b-2", 'c; extra == "y"')
+    release(catalog, "c-2", "e[x]")
+    release(catalog, "c-1")
+    release(catalog, "e-1", "c[x]<2", 'e[x]; extra == "y"')
+    release(catalog, "e-3", 'd[x]!=1; extra == "y"')
+    release(catalog, "f-2", 'a[y]; extra == "x"', "e")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert not found.consistent
+    assert versions(found) == {"a": "3", "c": "2", "f": "2", "e": "3", "b": "2"}
 
 
 async def test_a_dependency_without_a_file_for_the_target_rules_a_release_out(
@@ -1786,7 +1823,9 @@ async def test_what_a_release_needs_is_loaded_with_it_while_the_search_waits() -
         assert catalog.wanted == ["c", "d"]
     finally:
         catalog.answer.set()
-    assert versions(await task) == {"a": "1", "b": "2", "c": "1", "d": "1"}
+    async with asyncio.timeout(10):
+        found = await task
+    assert versions(found) == {"a": "1", "b": "2", "c": "1", "d": "1"}
 
 
 async def test_a_search_runs_on_a_thread_that_is_kept_for_searches(
@@ -1854,7 +1893,8 @@ async def test_an_error_that_only_the_search_runs_into_ends_the_resolution(
     release(catalog, "b-2")
     release(catalog, "b-1")
     with pytest.raises(ConnectionError, match="the index is down"):
-        await resolve(needs("a", "b>=2"), selector(), catalog)
+        async with asyncio.timeout(10):
+            await resolve(needs("a", "b>=2"), selector(), catalog)
     await left(searching)
 
 
@@ -1877,7 +1917,8 @@ async def test_a_load_for_the_search_that_is_cancelled_ends_the_resolution_as_ca
     release(catalog, "b-2")
     release(catalog, "b-1")
     with pytest.raises(asyncio.CancelledError):
-        await resolve(needs("a", "b>=2"), selector(), catalog)
+        async with asyncio.timeout(10):
+            await resolve(needs("a", "b>=2"), selector(), catalog)
     await left(searching)
 
 
@@ -1971,6 +2012,37 @@ async def test_resolutions_at_once_on_one_selector_answer_as_each_does_alone() -
     assert {found.consistent for found in alone} == {True, False}
 
 
+async def test_sixteen_searches_run_at_the_same_time_and_a_seventeenth_waits(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1")
+    choosers = [Held("a-1-py3-none-any.whl") for _ in range(17)]
+    tasks = [
+        asyncio.ensure_future(resolve(needs("a"), chooser, catalog))
+        for chooser in choosers
+    ]
+    *first, last = choosers
+    try:
+        # The searches start in the order of the resolutions, and each is held
+        # up in its thread. One of the first sixteen that had to wait for a
+        # thread would never get there. The time limit turns that into a
+        # failure; it is never reached else.
+        async with asyncio.timeout(10):
+            await asyncio.gather(*(chooser.reached.wait() for chooser in first))
+        threads = [
+            thread
+            for thread in threading.enumerate()
+            if thread.name.startswith("artiwarm-search")
+        ]
+        assert len(threads) == 16
+        assert last.picks == 0
+    finally:
+        for chooser in choosers:
+            chooser.go.set()
+        found = await asyncio.gather(*tasks)
+    assert [versions(each) for each in found] == [{"a": "1"}] * 17
+
+
 # -- cancellation ---------------------------------------------------------------
 
 
@@ -2027,6 +2099,31 @@ class Held(Selector):
         return pick
 
 
+class Asking:
+    """A stand-in for ``asyncio.run_coroutine_threadsafe`` that holds a search up.
+
+    That is what the thread of a search asks the event loop for a load with,
+    after it has looked whether anybody still waits for the search.
+
+    Attributes:
+        reached: Set once a search is about to ask.
+        go: Set by the test to let the search ask.
+    """
+
+    def __init__(self) -> None:
+        self._ask = asyncio.run_coroutine_threadsafe
+        self._loop = asyncio.get_running_loop()
+        self.reached = asyncio.Event()
+        self.go = threading.Event()
+
+    def __call__(
+        self, coroutine: Coroutine[object, Never, None], loop: asyncio.AbstractEventLoop
+    ) -> Future[None]:
+        self._loop.call_soon_threadsafe(self.reached.set)
+        self.go.wait(timeout=10)
+        return self._ask(coroutine, loop)
+
+
 def going_back(catalog: MemoryCatalog) -> list[Need]:
     """Write down an index on which the search has two files loaded for it.
 
@@ -2051,11 +2148,12 @@ async def test_cancelling_a_resolution_cancels_what_it_was_loading() -> None:
     release(catalog, "b-1")
     release(catalog, "c-1")
     task = asyncio.ensure_future(resolve(needs("a", "b"), selector(), catalog))
-    await catalog.arrived.wait()
-    assert catalog.wanted == ["a", "b"]
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    async with asyncio.timeout(10):
+        await catalog.arrived.wait()
+        assert catalog.wanted == ["a", "b"]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
     # Nothing is left that would go on once the index answers.
     catalog.answer.set()
     await asyncio.sleep(0)
@@ -2072,9 +2170,9 @@ async def test_cancelling_a_resolution_stops_the_search_in_its_thread(
     try:
         async with asyncio.timeout(10):
             await chooser.reached.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
     finally:
         chooser.go.set()
     await left(searching)
@@ -2092,9 +2190,9 @@ async def test_a_search_that_is_about_to_ask_for_a_load_when_nobody_waits_asks_f
     try:
         async with asyncio.timeout(10):
             await chooser.reached.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
     finally:
         chooser.go.set()
     # Let go, the search lacks what a-1 depends on. It ends instead of asking:
@@ -2106,6 +2204,41 @@ async def test_a_search_that_is_about_to_ask_for_a_load_when_nobody_waits_asks_f
     finally:
         # Had the search asked, this lets it go before the threads are joined.
         await left(searching)
+    assert "a-1-py3-none-any.whl" not in catalog.asked
+
+
+async def test_a_search_that_is_asking_for_a_load_when_nobody_waits_any_more_is_woken(
+    catalog: MemoryCatalog,
+    searching: ThreadPoolExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roots = going_back(catalog)
+    asking = Asking()
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", asking)
+    task = asyncio.ensure_future(resolve(roots, selector(), catalog))
+    try:
+        async with asyncio.timeout(10):
+            await asking.reached.wait()
+            # The search has looked, and somebody still waited for it. It is
+            # let go just as the event loop turns to the cancelled resolution,
+            # which so finds the search between that look and its request.
+            asyncio.get_running_loop().call_soon(asking.go.set)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        asking.go.set()
+    # A request that the resolution did not wait for would not be cancelled,
+    # and the search would wait for the event loop, which is held up here.
+    # Its thread comes free all the same.
+    freed = searching.submit(lambda: None)
+    try:
+        freed.result(timeout=10)
+    finally:
+        await left(searching)
+    # The event loop finds the request cancelled when it turns to it.
+    await asyncio.sleep(0)
+    assert asyncio.all_tasks() == {asyncio.current_task()}
     assert "a-1-py3-none-any.whl" not in catalog.asked
 
 
@@ -2131,6 +2264,42 @@ async def test_a_search_that_waits_for_a_load_when_nobody_waits_any_more_is_woke
     assert "c" not in catalog.asked
 
 
+class Cut(Slow):
+    """An index that answers a question that is cancelled with an error."""
+
+    @override
+    async def releases(self, project: NormalizedName) -> Releases:
+        try:
+            return await super().releases(project)
+        except asyncio.CancelledError:
+            msg = "the connection was cut"
+            raise ConnectionError(msg) from None
+
+
+async def test_an_error_of_a_load_that_nobody_waits_for_any_more_is_not_left_behind(
+    searching: ThreadPoolExecutor,
+) -> None:
+    catalog = Cut("c")
+    left_behind: list[object] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _, context: left_behind.append(context["message"])
+    )
+    task = asyncio.ensure_future(resolve(going_back(catalog), selector(), catalog))
+    async with asyncio.timeout(10):
+        await catalog.arrived.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await left(searching)
+    # The event loop reports an error that nobody took once the task that
+    # ended with it is gone. The load goes with the resolution, and that with
+    # the turn of the event loop in which it ended.
+    del task
+    await asyncio.sleep(0)
+    gc.collect()
+    assert not left_behind
+
+
 async def test_a_search_that_just_got_its_load_when_nobody_waits_any_more_stops(
     catalog: MemoryCatalog, searching: ThreadPoolExecutor
 ) -> None:
@@ -2141,9 +2310,9 @@ async def test_a_search_that_just_got_its_load_when_nobody_waits_any_more_stops(
     try:
         async with asyncio.timeout(10):
             await chooser.reached.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
     finally:
         chooser.go.set()
     await left(searching)

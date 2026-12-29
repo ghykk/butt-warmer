@@ -227,8 +227,9 @@ class _NotLoadedError(Exception):
 class _Workspace:
     """What one resolution has loaded, kept for as long as it runs.
 
-    The catalog is asked once for each page and each metadata record: who
-    needs what is being loaded waits for that load.
+    The catalog is asked once for each page and each metadata record that it
+    gives: who needs what is being loaded waits for that load. A load that
+    fails is not shared, so that whoever waited for it asks again.
     """
 
     def __init__(self, catalog: Catalog) -> None:
@@ -463,9 +464,8 @@ class _Supply:
         self._loop = asyncio.get_running_loop()
         self._lock = threading.Lock()
         self._asked: concurrent.futures.Future[None] | None = None
-        # Clear while the event loop loads something for the search.
-        self._idle = asyncio.Event()
-        self._idle.set()
+        # The load that the event loop began last for the search.
+        self._serving: asyncio.Task[None] | None = None
 
     def releases(self, project: NormalizedName) -> Releases:
         try:
@@ -511,11 +511,8 @@ class _Supply:
             # Asked for just before the search was abandoned, and cancelled
             # since. Before Python 3.14 such a request is still started.
             return
-        self._idle.clear()
-        try:
-            await _load(missing, self._workspace, self._selector)
-        finally:
-            self._idle.set()
+        self._serving = asyncio.current_task()
+        await _load(missing, self._workspace, self._selector)
 
     async def abandon(self) -> None:
         """End the search for which nobody waits any more.
@@ -529,7 +526,10 @@ class _Supply:
             asked = self._asked
         if asked is not None:
             asked.cancel()
-        await self._idle.wait()
+        if self._serving is not None:
+            # Nobody is left to take what the load ends with, which may be
+            # an error although it was cancelled. It is taken here.
+            await asyncio.gather(self._serving, return_exceptions=True)
 
 
 class _Provider(AbstractProvider[Need, _Pinned, str]):
@@ -799,6 +799,11 @@ async def resolve(
 ) -> Resolution:
     """Work out what installing some requirements together downloads.
 
+    The search waits in a thread for the event loop to load what it lacks. An
+    event loop that stops for good has to cancel a resolution that is under
+    way first, as ``asyncio.run`` does: the thread would wait without end
+    otherwise, and keep the interpreter from exiting.
+
     Args:
         roots: The requirements to install into one environment.
         selector: The interpreter and platform to install on.
@@ -888,9 +893,13 @@ def _solve(
     children: dict[str, set[str]] = {}
     for identifier, criterion in state.criteria.items():
         for parent in criterion.iter_parent():
+            # A parent that is not pinned any more is passed over, as it is
+            # by resolvelib, although resolvelib 1.2.1 is not seen to leave
+            # one behind.
             if parent is not None and parent in pinned_as:
                 children.setdefault(pinned_as[parent], set()).add(identifier)
-    # Requirements first, in the order given, then outwards by dependency.
+    # Requirements first, in the order given, then outwards by dependency,
+    # and what one pin requires in the order of the names.
     queue = deque(dict.fromkeys(need.identifier for need in followed))
     seen = set(queue)
     pins: dict[tuple[NormalizedName, Version], Candidate] = {}
@@ -906,6 +915,12 @@ def _solve(
             if child not in seen:
                 seen.add(child)
                 queue.append(child)
+    if len({project for project, _ in pins}) < len(pins):
+        # Two releases of one project are nothing to install. The search
+        # comes to that when it pinned a release for extras that nothing
+        # asked for, and something asks for them later: pip then ends on an
+        # internal error.
+        return None
     return tuple(pins.values())
 
 
