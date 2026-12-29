@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 from packaging.requirements import Requirement
-from packaging.utils import NormalizedName, canonicalize_name
+from packaging.utils import canonicalize_name
 
 from artiwarm.artifactory import Artifactory
 from artiwarm.catalog import Catalog, Memo, note
@@ -94,16 +94,18 @@ class _Build:
             the sdists among them need to be built.
         patch_sensitive: Whether another patch release of the same Python
             could get other files.
-        unmet: The projects that the build requirements name and that have
-            no file there.
-        conflict: Whether each of them has a file and there is still no
-            consistent set of versions.
+        unmet: The build requirements that got no file there: those that
+            admit none of the pins. A pin of the same project in a version
+            that the requirement does not admit, which another requirement
+            or a dependency brought, is no file for it.
+        conflict: Whether each of the build requirements has a file and
+            there is still no consistent set of versions.
     """
 
     sdist: str
     pins: tuple[Candidate, ...] = ()
     patch_sensitive: bool = False
-    unmet: frozenset[NormalizedName] = frozenset()
+    unmet: tuple[Need, ...] = ()
     conflict: bool = False
 
 
@@ -218,13 +220,14 @@ class Planner:
         pins: list[Candidate] = []
         builds: list[_Build] = []
         conflicts: int | None = None
-        wanted = False
+        lacking: list[Need] = []
         sensitive = self._patch_decides(install.requirements, target)
         for interpreter in target.interpreters:
             selector = self._selector(target, interpreter, tier.sdist)
             roots = self._needs(install.requirements, interpreter)
-            wanted = wanted or bool(roots)
             planned = await self._newest_releases(install, tier, selector, roots)
+            if not planned.pins:
+                lacking += roots
             pins += planned.pins
             builds += planned.builds
             if conflicts is None and planned.pins:
@@ -232,12 +235,16 @@ class Planner:
             sensitive = sensitive or planned.patch_sensitive
             if not sensitive:
                 break  # every patch release of this Python gets the same files
-        # What cannot be had is only known once every patch release was tried.
+        # What cannot be had is only known once every patch release was tried:
+        # a file that installs on some of them only is missing for one and
+        # pinned for another. So a patch release that got nothing is no
+        # trouble when, for each of its requirements, another one pinned a
+        # release of that project that the requirement admits.
         # Whether an install fits is said once, by the newest patch release
         # that has anything of it to install: the target stands for that one,
         # and a real index keeps files from the first ones that install on
         # every later one.
-        if wanted and not pins:
+        if not all(_met(need, pins) for need in lacking):
             self._note(NOT_INSTALLABLE, install.name, target)
         for _ in range(conflicts or 0):
             self._note(NO_SOLUTION, install.name, target)
@@ -342,8 +349,7 @@ class Planner:
         if not roots:
             return _Build(name, patch_sensitive=sensitive)
         resolution = await resolve(roots, selector, self._catalog)
-        pinned = {pin.project for pin in resolution.pins}
-        unmet = frozenset(need.project for need in roots) - pinned
+        unmet = tuple(need for need in roots if not _met(need, resolution.pins))
         return _Build(
             name,
             resolution.pins,
@@ -357,13 +363,20 @@ class Planner:
         """Count the sdists whose build environment a target cannot have.
 
         Like an install, a build environment is judged by all patch releases
-        together. A project is only missing if none of them has a file of it
-        to build the sdist with, and the environment is missing as well if
-        each of them lacks one project or another. Whether the build
-        requirements fit together is said by the newest patch release that
-        has a file of each, as the newest one decides for an install. Either
-        is said once per sdist and target, however many installs lead to the
-        sdist.
+        together, because a file that installs on some of them only is
+        missing for one and pinned for another, and that is no missing
+        requirement. So a build requirement that got no file on one patch
+        release is let pass when the same sdist's build environment on
+        another one has a pin of that project in a version that the
+        requirement admits. No other pin lets it pass, of whichever patch
+        release: ``maker<2`` for the later patch releases is still missing
+        when the first ones build with maker 2.0, and when another
+        requirement of the later ones brings them maker 2.0. The
+        environment is missing as well if each patch release lacks one
+        requirement or another. Whether the build requirements fit together
+        is said by the newest patch release that has a file of each, as the
+        newest one decides for an install. Either is said once per sdist
+        and target, however many installs lead to the sdist.
 
         Args:
             builds: The build environments of one install, on every patch
@@ -371,12 +384,14 @@ class Planner:
                 newest first.
             target: The target.
         """
-        had = {(build.sdist, pin.project) for build in builds for pin in build.pins}
+        pins: dict[str, list[Candidate]] = {}
+        for build in builds:
+            pins.setdefault(build.sdist, []).extend(build.pins)
         whole = {build.sdist for build in builds if not build.unmet}
         judged: set[str] = set()
         for build in builds:
-            if build.sdist not in whole or any(
-                (build.sdist, project) not in had for project in build.unmet
+            if build.sdist not in whole or not all(
+                _met(need, pins[build.sdist]) for need in build.unmet
             ):
                 self._note_build(NOT_INSTALLABLE, build.sdist, target)
             if build.pins and not build.unmet and build.sdist not in judged:
@@ -439,6 +454,15 @@ def _item(pin: Candidate, file: DistFile, tier: Tier) -> Item:
         tier=tier.name,
         metadata_url=f"{file.url}.metadata" if file.has_metadata else "",
     )
+
+
+def _met(need: Need, pins: Sequence[Candidate]) -> bool:
+    """Say whether one of some pins is a release that a requirement admits.
+
+    That is a release of the project that the requirement names, in a
+    version that it accepts. The extras that it asks for play no part.
+    """
+    return any(pin.project == need.project and need.admits(pin.version) for pin in pins)
 
 
 def _installs(tier: Tier) -> Iterator[_Install]:
