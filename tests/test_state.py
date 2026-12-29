@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -224,6 +225,18 @@ async def test_a_state_file_that_cannot_be_opened_is_said_in_words(
     with pytest.raises(StateError, match=r"cannot open the state file .*: unable to"):
         async with open_state(tmp_path):
             pytest.fail("opened a folder as a state file")
+
+
+async def test_a_state_file_that_cannot_be_opened_leaves_no_thread_behind(
+    tmp_path: Path,
+) -> None:
+    before = set(threading.enumerate())
+    with pytest.raises(StateError):
+        async with open_state(tmp_path):
+            pytest.fail("opened a folder as a state file")
+    # A thread that is still at it here would report to the event loop once
+    # more, and the loop may be closed by then, as it is when a command ends.
+    assert set(threading.enumerate()) <= before
 
 
 async def test_a_file_that_is_no_database_is_refused(tmp_path: Path) -> None:

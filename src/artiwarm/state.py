@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS metadata (filename TEXT PRIMARY KEY, text TEXT NOT NU
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 TOP_PACKAGES_DAYS: Final = 30
+# aiosqlite.Connection() has to be told how many rows to fetch at a time for
+# a query whose rows are iterated over, which no query here is. This is what
+# aiosqlite.connect() says when nobody says otherwise.
+_ITER_CHUNK_SIZE: Final = 64
 _VERDICTS: Final = TypeAdapter(dict[Method, bool])
 
 
@@ -357,10 +361,17 @@ async def _connect(path: Path) -> aiosqlite.Connection:
             this version of the tool reads.
     """
     try:
-        db = await aiosqlite.connect(path, isolation_level=None)
+        # Opened here and handed over, in place of aiosqlite.connect(). When
+        # aiosqlite cannot open a file it stops its thread without waiting
+        # for it, and the thread then reports to the event loop once more,
+        # which may be closed by then. Seen with 0.22.1, and known there:
+        # https://github.com/omnilib/aiosqlite/issues/394
+        # From here on only that thread uses the connection.
+        raw = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
     except sqlite3.Error as error:
         msg = f"cannot open the state file {path}: {error}"
         raise StateError(msg) from None
+    db = await aiosqlite.Connection(lambda: raw, iter_chunk_size=_ITER_CHUNK_SIZE)
     db.row_factory = aiosqlite.Row
     problem = await _prepare(db)
     if problem:
