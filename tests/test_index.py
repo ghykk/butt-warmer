@@ -11,6 +11,7 @@ import warnings
 import weakref
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 import httpx
@@ -304,7 +305,10 @@ def test_a_page_that_is_called_html_is_read_as_html(content_type: str) -> None:
         ("text/json", "text/json"),
         ("text/plain", "text/plain"),
         ("application/vnd.pypi.simple.v2+json", "application/vnd.pypi.simple.v2+json"),
-        ("text/htmlx", "text/htmlx"),
+        ("xtext/html", "xtext/html"),
+        ("application/xhtml+xml", "application/xhtml+xml"),
+        ("application/json, text/html", "application/json, text/html"),
+        ("charset=utf-8; text/html", "charset=utf-8"),
         ("", "nothing at all"),
     ],
 )
@@ -318,6 +322,18 @@ def test_a_page_that_pip_would_not_take_for_an_index_page_is_an_error(
     with pytest.raises(IndexFormatError, match="served as") as raised:
         parse(page, content_type, PAGE_URL, DEMO)
     assert str(raised.value) == f"index page for demo is served as {called}"
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [", text/html; charset=utf-8", " charset=utf-8", "x"],
+    ids=["sent twice", "no semicolon", "a longer name"],
+)
+def test_a_content_type_is_known_by_how_it_starts_as_pip_knows_it(rest: str) -> None:
+    # A header that was sent twice is handed over as one, joined by a comma.
+    assert names(parse(link(SDIST), "text/html" + rest, PAGE_URL, DEMO)) == [SDIST]
+    page = json.dumps({"files": [entry(WHEEL)]})
+    assert names(parse(page, JSON_TYPE + rest, PAGE_URL, DEMO)) == [WHEEL]
 
 
 @pytest.mark.parametrize(
@@ -336,6 +352,20 @@ def test_a_page_that_pip_would_not_take_for_an_index_page_is_an_error(
 def test_html_that_cannot_be_read_as_an_index_page_is_an_error(page: str) -> None:
     with pytest.raises(IndexFormatError, match="unreadable index page for demo"):
         parse(page, "text/html", PAGE_URL, DEMO)
+
+
+def test_markup_that_an_older_python_gives_up_on_is_an_error_of_the_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def give_up(_parser: HTMLParser, _position: int) -> int:
+        # What Python 3.11.4 and 3.12.7 do with "<![word"; newer patch
+        # releases read it as a comment.
+        msg = "unknown status keyword 'word' in marked section"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(HTMLParser, "parse_html_declaration", give_up)
+    with pytest.raises(IndexFormatError, match="unreadable index page for demo"):
+        parse("<![word]>" + link(SDIST), "text/html", PAGE_URL, DEMO)
 
 
 @pytest.mark.parametrize(
@@ -525,6 +555,13 @@ def test_a_json_entry_may_say_that_there_is_no_metadata_file(
     file = only(read_json(entry(WHEEL, **fields)))
     assert not file.has_metadata
     assert file.metadata_sha256 == ""
+
+
+def test_a_json_page_may_start_with_a_byte_order_mark() -> None:
+    page = json.dumps({"files": [entry(SDIST)]}).encode("utf-8-sig")
+    response = httpx.Response(200, headers={"Content-Type": JSON_TYPE}, content=page)
+    assert response.text.startswith("\ufeff")
+    assert only(parse(response.text, JSON_TYPE, PAGE_URL, DEMO)) == named(SDIST)
 
 
 def test_a_page_without_a_version_is_read_as_version_1() -> None:
@@ -815,14 +852,28 @@ def test_every_file_that_a_page_of_made_up_links_lists_can_be_used() -> None:
         f"https://1.2.3.999/{FOLDER}/{NEWER_SDIST}",
         f"https://xn--a/{FOLDER}/{NEWER_SDIST}",
         f"https://xn--\xe9.test/{FOLDER}/{NEWER_SDIST}",
-        f"https://files.test/{'x' * 70_000}/{NEWER_SDIST}",
-        f"../../packages/{'x' * 70_000}/{NEWER_SDIST}",
+        f"https://files.test/{'x' * 66_000}/{NEWER_SDIST}",
+        f"../../packages/{'x' * 66_000}/{NEWER_SDIST}",
+        # A host that it takes on its own and not with the name of the file.
+        f"https://{'x' * 65_520}/{NEWER_SDIST}",
     ],
 )
 def test_a_file_whose_url_cannot_be_requested_is_passed_over_and_the_others_kept(
     url: str,
 ) -> None:
     releases = read_json(entry(SDIST), entry(NEWER_SDIST, url=url), entry(WHEEL))
+    assert names(releases) == [SDIST, WHEEL]
+
+
+@pytest.mark.parametrize("host", ["files.test:https", "1.2.3.999", "xn--a"])
+def test_every_file_of_a_host_that_cannot_be_requested_is_passed_over(
+    host: str,
+) -> None:
+    there = [
+        entry(filename, url=f"https://{host}/{FOLDER}/{filename}")
+        for filename in (NEWER_SDIST, "demo-3.0.tar.gz", "demo-4.0.tar.gz")
+    ]
+    releases = read_json(entry(SDIST), *there, entry(WHEEL))
     assert names(releases) == [SDIST, WHEEL]
 
 
