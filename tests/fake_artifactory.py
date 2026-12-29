@@ -115,6 +115,10 @@ class FakeArtifactory:
     """What a request for a path in the cache repository answers, likewise."""
     sync_status: int = 400
     """What the sync download API answers when it is not in ``caching``."""
+    sync_sends_file: bool = False
+    """Whether the sync download API sends the file instead of progress marks."""
+    down: bool = False
+    """Whether every connection fails."""
     ranges: bool = True
     """Whether a range request is answered with part of the file."""
     token: str = ""
@@ -128,6 +132,8 @@ class FakeArtifactory:
     """Keys of files that a policy refuses with 403."""
     broken: set[str] = field(default_factory=set[str])
     """Keys of files whose download fails with 502."""
+    cut_off: set[str] = field(default_factory=set[str])
+    """Keys of files that are fetched while a proxy in front answers 504."""
     cached: dict[str, bytes] = field(default_factory=dict[str, bytes])
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
     _unsettled: dict[str, int] = field(default_factory=dict[str, int])
@@ -171,7 +177,7 @@ class FakeArtifactory:
         if str(request.url) == TOP_PACKAGES_URL and self.top_packages is not None:
             rows = [{"project": name} for name in self.top_packages]
             return httpx.Response(200, json={"rows": rows})
-        if request.url.host != HOST:
+        if self.down or request.url.host != HOST:
             msg = f"no route to {request.url.host}"
             raise httpx.ConnectError(msg, request=request)
         if (
@@ -195,10 +201,9 @@ class FakeArtifactory:
         file = self.upstream.get(key)
         if file is None:
             return httpx.Response(404)
-        if key in self.blocked:
-            return httpx.Response(403)
-        if key in self.broken:
-            return httpx.Response(502)
+        refusal = self._refusal(file)
+        if refusal:
+            return httpx.Response(refusal)
         length = {"Content-Length": str(file.size)}
         if request.method == "HEAD":
             self._fetched(file, Method.HEAD)
@@ -213,6 +218,17 @@ class FakeArtifactory:
 
         return httpx.Response(200, headers=length, stream=_Body(file.content, closed))
 
+    def _refusal(self, file: Upstream) -> int:
+        """Return the status that refuses a file, or 0 if it may be had."""
+        if file.key in self.blocked:
+            return 403
+        if file.key in self.broken:
+            return 502
+        if file.key in self.cut_off:
+            self.store(file)
+            return 504
+        return 0
+
     def _sync(self, request: httpx.Request, path: str) -> httpx.Response:
         if Method.SYNC not in self.caching:
             return httpx.Response(self.sync_status)
@@ -220,6 +236,8 @@ class FakeArtifactory:
         if file is None or not path.startswith(self.layout):
             return httpx.Response(404)
         self.store(file)
+        if self.sync_sends_file:
+            return httpx.Response(200, content=file.content)
         marks = file.size // int(request.url.params["mark"]) + 1
         return httpx.Response(200, text="." * marks + f"\nCompleted: {file.size} bytes")
 

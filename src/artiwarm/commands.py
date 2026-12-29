@@ -17,7 +17,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from rich.text import Text
 
-from artiwarm.config import GIB, Method, Tier
+from artiwarm.config import GIB, Tier
 from artiwarm.console import err, human, out
 from artiwarm.plan import Item, Planner
 from artiwarm.session import Session
@@ -137,11 +137,7 @@ async def run(session: Session, tiers: Sequence[Tier], *, strict: bool) -> int:
         The exit status.
     """
     cfg = session.cfg
-    forced = cfg.artifactory.method
-    methods = Methods(
-        await session.state.method_verdicts(),
-        forced if isinstance(forced, Method) else None,
-    )
+    methods = Methods(await session.state.method_verdicts(), cfg.artifactory.method)
     planner = Planner(cfg, session.art, session.state, session.pypi, read_files=True)
     columns = (
         SpinnerColumn(),
@@ -218,10 +214,20 @@ async def test_methods(session: Session, *, every: bool) -> int:
     out.print(table)
     best = next((trial.method for trial in trials if trial.works), None)
     if best is None:
-        out.print("No method worked. Check the notes above and the configuration.")
+        if trials[-1].works is None:
+            out.print(
+                "There was nothing to test with: every planned file is cached "
+                "already, or none of the others is between 1 and 8 MiB."
+            )
+        else:
+            out.print(
+                "Not even a full download put a file into "
+                f"{cfg.artifactory.cache_repo}. Check that artifactory.cache_repo "
+                "names the cache of the remote repository that fetches from PyPI."
+            )
         return 1
     out.print(f"Runs will use {LABELS[best]}. This is kept in {cfg.state.name}.")
-    if isinstance(cfg.artifactory.method, Method):
+    if cfg.artifactory.method is not None:
         out.print(f"But artifactory.method = {cfg.artifactory.method} overrides it.")
     return 0
 

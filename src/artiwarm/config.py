@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import NormalizedName, canonicalize_name
@@ -66,7 +66,7 @@ class ArtifactoryConfig(_Section):
     url: str
     repo: str
     cache_repo: str
-    method: Method | Literal["auto"] = "auto"
+    method: Method | None = None
     ca_bundle: Path | None = None
     warm_timeout_seconds: PositiveFloat = 1800
 
@@ -76,6 +76,16 @@ class ArtifactoryConfig(_Section):
         if isinstance(data, dict) and isinstance(repo := data.get("repo"), str):
             return {"cache_repo": f"{repo}-cache", **data}
         return data
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def _method_or_auto(cls, value: object) -> object:
+        if value == "auto":
+            return None
+        if value not in list(Method):
+            msg = f"must be auto, {', '.join(Method)}"
+            raise ValueError(msg)
+        return value
 
     @field_validator("url")
     @classmethod
