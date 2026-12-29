@@ -24,7 +24,10 @@ MAX_BACKOFF: Final = 30.0
 MAX_RETRY_AFTER: Final = 300.0
 
 
-def credentials() -> httpx.Auth | Callable[[httpx.Request], httpx.Request] | None:
+Credentials = httpx.Auth | Callable[[httpx.Request], httpx.Request]
+
+
+def credentials() -> Credentials | None:
     """Read Artifactory credentials from the environment.
 
     ``ARTIFACTORY_TOKEN`` wins over ``ARTIFACTORY_USER`` with
@@ -59,7 +62,7 @@ def tls_context(ca_bundle: Path | None) -> ssl.SSLContext:
 
 def new_client(
     *,
-    auth: httpx.Auth | Callable[[httpx.Request], httpx.Request] | None = None,
+    auth: Credentials | None = None,
     ca_bundle: Path | None = None,
     connections: int = 32,
     transport: httpx.AsyncBaseTransport | None = None,

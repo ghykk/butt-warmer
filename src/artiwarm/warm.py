@@ -161,28 +161,37 @@ class Warmer:
         deadline = loop.time() + limits.minutes_per_run * 60
         slots = asyncio.Semaphore(limits.downloads)
         async with aclosing(items), asyncio.TaskGroup() as tasks:
-            async for item in items:
-                if limits.minutes_per_run and loop.time() > deadline:
-                    self._stop(f"the time limit of {limits.minutes_per_run:g} minutes")
-                if self.totals.stop_reason:
-                    break
-                self.totals.planned += 1
-                skip = await self.state.skip_reason(
-                    item.key, recheck_days=limits.recheck_days
-                )
-                if skip is Skip.CACHED:
-                    self.totals.known_cached += 1
-                elif skip is Skip.WAITING:
-                    self.totals.not_due += 1
-                else:
-                    # Waiting for a free slot here keeps planning, which costs
-                    # requests too, only just ahead of the fetching.
-                    await slots.acquire()
-                    task = tasks.create_task(self._guarded(item))
-                    task.add_done_callback(lambda _: slots.release())
+            try:
+                async for item in items:
+                    if limits.minutes_per_run and loop.time() > deadline:
+                        self._stop(
+                            f"the time limit of {limits.minutes_per_run:g} minutes"
+                        )
+                    if self.totals.stop_reason:
+                        break
+                    if await self._wanted(item):
+                        # Waiting for a free slot here keeps planning, which
+                        # costs requests too, only just ahead of the fetching.
+                        await slots.acquire()
+                        task = tasks.create_task(self._guarded(item))
+                        task.add_done_callback(lambda _: slots.release())
+            except ArtifactoryError as error:
+                # The planner cannot go on. What is being fetched may finish.
+                self._fatal = self._fatal or error
         if self._fatal is not None:
             raise self._fatal
         return self.totals
+
+    async def _wanted(self, item: Item) -> bool:
+        """Count a planned file, and say whether Artifactory is to be asked."""
+        self.totals.planned += 1
+        days = self.cfg.limits.recheck_days
+        skip = await self.state.skip_reason(item.key, recheck_days=days)
+        if skip is Skip.CACHED:
+            self.totals.known_cached += 1
+        elif skip is Skip.WAITING:
+            self.totals.not_due += 1
+        return skip is None
 
     def _stop(self, reason: str) -> None:
         self.totals.stop_reason = self.totals.stop_reason or reason

@@ -307,3 +307,7 @@ def test_names_are_read_from_json_or_plain_lines() -> None:
     assert parse_top_packages(' {"rows": [{"project": "a"}]}') == ("a",)
     with pytest.raises(ValueError, match="rows"):
         parse_top_packages('{"projects": []}')
+    with pytest.raises(ValueError, match="name is invalid"):
+        parse_top_packages("<!DOCTYPE html>\n<title>Sign in</title>")
+    with pytest.raises(ValueError, match="name is invalid"):
+        parse_top_packages('{"rows": [{"project": "a b"}]}')

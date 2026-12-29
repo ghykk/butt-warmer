@@ -200,8 +200,8 @@ class Config:
         """
         if not names:
             return self.tiers
-        known = {tier.name for tier in self.tiers}
-        if unknown := sorted(set(names) - known):
+        known = [tier.name for tier in self.tiers]
+        if unknown := sorted(set(names) - set(known)):
             msg = f"no such tier: {', '.join(unknown)} (have: {', '.join(known)})"
             raise ConfigError(msg)
         return tuple(tier for tier in self.tiers if tier.name in names)
@@ -297,13 +297,18 @@ def parse_top_packages(text: str) -> tuple[str, ...]:
     text with one name per line.
 
     Raises:
-        ValueError: The text is JSON of another shape.
+        ValueError: The text is JSON of another shape, or something in it is
+            not a project name, as in an error page.
     """
     if text.lstrip().startswith("{"):
         rows = _TopPackages.model_validate_json(text).rows
-        return tuple(row.project for row in rows)
-    lines = (line.strip() for line in text.splitlines())
-    return tuple(line for line in lines if line and not line.startswith("#"))
+        names = tuple(row.project for row in rows)
+    else:
+        lines = (line.strip() for line in text.splitlines())
+        names = tuple(line for line in lines if line and not line.startswith("#"))
+    for name in names:
+        canonicalize_name(name, validate=True)
+    return names
 
 
 def _is_url(text: str) -> bool:

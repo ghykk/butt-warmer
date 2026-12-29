@@ -29,7 +29,14 @@ URL: Final = f"https://{HOST}/artifactory"
 REPO: Final = "pypi-remote"
 CACHE: Final = f"{REPO}-cache"
 TOP_PACKAGES_URL: Final = "https://lists.test/top.json"
+TOP_PACKAGES_INSIDE: Final = f"{URL}/lists/top.json"
 CHUNK: Final = 64 * 1024
+PAGE: Final = """<!DOCTYPE html>
+<html><head><meta name="pypi:repository-version" content="1.0">
+<title>Links for {project}</title></head>
+<body><h1>Links for {project}</h1>
+{links}</body></html>
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,11 +45,33 @@ class Upstream:
 
     key: str
     content: bytes
+    requires: tuple[str, ...] = ()
 
     @property
     def filename(self) -> str:
         """The file name, which ends the key."""
         return self.key.rpartition("/")[2]
+
+    @property
+    def project(self) -> str:
+        """The normalized name of the project the file belongs to."""
+        return self.filename.split("-")[0].lower().replace("_", "-")
+
+    @property
+    def version(self) -> str:
+        """The release the file belongs to."""
+        return self.filename.removesuffix(".tar.gz").split("-")[1]
+
+    @property
+    def metadata(self) -> bytes:
+        """The METADATA file of a wheel, which names what it depends on."""
+        lines = [
+            "Metadata-Version: 2.1",
+            f"Name: {self.project}",
+            f"Version: {self.version}",
+            *(f"Requires-Dist: {requirement}" for requirement in self.requires),
+        ]
+        return "\n".join(lines).encode() + b"\n"
 
     @property
     def size(self) -> int:
@@ -69,12 +98,11 @@ class Upstream:
             size: The size the index gives, if not the real one; 0 is none.
             sha256: The digest the index gives, if not the real one.
         """
-        name, version = self.filename.removesuffix(".tar.gz").split("-")[:2]
         return Item(
             key=self.key,
             url=self.url,
-            project=name.lower().replace("_", "-"),
-            version=version,
+            project=self.project,
+            version=self.version,
             filename=self.filename,
             size=self.size if size is None else size,
             sha256=self.sha256 if sha256 is None else sha256,
@@ -119,6 +147,8 @@ class FakeArtifactory:
     """Whether the sync download API sends the file instead of progress marks."""
     down: bool = False
     """Whether every connection fails."""
+    unreachable: str = ""
+    """A part of the URLs for which the connection fails, if any."""
     ranges: bool = True
     """Whether a range request is answered with part of the file."""
     token: str = ""
@@ -126,7 +156,13 @@ class FakeArtifactory:
     settle_lookups: int = 0
     """How many lookups miss a file that has just been cached."""
     top_packages: list[str] | None = None
-    """The most-downloaded projects, served at ``TOP_PACKAGES_URL``."""
+    """The most-downloaded projects, served at both ``TOP_PACKAGES`` URLs."""
+    index_status: int = 200
+    """What a request for a project page answers, if not the page."""
+    json_index: bool = False
+    """Whether project pages are JSON, with file sizes, instead of HTML."""
+    metadata: bool = True
+    """Whether a wheel's metadata is served next to it (PEP 658)."""
     upstream: dict[str, Upstream] = field(default_factory=dict[str, Upstream])
     blocked: set[str] = field(default_factory=set[str])
     """Keys of files that a policy refuses with 403."""
@@ -138,11 +174,19 @@ class FakeArtifactory:
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
     _unsettled: dict[str, int] = field(default_factory=dict[str, int])
 
-    def add(self, filename: str, content: bytes = b"wheel") -> Upstream:
-        """Put a file on PyPI and return it."""
+    def add(
+        self, filename: str, content: bytes = b"wheel", requires: tuple[str, ...] = ()
+    ) -> Upstream:
+        """Put a file on PyPI and return it.
+
+        Args:
+            filename: The file name, starting with project and version.
+            content: What the file holds.
+            requires: The requirements that the wheel's metadata declares.
+        """
         digest = hashlib.blake2b(filename.encode(), digest_size=32).hexdigest()
         key = f"{digest[:2]}/{digest[2:4]}/{digest[4:]}/{filename}"
-        file = self.upstream[key] = Upstream(key, content)
+        file = self.upstream[key] = Upstream(key, content, requires)
         return file
 
     def store(self, file: Upstream, content: bytes | None = None) -> None:
@@ -174,10 +218,10 @@ class FakeArtifactory:
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if str(request.url) == TOP_PACKAGES_URL and self.top_packages is not None:
-            rows = [{"project": name} for name in self.top_packages]
-            return httpx.Response(200, json={"rows": rows})
-        if self.down or request.url.host != HOST:
+        if str(request.url) == TOP_PACKAGES_URL:
+            return self._top_packages(request, "")
+        lost = self.unreachable and self.unreachable in str(request.url)
+        if self.down or lost or request.url.host != HOST:
             msg = f"no route to {request.url.host}"
             raise httpx.ConnectError(msg, request=request)
         if (
@@ -187,6 +231,8 @@ class FakeArtifactory:
             return httpx.Response(401)
         path = request.url.path.removeprefix("/artifactory/")
         routes = {
+            "lists/top.json": self._top_packages,
+            f"api/pypi/{REPO}/simple/": self._index,
             f"api/pypi/{REPO}/packages/packages/": self._file,
             f"api/download/{REPO}/": self._sync,
             f"api/storage/{CACHE}/": self._storage,
@@ -197,7 +243,54 @@ class FakeArtifactory:
                 return route(request, path.removeprefix(prefix))
         return httpx.Response(404)
 
+    def _top_packages(self, _: httpx.Request, __: str) -> httpx.Response:
+        if self.top_packages is None:
+            return httpx.Response(404)
+        rows = [{"project": name} for name in self.top_packages]
+        return httpx.Response(200, json={"rows": rows})
+
+    def _index(self, _: httpx.Request, project: str) -> httpx.Response:
+        if self.index_status != httpx.codes.OK:
+            return httpx.Response(self.index_status)
+        name = project.rstrip("/")
+        files = [file for file in self.upstream.values() if file.project == name]
+        if not files:
+            return httpx.Response(404)
+        if self.json_index:
+            page = {
+                "meta": {"api-version": "1.1"},
+                "name": name,
+                "files": [self._entry(file) for file in files],
+            }
+            content_type = {"Content-Type": "application/vnd.pypi.simple.v1+json"}
+            return httpx.Response(200, json=page, headers=content_type)
+        # Artifactory serves HTML, with links relative to the page.
+        links = "".join(self._link(file) for file in files)
+        return httpx.Response(200, html=PAGE.format(project=name, links=links))
+
+    def _entry(self, file: Upstream) -> dict[str, object]:
+        entry: dict[str, object] = {
+            "filename": file.filename,
+            "url": f"../../packages/packages/{file.key}",
+            "hashes": {"sha256": file.sha256},
+            "size": file.size,
+        }
+        if self.metadata and file.filename.endswith(".whl"):
+            digest = hashlib.sha256(file.metadata).hexdigest()
+            entry["core-metadata"] = {"sha256": digest}
+        return entry
+
+    def _link(self, file: Upstream) -> str:
+        attributes = f'href="../../packages/packages/{file.key}#sha256={file.sha256}"'
+        if self.metadata and file.filename.endswith(".whl"):
+            digest = hashlib.sha256(file.metadata).hexdigest()
+            attributes += f' data-core-metadata="sha256={digest}"'
+        return f"<a {attributes}>{file.filename}</a><br/>\n"
+
     def _file(self, request: httpx.Request, key: str) -> httpx.Response:
+        wheel = self.upstream.get(key.removesuffix(".metadata"))
+        if key.endswith(".whl.metadata") and wheel is not None and self.metadata:
+            return httpx.Response(200, content=wheel.metadata)
         file = self.upstream.get(key)
         if file is None:
             return httpx.Response(404)
