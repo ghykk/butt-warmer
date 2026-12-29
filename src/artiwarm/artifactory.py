@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel
 
 from artiwarm.config import MIB, ArtifactoryConfig, Method
-from artiwarm.http import RETRY_STATUS, Http
+from artiwarm.http import RETRY_STATUS, Http, origin
 from artiwarm.index import ACCEPT
 
 log = logging.getLogger(__name__)
@@ -33,6 +33,11 @@ FETCH_RETRIES: Final = 1
 # A file's address comes from an index page, which may hold anything, so an
 # address that cannot be a URL fails that file like a lost connection does.
 _REQUEST_FAILED: Final = (httpx.HTTPError, httpx.InvalidURL)
+# And an address on another server is not asked at all.
+ELSEWHERE: Final = (
+    "the index names another server for it, and asking there does not make "
+    "Artifactory fetch anything"
+)
 
 
 class ArtifactoryError(Exception):
@@ -229,7 +234,9 @@ class Artifactory:
         Args:
             method: How to ask.
             key: The file's identity.
-            url: The file's download URL from the index.
+            url: The file's download URL from the index. One on another
+                server is not asked: that would not make Artifactory fetch
+                anything.
         """
         try:
             return await self._fetch(method, key, url)
@@ -243,15 +250,29 @@ class Artifactory:
         that an installer makes too.
 
         Args:
-            url: The address of the metadata file.
+            url: The address of the metadata file, which is asked only if it
+                is on this server.
         """
         try:
+            if self._elsewhere(url):
+                return Attempt(error=ELSEWHERE)
             response = await self.http.request("GET", url, retries=FETCH_RETRIES)
         except _REQUEST_FAILED as error:
             return Attempt(error=type(error).__name__)
         return Attempt(response.status_code, len(response.content))
 
+    def _elsewhere(self, url: str) -> bool:
+        """Say whether an address is on another server than this Artifactory.
+
+        Raises:
+            httpx.InvalidURL: The address cannot be a URL.
+        """
+        return origin(url) != origin(self.cfg.url)
+
     async def _fetch(self, method: Method, key: str, url: str) -> Attempt:
+        # The sync API is asked by the file's key, so it takes no address.
+        if method is not Method.SYNC and self._elsewhere(url):
+            return Attempt(error=ELSEWHERE)
         match method:
             case Method.HEAD:
                 return await self._head(url)

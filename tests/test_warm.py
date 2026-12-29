@@ -4,17 +4,18 @@
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 
-from artiwarm.artifactory import Artifactory, ArtifactoryError
+from artiwarm.artifactory import ELSEWHERE, Artifactory, ArtifactoryError
 from artiwarm.config import GIB, MIB, Config, LimitsConfig, Method, PypiConfig
 from artiwarm.plan import Item
 from artiwarm.state import Skip, State
 from artiwarm.warm import Methods, Totals, Trial, Warmer, probe, settle_seconds
-from tests.fake_artifactory import CACHE, FakeArtifactory, Upstream
+from tests.fake_artifactory import CACHE, HOST, FakeArtifactory, Upstream
 from tests.helpers import Clock, logged
 
 pytestmark = pytest.mark.usefixtures("no_waiting")
@@ -755,6 +756,20 @@ async def test_a_refused_file_is_recorded_and_left_for_later(
     totals = await run(refused, fine)
     assert (totals.not_due, totals.known_cached, totals.failed) == (1, 1, 0)
     assert not fake.requests
+
+
+async def test_a_file_whose_address_is_on_another_server_fails_with_the_reason(
+    fake: FakeArtifactory, run: Run, state: State
+) -> None:
+    astray, fine = small(fake, 2)
+    address = f"https://files.pythonhosted.test/packages/{astray.key}"
+    totals = await run(replace(astray.item(), url=address), fine)
+    assert (totals.warmed, totals.failed) == (1, 1)
+    [failure] = await state.failures()
+    assert (failure.filename, failure.error) == (astray.filename, ELSEWHERE)
+    # Nothing went to that server, and no way of asking is blamed for it.
+    assert all(request.url.host == HOST for request in fake.requests)
+    assert await state.method_verdicts() == {Method.HEAD: True}
 
 
 async def test_a_failed_download_is_recorded_with_its_status(
