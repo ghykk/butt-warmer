@@ -10,28 +10,32 @@ The search is resolvelib's, the library pip uses, with pip's rules for
 pre-releases, yanked files, extras, ``Requires-Python`` and wheel choice.
 
 The search runs on data in memory. Whatever it needs is first loaded by a walk
-over the newest file of every requirement, which reads many pages at once and
-is also the answer of last resort when no consistent set of versions exists.
+over the newest release of every requirement, which reads many pages at once
+and is also the answer of last resort when no consistent set of versions
+exists.
+
+A project whose page could not be read takes no part: requirements on it are
+left out, so that what requires it is still resolved to its newest releases.
 """
 
 import asyncio
 import math
 import threading
 from collections import Counter, deque
-from collections.abc import Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Final, Protocol, Self, TypeVar
+from typing import ClassVar, Final, Never, Protocol, Self, TypeAlias, TypeVar
 from weakref import WeakKeyDictionary
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
-from packaging.utils import NormalizedName, canonicalize_name
+from packaging.utils import BuildTag, NormalizedName, canonicalize_name
 from packaging.version import Version
-from resolvelib import AbstractProvider, BaseReporter, ResolutionError, Resolver
+from resolvelib import AbstractProvider, BaseReporter, ResolutionError, resolvers
 from resolvelib.structs import Matches, RequirementInformation
 from typing_extensions import override
 
-from artiwarm.index import DistFile, Releases
+from artiwarm.index import UNAVAILABLE, DistFile, Releases
 from artiwarm.metadata import Dependencies
 from artiwarm.targets import Interpreter, Target
 
@@ -42,8 +46,8 @@ MAX_ROUNDS: Final = 10_000
 _CONFLICT_PRIORITY_THRESHOLD: Final = 5
 _ANY: Final = SpecifierSet()
 _NO_EXTRAS: Final[frozenset[NormalizedName]] = frozenset()
-# Stands for the interpreter itself, as in pip: a release whose own metadata
-# rules the interpreter out depends on this, and nothing provides it.
+# The project that stands for the interpreter itself, as in pip: a release
+# whose own metadata states a Requires-Python requires it.
 _PYTHON: Final = NormalizedName("<python>")
 _UPPER_BOUNDS: Final = frozenset({"<", "<=", "~="})
 
@@ -145,6 +149,24 @@ class Candidate:
 
 
 @dataclass(frozen=True, slots=True)
+class _Python:
+    """The interpreter, which the search pins like a release of a project.
+
+    As in pip, it is the one candidate of a project of its own, required by
+    every release whose metadata states ``Requires-Python``. An interpreter
+    that a release rules out is then a conflict like any other, and counts
+    when the search works out how far to go back.
+    """
+
+    version: Version
+    identifier: ClassVar[str] = _PYTHON
+
+
+# What the search pins. Only the releases become the pins of a resolution.
+_Pinned: TypeAlias = Candidate | _Python
+
+
+@dataclass(frozen=True, slots=True)
 class Resolution:
     """What installing a set of requirements on one interpreter downloads.
 
@@ -152,8 +174,10 @@ class Resolution:
         pins: One candidate per file to install, without extras: the files of
             the requirements themselves first, then outwards by dependency.
         consistent: Whether the pins are a solution. If not, no solution was
-            found and the pins are the newest release for every requirement.
-        unreadable: Names of files whose dependencies no source could give.
+            found and the pins are the newest release that the interpreter
+            can install for every requirement.
+        unreadable: Names of the pinned files whose dependencies no source
+            could give.
         patch_sensitive: Whether another patch release of the same Python could
             get a different answer.
     """
@@ -168,7 +192,13 @@ class Catalog(Protocol):
     """Where the resolver gets index pages and dependency metadata from."""
 
     async def releases(self, project: NormalizedName) -> Releases:
-        """Return a project's releases; none at all if it cannot be had."""
+        """Return a project's releases.
+
+        Returns:
+            No releases for a project that does not exist, and
+            ``artiwarm.index.UNAVAILABLE`` for one whose page could not be
+            read, which leaves the project out of the resolution.
+        """
         ...
 
     async def dependencies(self, candidate: Candidate) -> Dependencies | None:
@@ -221,7 +251,18 @@ class _Pick:
 
 @dataclass(frozen=True, slots=True)
 class _Expansion:
+    """What a file requires on one interpreter, for some extras.
+
+    Attributes:
+        needs: The requirements on other projects that apply.
+        python: The file's ``Requires-Python`` as a requirement on the
+            interpreter, if it states one.
+        patch_sensitive: Whether another patch release of the same Python
+            could be told something else.
+    """
+
     needs: tuple[Need, ...]
+    python: Need | None
     patch_sensitive: bool
 
 
@@ -266,7 +307,10 @@ class Selector:
         ] = WeakKeyDictionary()
 
     def pick(self, releases: Releases, version: Version) -> _Pick:
-        """Choose the file pip installs for a release: best wheel, else sdist."""
+        """Choose the file pip installs for a release: best wheel, else sdist.
+
+        A file that was yanked is chosen only when the release has no other.
+        """
         picks: dict[Version, _Pick] | None = self._picks.get(releases)
         if picks is None:
             picks = {}
@@ -285,24 +329,39 @@ class Selector:
             for file in files
         )
         ranked = [
-            (rank, file)
-            for file in usable
-            if file.is_wheel and (rank := self.target.wheel_rank(file.tags)) is not None
+            (rank, file) for file in usable if (rank := self._rank(file)) is not None
         ]
-        if ranked:
-            best = min(rank for rank, _ in ranked)
-            wheels = [file for rank, file in ranked if rank == best]
-            return _Pick(max(wheels, key=lambda file: file.build), sensitive)
-        return _Pick(self.sdist(files) if self._sdists else None, sensitive)
+        # pip sorts stably and takes the last of the best: the file that the
+        # page lists last wins a tie.
+        best = max(reversed(ranked), key=lambda entry: entry[0], default=None)
+        return _Pick(None if best is None else best[1], sensitive)
+
+    def _rank(self, file: DistFile) -> tuple[bool, float, BuildTag] | None:
+        """Rank a file among those of its release as pip does: higher is better.
+
+        A file that was not yanked comes before one that was, a wheel before
+        an sdist, and a better tag before a higher build number.
+
+        Returns:
+            None when the file does not install here.
+        """
+        if not file.is_wheel:
+            return (not file.yanked, -math.inf, ()) if self._sdists else None
+        rank = self.target.wheel_rank(file.tags)
+        return None if rank is None else (not file.yanked, -rank, file.build)
 
     def sdist(self, files: Sequence[DistFile]) -> DistFile | None:
-        """Choose the sdist of a release, if it has one this interpreter may use."""
+        """Choose the sdist of a release, if it has one this interpreter may use.
+
+        As pip does, of several the one listed last, and one that was yanked
+        only when there is no other.
+        """
         sdists = [
             file
             for file in files
             if not file.is_wheel and self.interpreter.supports(file.requires_python)
         ]
-        return max(sdists, key=lambda file: file.filename.endswith(".gz"), default=None)
+        return max(reversed(sdists), key=lambda file: not file.yanked, default=None)
 
     def expand(
         self, dependencies: Dependencies, extras: frozenset[NormalizedName]
@@ -327,7 +386,7 @@ class Selector:
             other.supports(dependencies.requires_python) != python_ok
             for other in self._others
         )
-        needs = [] if python_ok else [Need(_PYTHON)]
+        needs: list[Need] = []
         for requirement in dependencies.requires:
             applies = mine.applies(requirement.marker, extras)
             sensitive = sensitive or any(
@@ -339,37 +398,49 @@ class Selector:
             need = Need.of(requirement)
             if need.project not in self._exclude:
                 needs.extend(need.split())
-        return _Expansion(tuple(needs), sensitive)
+        # Like pip, no requirement for a Requires-Python that says nothing.
+        python = (
+            Need(_PYTHON, dependencies.requires_python)
+            if dependencies.requires_python
+            else None
+        )
+        return _Expansion(tuple(needs), python, sensitive)
 
 
-class _Provider(AbstractProvider[Need, Candidate, str]):
+class _Provider(AbstractProvider[Need, _Pinned, str]):
     """Tells resolvelib about Python packages, the way pip's provider does."""
 
     def __init__(
-        self, workspace: _Workspace, selector: Selector, roots: Sequence[Need]
+        self, workspace: _Workspace, selector: Selector, roots: Sequence[Need] = ()
     ) -> None:
         self._workspace = workspace
         self._selector = selector
+        self._python = _Python(selector.interpreter.version)
         self._order: dict[str, int] = {}
         for position, need in enumerate(roots):
-            self._order.setdefault(need.identifier, position)
+            # As in pip, a requirement that is split has its place under its
+            # first part alone. The part with extras is ordered like any
+            # dependency.
+            self._order.setdefault(need.split()[0].identifier, position)
         self._conflicts: Counter[str] = Counter()
         self._promoted: set[str] = set()
-        self.unreadable: set[str] = set()
+        # One requirement for every identifier that was asked about: it still
+        # tells the project and the extras when no requirement is left.
+        self._examples: dict[str, Need] = {}
         self.patch_sensitive = False
 
     @override
-    def identify(self, requirement_or_candidate: Need | Candidate) -> str:
+    def identify(self, requirement_or_candidate: Need | _Pinned) -> str:
         return requirement_or_candidate.identifier
 
     @override
     def narrow_requirement_selection(
         self,
         identifiers: Iterable[str],
-        resolutions: Mapping[str, Candidate],
-        candidates: Mapping[str, Iterator[Candidate]],
-        information: Mapping[str, Iterator[RequirementInformation[Need, Candidate]]],
-        backtrack_causes: Sequence[RequirementInformation[Need, Candidate]],
+        resolutions: Mapping[str, _Pinned],
+        candidates: Mapping[str, Iterator[_Pinned]],
+        information: Mapping[str, Iterator[RequirementInformation[Need, _Pinned]]],
+        backtrack_causes: Sequence[RequirementInformation[Need, _Pinned]],
     ) -> Iterable[str]:
         """Work on the interpreter first, then on what just conflicted, as pip does."""
         del candidates, information
@@ -397,24 +468,35 @@ class _Provider(AbstractProvider[Need, Candidate, str]):
     def get_preference(
         self,
         identifier: str,
-        resolutions: Mapping[str, Candidate],
-        candidates: Mapping[str, Iterator[Candidate]],
-        information: Mapping[str, Iterator[RequirementInformation[Need, Candidate]]],
-        backtrack_causes: Sequence[RequirementInformation[Need, Candidate]],
-    ) -> tuple[bool, bool, bool, float, bool, str]:
-        """Order what to pin next as pip does: the most constrained first."""
+        resolutions: Mapping[str, _Pinned],
+        candidates: Mapping[str, Iterator[_Pinned]],
+        information: Mapping[str, Iterator[RequirementInformation[Need, _Pinned]]],
+        backtrack_causes: Sequence[RequirementInformation[Need, _Pinned]],
+    ) -> tuple[bool, bool, bool, bool, float, bool, str]:
+        """Order what to pin next by pip's key: the most constrained first.
+
+        After what kept conflicting comes what a release with extras requires
+        of its own project, then what is pinned to one version, what has an
+        upper limit, the requirements in the order given, and what is limited
+        at all. Like pip, pins and limits are read off the operators alone.
+        """
         del resolutions, candidates, backtrack_causes
         needs = [info.requirement for info in information[identifier]]
         operators = [
             (spec.operator, spec.version) for need in needs for spec in need.specifier
         ]
+        pinned = any(
+            operator.startswith("==") and "*" not in version
+            for operator, version in operators
+        )
         upper_bounded = any(
             operator in _UPPER_BOUNDS or (operator == "==" and "*" in version)
             for operator, version in operators
         )
         return (
             identifier not in self._promoted,
-            not any(need.pinned for need in needs),
+            all(need.exact is None for need in needs),
+            not pinned,
             not upper_bounded,
             self._order.get(identifier, math.inf),
             not operators,
@@ -426,37 +508,71 @@ class _Provider(AbstractProvider[Need, Candidate, str]):
         self,
         identifier: str,
         requirements: Mapping[str, Iterator[Need]],
-        incompatibilities: Mapping[str, Iterator[Candidate]],
-    ) -> Matches[Candidate]:
-        needs = tuple(requirements[identifier])
-        if needs[0].extras:
-            # What is asked of the project itself also holds for its extras.
-            needs += tuple(requirements.get(needs[0].project, ()))
+        incompatibilities: Mapping[str, Iterator[_Pinned]],
+    ) -> Matches[_Pinned]:
+        needs = self._deciding(identifier, requirements)
+        if not needs:
+            # Left behind by a release that was given up: nothing asks for
+            # this any more, nor for the project if these are its extras, and
+            # pip offers nothing for it either.
+            return ()
         banned = frozenset(incompatibilities[identifier])
-        return lambda: self.matches(needs, banned)
+        if identifier == _PYTHON:
+            python = self._python
+            admitted = python not in banned and all(
+                need.admits(python.version) for need in needs
+            )
+            return (python,) if admitted else ()
+        # Releases the search gave up are taken out last, as in pip: they
+        # still count when it is decided whether a yanked release may stand in.
+        return lambda: (
+            candidate for candidate in self.matches(needs) if candidate not in banned
+        )
 
-    def matches(
-        self, needs: Sequence[Need], banned: Collection[Candidate] = ()
-    ) -> Iterator[Candidate]:
+    def _deciding(
+        self, identifier: str, requirements: Mapping[str, Iterator[Need]]
+    ) -> tuple[Need, ...]:
+        """List the requirements that decide the candidates of an identifier.
+
+        What is asked of a project itself also holds for its extras. pip goes
+        by that even when a release that was given up leaves nothing that
+        asks for the extras: it then offers the release that a candidate with
+        extras holds the project to, with these extras, or else the releases
+        of the project itself, without them.
+        """
+        needs = tuple(requirements[identifier])
+        if needs:
+            self._examples[identifier] = needs[0]
+        example = self._examples[identifier]
+        if not example.extras:
+            return needs
+        of_project = tuple(requirements.get(example.project, ()))
+        if needs:
+            return needs + of_project
+        exact = tuple(
+            replace(need, extras=example.extras)
+            for need in of_project
+            if need.exact is not None
+        )
+        return exact or of_project
+
+    def matches(self, needs: Sequence[Need]) -> Iterator[Candidate]:
         """Yield the releases that satisfy every requirement, best first.
 
         Follows pip: newest first, pre-releases only when a requirement names
-        one or no final release fits (PEP 440), and yanked files only when a
-        requirement pins the version and nothing else fits (PEP 592).
+        one or no final release fits (PEP 440), and yanked releases only when
+        a requirement pins the version and every release that fits was yanked
+        (PEP 592).
         """
-        if needs[0].project == _PYTHON:
-            return
         yanked: list[Candidate] = []
-        offered = False
+        all_yanked = True
         for candidate in self._finals_first(needs):
-            if candidate in banned:
-                continue
             if candidate.file.yanked:
                 yanked.append(candidate)
-                continue
-            offered = True
-            yield candidate
-        if not offered and any(need.pinned for need in needs):
+            else:
+                all_yanked = False
+                yield candidate
+        if all_yanked and any(need.pinned for need in needs):
             yield from yanked
 
     def _finals_first(self, needs: Sequence[Need]) -> Iterator[Candidate]:
@@ -488,20 +604,66 @@ class _Provider(AbstractProvider[Need, Candidate, str]):
                 )
 
     @override
-    def is_satisfied_by(self, requirement: Need, candidate: Candidate) -> bool:
-        return requirement.project != _PYTHON and requirement.admits(candidate.version)
+    def is_satisfied_by(self, requirement: Need, candidate: _Pinned) -> bool:
+        return requirement.admits(candidate.version)
 
     @override
-    def get_dependencies(self, candidate: Candidate) -> Iterator[Need]:
+    def get_dependencies(self, candidate: _Pinned) -> Iterator[Need]:
+        """Yield what a candidate requires, in pip's order.
+
+        A release with extras requires the same release without them first. A
+        release without extras requires the interpreter first, if its metadata
+        states ``Requires-Python``: one that the interpreter cannot install is
+        then given up before anything is asked about what else it requires.
+        """
+        if isinstance(candidate, _Python):
+            return
         if candidate.extras:
             yield Need(candidate.project, exact=candidate.version)
+        expansion = self._expansion(candidate)
+        if expansion is None:
+            return
+        if expansion.python is not None and not candidate.extras:
+            yield expansion.python
+        for need in expansion.needs:
+            if self.follows(need):
+                yield need
+
+    def follows(self, need: Need) -> bool:
+        """Say whether a requirement on a project takes part in the search.
+
+        One on a project whose page could not be read does not, as if the
+        project were excluded: nothing is known about its releases, and that
+        is no reason to hold what requires it at an older release.
+        """
+        return self._workspace.releases(need.project) is not UNAVAILABLE
+
+    def newest(self, need: Need) -> tuple[Candidate | None, tuple[Need, ...]]:
+        """Find the newest release for one requirement that installs here.
+
+        A release whose own metadata rules the interpreter out is passed over
+        for the next older one, as the search would give it up.
+
+        Returns:
+            The release, if there is one, and what it requires of projects.
+        """
+        for candidate in self.matches((need,)):
+            expansion = self._expansion(candidate)
+            if expansion is None:
+                return candidate, ()
+            python = expansion.python
+            if python is None or self.is_satisfied_by(python, self._python):
+                return candidate, expansion.needs
+        return None, ()
+
+    def _expansion(self, candidate: Candidate) -> _Expansion | None:
+        """Return what a candidate's file requires here, if that can be read."""
         dependencies = self._workspace.dependencies(candidate)
         if dependencies is None:
-            self.unreadable.add(candidate.file.filename)
-            return
+            return None
         expansion = self._selector.expand(dependencies, candidate.extras)
         self.patch_sensitive = self.patch_sensitive or expansion.patch_sensitive
-        yield from expansion.needs
+        return expansion
 
 
 async def resolve(
@@ -516,12 +678,13 @@ async def resolve(
 
     Returns:
         The consistent set of releases that pip would choose. When there is
-        none, the newest release for every requirement instead, marked as not
-        consistent, so that at least what can be known is cached.
+        none, the newest release that the interpreter can install for every
+        requirement instead, marked as not consistent, so that at least what
+        can be known is cached.
     """
-    roots = tuple(part for need in roots for part in need.split())
+    parts = tuple(part for need in roots for part in need.split())
     workspace = _Workspace(catalog)
-    walked = await _walk(roots, workspace, selector)
+    walked = await _walk(parts, workspace, selector)
     watch = _Watch()
     try:
         while True:
@@ -529,18 +692,21 @@ async def resolve(
             try:
                 # In a thread, because a hard search takes seconds and the
                 # event loop has downloads to look after.
-                pins = await asyncio.to_thread(_solve, roots, provider, watch)
+                pins = await asyncio.to_thread(_solve, parts, provider, watch)
             except _NotLoadedError as missing:
                 # The search left the path the walk took.
                 await _load(missing, workspace, selector)
                 continue
+            # The search looks into releases that the walk never sees, so
+            # what it noticed counts whether or not it found a solution.
+            sensitive = provider.patch_sensitive or walked.patch_sensitive
             if pins is None:
-                return walked
+                return replace(walked, patch_sensitive=sensitive)
             return Resolution(
                 pins,
                 consistent=True,
-                unreadable=frozenset(provider.unreadable),
-                patch_sensitive=provider.patch_sensitive or walked.patch_sensitive,
+                unreadable=_unreadable(pins, workspace),
+                patch_sensitive=sensitive,
             )
     finally:
         watch.abandoned.set()
@@ -550,7 +716,7 @@ class _AbandonedError(Exception):
     """Nobody waits for the result of this search any more."""
 
 
-class _Watch(BaseReporter[Need, Candidate, str]):
+class _Watch(BaseReporter[Need, _Pinned, str]):
     """Stops a search in its thread once the task that started it is gone."""
 
     def __init__(self) -> None:
@@ -565,24 +731,51 @@ class _Watch(BaseReporter[Need, Candidate, str]):
 def _solve(
     roots: Sequence[Need], provider: _Provider, watch: _Watch
 ) -> tuple[Candidate, ...] | None:
-    """Run the search; None when there is no consistent set of versions."""
+    """Run the search; None when there is no consistent set of versions.
+
+    Args:
+        roots: The requirements, each already split, in the order given.
+        provider: What the search asks about releases.
+        watch: What ends the search when nobody waits for it any more.
+    """
+    followed = [need for need in roots if provider.follows(need)]
+    # As in pip, the requirements with extras are handed over last: their
+    # candidates are worked out from what is asked of the project itself,
+    # which has to be known by then.
+    ordered = sorted(followed, key=lambda need: bool(need.extras))
     try:
-        result = Resolver(provider, watch).resolve(roots, max_rounds=MAX_ROUNDS)
+        search = resolvers.Resolution(provider, watch)
+        state = search.resolve(ordered, max_rounds=MAX_ROUNDS)
     except ResolutionError:  # no solution, or none within MAX_ROUNDS
         return None
+    # resolvelib's own Resolver goes on from here to a result by a recursion
+    # that never ends on a cycle of dependencies that a given-up release left
+    # behind. Its rule is followed here without recursion: a pin counts when
+    # a requirement asks for it, or a candidate that is pinned now and counts
+    # itself. resolvelib knows a candidate by the object, and pip has one
+    # object for a release with some extras. So equal candidates are one
+    # here, and one that is pinned under two identifiers counts as the later.
+    pinned_as = {
+        candidate: identifier for identifier, candidate in state.mapping.items()
+    }
+    children: dict[str, set[str]] = {}
+    for identifier, criterion in state.criteria.items():
+        for parent in criterion.iter_parent():
+            if parent is not None and parent in pinned_as:
+                children.setdefault(pinned_as[parent], set()).add(identifier)
     # Requirements first, in the order given, then outwards by dependency.
-    queue = deque(dict.fromkeys(need.identifier for need in roots))
+    queue = deque(dict.fromkeys(need.identifier for need in followed))
     seen = set(queue)
     pins: dict[tuple[NormalizedName, Version], Candidate] = {}
     while queue:
         identifier = queue.popleft()
-        candidate = result.mapping[identifier]
-        pins.setdefault(
-            (candidate.project, candidate.version),
-            replace(candidate, extras=_NO_EXTRAS),
-        )
-        children = (child for child in result.graph.iter_children(identifier) if child)
-        for child in sorted(children):
+        candidate = state.mapping[identifier]
+        if isinstance(candidate, Candidate):  # and not the interpreter
+            pins.setdefault(
+                (candidate.project, candidate.version),
+                replace(candidate, extras=_NO_EXTRAS),
+            )
+        for child in sorted(children.get(identifier, ())):
             if child not in seen:
                 seen.add(child)
                 queue.append(child)
@@ -605,12 +798,12 @@ async def _load(
 async def _walk(
     roots: Sequence[Need], workspace: _Workspace, selector: Selector
 ) -> Resolution:
-    """Take the newest release for every requirement, level by level.
+    """Take the newest release that installs for every requirement, level by level.
 
     This loads what the search is going to need, a whole level at a time, and
     its result stands in when the search finds no solution.
     """
-    provider = _Provider(workspace, selector, roots)
+    provider = _Provider(workspace, selector)
     seen = set(roots)
     level = list(dict.fromkeys(roots))
     pins: dict[tuple[NormalizedName, Version], Candidate] = {}
@@ -630,7 +823,7 @@ async def _walk(
     return Resolution(
         tuple(pins.values()),
         consistent=False,
-        unreadable=frozenset(provider.unreadable),
+        unreadable=_unreadable(pins.values(), workspace),
         patch_sensitive=provider.patch_sensitive,
     )
 
@@ -638,22 +831,22 @@ async def _walk(
 async def _newest(
     need: Need, provider: _Provider, workspace: _Workspace
 ) -> tuple[Candidate | None, tuple[Need, ...]]:
-    """Find the newest release for one requirement, and what that release needs."""
+    """Find the newest release for one requirement, loading what that takes."""
     while True:
         try:
-            candidate = next(provider.matches((need,)), None)
-            if candidate is None:
-                return None, ()
-            needs = tuple(provider.get_dependencies(candidate))
+            return provider.newest(need)
         except _NotLoadedError as missing:
             await workspace.load(missing)
-        else:
-            if any(found.project == _PYTHON for found in needs):
-                return None, ()  # its own metadata rules this interpreter out
-            return candidate, needs
 
 
-async def run_all(coroutines: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+def _unreadable(pins: Iterable[Candidate], workspace: _Workspace) -> frozenset[str]:
+    """Name the files among some pins whose dependencies no source could give."""
+    return frozenset(
+        pin.file.filename for pin in pins if workspace.dependencies(pin) is None
+    )
+
+
+async def run_all(coroutines: Iterable[Coroutine[object, Never, T]]) -> list[T]:
     """Run coroutines together; if one fails, cancel the others and raise it."""
     tasks = [asyncio.ensure_future(coroutine) for coroutine in coroutines]
     try:

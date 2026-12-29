@@ -19,19 +19,16 @@ from packaging.utils import NormalizedName, canonicalize_name
 from packaging.version import Version
 from typing_extensions import override
 
-from artiwarm.index import Releases
+from artiwarm.index import UNAVAILABLE, Releases
 from artiwarm.metadata import Dependencies
 from artiwarm.resolve import (
-    _PYTHON,
     Candidate,
     Need,
     Resolution,
     Selector,
     _AbandonedError,
     _Pick,
-    _Provider,
     _Watch,
-    _Workspace,
     resolve,
     run_all,
 )
@@ -41,6 +38,10 @@ from tests.fake_pypi import LINUX, MemoryCatalog, dist_file, releases_of
 TARGET: Final = Target("3.12", LINUX)
 A: Final = canonicalize_name("a")
 MANYLINUX: Final = "a-1-cp312-cp312-manylinux_2_17_x86_64.whl"
+# The same wheel under both names of its platform: no better and no worse.
+MANYLINUX_TWICE: Final = (
+    "a-1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+)
 WINDOWS: Final = "a-1-cp312-cp312-win_amd64.whl"
 # The two patch releases that a target named "3.12" stands for: the Python
 # version of the target, and which of its interpreters.
@@ -120,6 +121,16 @@ async def test_pins_start_with_the_requirements_and_go_outwards_from_there(
     assert [pin.project for pin in found.pins] == ["d", "a", "b", "c", "e"]
 
 
+async def test_pins_keep_the_order_of_the_requirements_when_one_asks_for_extras(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1", 'c; extra == "x"')
+    release(catalog, "b-1")
+    release(catalog, "c-1")
+    found = await resolve(needs("a[x]", "b"), selector(), catalog)
+    assert [pin.project for pin in found.pins] == ["a", "b", "c"]
+
+
 async def test_a_project_that_two_others_need_is_pinned_once(
     catalog: MemoryCatalog,
 ) -> None:
@@ -191,6 +202,8 @@ async def test_an_older_release_is_taken_when_the_newest_cannot_be_combined(
     [
         (["a", "b"], {"a": "2", "b": "1"}),
         (["b", "a"], {"b": "2", "a": "1"}),
+        (["a", "b", "a"], {"a": "2", "b": "1"}),
+        (["b", "a", "b"], {"b": "2", "a": "1"}),
     ],
 )
 async def test_the_requirement_given_first_gets_its_newest_release(
@@ -246,6 +259,105 @@ async def test_what_only_a_release_that_was_given_up_needs_is_not_pinned(
     assert versions(found) == {"a": "1", "c": "1"}
 
 
+async def test_a_dead_end_that_only_a_given_up_release_led_to_does_not_end_the_search(
+    catalog: MemoryCatalog,
+) -> None:
+    # c rules a-2 out after d was asked for on its behalf. Nothing asks for d
+    # any more when the search finds that d leads nowhere.
+    release(catalog, "a-2", "d")
+    release(catalog, "a-1")
+    release(catalog, "c-1", "a<2")
+    release(catalog, "d-1", "e")
+    release(catalog, "e-1", "missing")
+    found = await resolve(needs("a", "c"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "1", "c": "1"}
+
+
+async def test_projects_that_only_need_each_other_are_not_pinned(
+    catalog: MemoryCatalog,
+) -> None:
+    # Only a-2, which is given up, needed d. What is left is d and e, each
+    # needed by the other and by nothing that is installed.
+    release(catalog, "a-2", "d")
+    release(catalog, "a-1")
+    release(catalog, "c-1", "a<2")
+    release(catalog, "d-1", "e")
+    release(catalog, "e-1", "d")
+    found = await resolve(needs("a", "c"), selector(), catalog)
+    assert found.consistent
+    assert files(found) == ["a-1-py3-none-any.whl", "c-1-py3-none-any.whl"]
+
+
+async def test_projects_that_need_each_other_are_pinned_when_a_pin_needs_one_of_them(
+    catalog: MemoryCatalog,
+) -> None:
+    # As before, but c-1 needs e as well, and e needs d.
+    release(catalog, "a-2", "d")
+    release(catalog, "a-1")
+    release(catalog, "c-1", "a<2", "e")
+    release(catalog, "d-1", "e")
+    release(catalog, "e-1", "d")
+    found = await resolve(needs("a", "c"), selector(), catalog)
+    assert found.consistent
+    assert [pin.project for pin in found.pins] == ["a", "c", "e", "d"]
+
+
+async def test_extras_that_nothing_asks_for_any_more_do_not_send_the_search_back(
+    catalog: MemoryCatalog,
+) -> None:
+    # c-3 wants b[x] other than b-2, and is given up for what b-1 requires
+    # with its extra. Nothing asks for b[x] any more then. pip 26.3.1 still
+    # finds candidates for it, the releases of b itself, and keeps b-1; a
+    # search that finds none goes further back and ends with b-2.
+    release(catalog, "a-3", "c[x]<4", "d[x]<3")
+    release(catalog, "b-2")
+    release(catalog, "b-1", 'e[x]==3; extra == "x"')
+    release(catalog, "c-3", "b[x]!=2")
+    release(catalog, "c-1")
+    release(catalog, "d-2", "b")
+    release(catalog, "e-3", "d[x]>=3")
+    found = await resolve(needs("a[x]"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "3", "c": "1", "d": "2", "b": "1"}
+
+
+async def test_extras_that_nothing_asks_for_follow_the_release_other_extras_require(
+    catalog: MemoryCatalog,
+) -> None:
+    # Nothing asks for d[x] any more when the search has gone back, while d-2
+    # with its extra y still holds d to that release. pip 26.3.1 then offers
+    # d-2 with x alone, which it has given up, goes further back and ends
+    # with a-2; offered the releases of d itself, the search ends with a-3.
+    release(catalog, "a-3", "d[y]<4")
+    release(catalog, "a-2")
+    release(catalog, "b-2", "a==2")
+    release(catalog, "c-2", 'a[y]!=2; extra == "x"', "d[x]")
+    release(catalog, "c-1")
+    release(catalog, "d-2", 'b[y]==2; extra == "x"', "c[x]<4")
+    found = await resolve(needs("a[x]"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "2"}
+
+
+async def test_what_pip_leaves_out_after_pinning_a_release_twice_is_left_out(
+    catalog: MemoryCatalog,
+) -> None:
+    # The aim is what pip downloads, and pip 26.3.1 installs b-1 and d-2 here,
+    # without the a that d-2 requires. b-2 asked for d[x] and is given up.
+    # For the d[x] that nothing asks for any more pip offers the releases of
+    # d itself, and pins d-2 a second time in its place. What d-2 requires
+    # then hangs on that second pin, which no requirement leads to.
+    release(catalog, "a-3")
+    release(catalog, "b-2", "d[x]<3")
+    release(catalog, "b-1", "d")
+    release(catalog, "d-2", "a[x]>=3", "b[x]==1", 'e; extra == "x"')
+    release(catalog, "e-3", "c[x]>=3")
+    found = await resolve(needs("b"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"b": "1", "d": "2"}
+
+
 async def test_a_dependency_without_a_file_for_the_target_rules_a_release_out(
     catalog: MemoryCatalog,
 ) -> None:
@@ -265,6 +377,206 @@ async def test_a_dependency_that_the_index_does_not_have_rules_a_release_out(
     found = await resolve(needs("a"), selector(), catalog)
     assert found.consistent
     assert versions(found) == {"a": "1"}
+
+
+# -- the order in which projects are worked on ----------------------------------
+
+
+# The pins are what pip 26.3.1 installs from each index. Every index comes out
+# differently, or without a solution, when the search leaves out the part of
+# pip's order that it is named for.
+@pytest.mark.parametrize(
+    ("requirements", "index", "pinned"),
+    [
+        pytest.param(
+            ["b[x]", "d!=1"],
+            {
+                "a-3": ["d[x]==1"],
+                "b-3": ["a[x]==3"],
+                "b-2": ["c==1"],
+                "b-1": [],
+                "c-1": ["a>=3"],
+                "d-2": [],
+            },
+            {"b": "1", "d": "2"},
+            id="first what a release with extras requires of its own project",
+        ),
+        pytest.param(
+            ["a<4"],
+            {
+                "a-2": ["c<=4", "e==3"],
+                "c-3": ["d==1.*"],
+                "c-1": ["d<=4"],
+                "d-2": [],
+                "d-1": [],
+                "e-3": ["c==1.*"],
+            },
+            {"a": "2", "c": "1", "e": "3", "d": "2"},
+            id="then what is pinned to one version",
+        ),
+        pytest.param(
+            ["a", "b===2"],
+            {
+                "a-3": ["e<=3"],
+                "b-2": ["e==1.*"],
+                "d-3": [],
+                "d-2": [],
+                "e-2": ["d==2.*"],
+                "e-1": ["d>=2"],
+            },
+            {"a": "3", "b": "2", "e": "1", "d": "3"},
+            id="=== pins to one version too",
+        ),
+        pytest.param(
+            ["a"],
+            {
+                "a-3": ["b==1", "e==3.*"],
+                "a-2": ["b", "e"],
+                "b-3": [],
+                "b-1": ["a<3"],
+                "e-3": ["a===3"],
+                "e-2": [],
+            },
+            {"a": "2", "b": "1", "e": "2"},
+            id="== with a wildcard does not",
+        ),
+        pytest.param(
+            ["c>=1", "a<4"],
+            {
+                "a-2": ["b<=2"],
+                "a-1": [],
+                "b-3": [],
+                "b-1": [],
+                "c-3": ["b==3.*"],
+                "c-1": [],
+            },
+            {"c": "1", "a": "2", "b": "1"},
+            id="then what has an upper limit",
+        ),
+        pytest.param(
+            ["a", "c"],
+            {
+                "a-3": ["b<=2"],
+                "a-2": [],
+                "b-3": [],
+                "b-2": [],
+                "c-3": ["a===2", "e<=2"],
+                "e-2": ["b<=3"],
+            },
+            {"a": "2", "c": "3", "e": "2", "b": "2"},
+            id="<= is an upper limit too",
+        ),
+        pytest.param(
+            ["e[y]!=1", "d"],
+            {
+                "e-3": ["c>=1", "d<2"],
+                "e-2": [],
+                "c-2": ["d==2"],
+                "d-3": [],
+                "d-2": [],
+                "d-1": [],
+            },
+            {"e": "2", "d": "3"},
+            id="the extras of a requirement like any dependency",
+        ),
+        pytest.param(
+            ["c[x]!=2", "b[x]"],
+            {
+                "b-3": ['c[x]==1; extra == "x"'],
+                "b-2": [],
+                "c-3": [],
+                "c-1": [],
+            },
+            {"c": "1", "b": "3"},
+            id="its project in the place of the requirement",
+        ),
+        pytest.param(
+            ["a"],
+            {
+                "a-3": ["b", "d>=2"],
+                "b-3": ["e==2.*"],
+                "b-2": [],
+                "d-3": ["e>=3"],
+                "d-2": [],
+                "e-3": [],
+                "e-2": [],
+            },
+            {"a": "3", "b": "2", "d": "3", "e": "3"},
+            id="what is limited at all before what is not",
+        ),
+        pytest.param(
+            ["c", "a>=3"],
+            {
+                "a-3": ["d==3.*", "e~=2.0"],
+                "c-3": [],
+                "c-2": ["a==2.*"],
+                "c-1": ["e~=3.0"],
+                "d-3": ["e"],
+                "e-3": ["c~=2.0"],
+                "e-2": ["c<=2"],
+            },
+            {"c": "1", "a": "3", "d": "3", "e": "2"},
+            id="before all of that what kept conflicting",
+        ),
+        pytest.param(
+            ["b<4", "c<=2"],
+            {
+                "a-3": ["d==2.*"],
+                "a-2": [],
+                "b-3": ["a", "d>=2"],
+                "c-2": ["a~=3.0", "e"],
+                "c-1": ["a==2"],
+                "d-3": [],
+                "d-2": ["a>=2"],
+                "e-3": ["a<=2"],
+            },
+            {"b": "3", "c": "1", "a": "2", "d": "3"},
+            id="not yet what was part of four conflicts",
+        ),
+        pytest.param(
+            ["b", "a!=3", "c<=4"],
+            {
+                "a-4": [],
+                "a-2": ["f!=2"],
+                "a-1": ["f==1.*"],
+                "b-3": ["f<=4"],
+                "b-2": [],
+                "c-4": ["a==2"],
+                "c-3": [],
+                "c-1": [],
+                "d-4": ["g!=3"],
+                "f-2": ["d>=3"],
+                "g-1": ["c===2"],
+            },
+            {"b": "2", "a": "4", "c": "3"},
+            id="but what was part of five",
+        ),
+        pytest.param(
+            ["a!=1", "c"],
+            {
+                "a-3": ["e"],
+                "a-2": ["d==2"],
+                "c-3": ["a!=3", "e<=4"],
+                "c-1": [],
+                "e-3": ["a"],
+                "e-1": ["c<2"],
+            },
+            {"a": "3", "c": "1", "e": "3"},
+            id="and only what just conflicted, if anything did",
+        ),
+    ],
+)
+async def test_projects_are_worked_on_in_the_order_pip_takes_them(
+    catalog: MemoryCatalog,
+    requirements: list[str],
+    index: dict[str, list[str]],
+    pinned: dict[str, str],
+) -> None:
+    for name, requires in index.items():
+        release(catalog, name, *requires)
+    found = await resolve(needs(*requirements), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == pinned
 
 
 # -- Requires-Python ------------------------------------------------------------
@@ -323,6 +635,139 @@ async def test_the_wheel_is_passed_over_when_the_page_allows_only_the_sdist(
     assert files(found) == ["a-1.tar.gz"]
 
 
+async def test_nothing_is_asked_about_the_interpreter_that_a_release_requires(
+    catalog: MemoryCatalog,
+) -> None:
+    catalog.add("a-1-py3-none-any.whl", requires=["b"], requires_python=">=3.8")
+    catalog.add("b-1-py3-none-any.whl", requires_python=">=3")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert found.consistent
+    assert files(found) == ["a-1-py3-none-any.whl", "b-1-py3-none-any.whl"]
+    assert set(catalog.asked) == {
+        "a",
+        "a-1-py3-none-any.whl",
+        "b",
+        "b-1-py3-none-any.whl",
+    }
+
+
+async def test_a_python_requirement_that_is_met_counts_when_the_search_goes_back(
+    catalog: MemoryCatalog,
+) -> None:
+    # b-2 states a Python requirement that the interpreter meets. When d-1
+    # turns out to require a newer Python, pip holds every release that asks
+    # something of the interpreter responsible, and gives up b-2, not e-2.
+    release(catalog, "e-2", "d")
+    release(catalog, "e-1")
+    catalog.add("b-2-py3-none-any.whl", requires_python=">=3.8")
+    release(catalog, "b-1", "d>=3")
+    catalog.add(
+        "d-1-py3-none-any.whl", requires_python=">=3.13", page_requires_python=""
+    )
+    release(catalog, "d-4b1")
+    found = await resolve(needs("e", "b"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"e": "2", "b": "1", "d": "4b1"}
+
+
+async def test_a_met_python_requirement_can_cost_the_solution_as_in_pip() -> None:
+    def index(requires_python: str) -> MemoryCatalog:
+        catalog = MemoryCatalog()
+        release(catalog, "a-2")
+        release(catalog, "a-1", "e")
+        release(catalog, "b-3", "d")
+        catalog.add(
+            "d-3rc1-py3-none-any.whl",
+            requires=["a==1"],
+            requires_python=requires_python,
+        )
+        release(catalog, "d-2rc1")
+        release(catalog, "e-1", "d===3")
+        return catalog
+
+    without = await resolve(needs("b", "a"), selector(), index(""))
+    assert without.consistent
+    assert versions(without) == {"b": "3", "a": "2", "d": "2rc1"}
+    # With a Python requirement on d-3rc1 the interpreter is one of the pins
+    # that pip's search goes back over, and pip ends without a solution.
+    stated = await resolve(needs("b", "a"), selector(), index(">=3.8"))
+    assert not stated.consistent
+
+
+async def test_what_a_release_asks_of_the_interpreter_is_settled_before_any_project(
+    catalog: MemoryCatalog,
+) -> None:
+    # pip 26.3.1 ends with these pins. A search that takes the interpreter in
+    # its turn among the projects goes back another way and finds no solution.
+    catalog.add(
+        "a-1-py3-none-any.whl",
+        requires=['d[x]==2; extra == "x"'],
+        requires_python=">=3.9",
+    )
+    release(catalog, "c-3", "a[x]>=3")
+    release(catalog, "c-2", "a[x]", 'd<2; extra == "x"')
+    release(catalog, "c-1", "d<2")
+    release(catalog, "d-1")
+    found = await resolve(needs("a<2", "c[x]>=1"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "1", "c": "1", "d": "1"}
+
+
+async def test_the_interpreter_is_not_pinned_again_where_the_search_gave_it_up(
+    catalog: MemoryCatalog,
+) -> None:
+    # pip 26.3.1 ends with these pins. A search that goes back over the
+    # interpreter and then offers it once more finds no solution.
+    release(catalog, "a-1")
+    catalog.add(
+        "b-2-py3-none-any.whl",
+        requires=['a==1; extra == "x"', "c[x]!=1"],
+        requires_python=">=3.8",
+    )
+    release(catalog, "b-1", 'c==1; extra == "x"')
+    release(catalog, "c-3", 'a[x]==3; extra == "x"', "d==2")
+    release(catalog, "c-1")
+    release(catalog, "d-2", "b[x]==2")
+    found = await resolve(needs("c[x]>=1", "b[x]<3"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"c": "1", "b": "1"}
+
+
+async def test_a_release_with_extras_asks_nothing_of_the_interpreter_by_itself(
+    catalog: MemoryCatalog,
+) -> None:
+    # As in pip, only d-2 itself requires another Python, not d-2 with its
+    # extra, which is taken first and given up for d-2. pip 26.3.1 ends with
+    # these pins; a search that refuses d-2 with its extra outright keeps a-2
+    # and b-3.
+    release(catalog, "a-3", "d[x]")
+    release(catalog, "a-2")
+    release(catalog, "b-3", "a!=3")
+    release(catalog, "b-1")
+    release(catalog, "c-2")
+    catalog.add(
+        "d-2-py3-none-any.whl", requires_python=">=3.13", page_requires_python=""
+    )
+    release(catalog, "d-1")
+    found = await resolve(needs("c[x]", "a[x]>=1", "b[x]!=2"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"c": "2", "a": "3", "b": "1", "d": "1"}
+
+
+@pytest.mark.parametrize("requirement", ["a", "a[x]"])
+async def test_without_a_solution_a_release_that_needs_another_python_is_passed_over(
+    catalog: MemoryCatalog, requirement: str
+) -> None:
+    catalog.add(
+        "a-2-py3-none-any.whl", requires_python=">=3.13", page_requires_python=""
+    )
+    release(catalog, "a-1", "b", "missing")
+    release(catalog, "b-1")
+    found = await resolve(needs(requirement), selector(), catalog)
+    assert not found.consistent
+    assert files(found) == ["a-1-py3-none-any.whl", "b-1-py3-none-any.whl"]
+
+
 # -- extras ---------------------------------------------------------------------
 
 
@@ -357,6 +802,21 @@ async def test_a_limit_on_a_project_with_extras_limits_the_project_itself(
     release(catalog, "c-1")
     found = await resolve(needs("a[x]<2"), selector(), catalog)
     assert versions(found) == {"a": "1", "b": "1"}
+
+
+async def test_a_limit_on_a_project_with_extras_is_also_a_requirement_for_the_project(
+    catalog: MemoryCatalog,
+) -> None:
+    # pip hands `a>=1` to the search as a requirement of its own beside
+    # `a[x]>=1`, and with it pip 26.3.1 ends on a-1 here. Asked for the extras
+    # alone, the search ends on a-2.
+    release(catalog, "a-3", "b[x]")
+    release(catalog, "a-2")
+    release(catalog, "a-1")
+    release(catalog, "b-2", "a==1")
+    found = await resolve(needs("a[x]>=1"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "1"}
 
 
 async def test_a_project_and_its_extras_get_the_same_version(
@@ -532,13 +992,14 @@ async def test_a_yanked_final_release_still_holds_pre_releases_back(
     assert found == Resolution((), consistent=False)
 
 
+@pytest.mark.parametrize("requirements", [["a>=2.0rc1", "a[x]"], ["a[x]", "a>=2.0rc1"]])
 async def test_a_pre_release_asked_of_a_project_is_also_taken_for_its_extras(
-    catalog: MemoryCatalog,
+    catalog: MemoryCatalog, requirements: list[str]
 ) -> None:
     release(catalog, "a-1.0")
     release(catalog, "a-2.0rc1", 'b; extra == "x"')
     release(catalog, "b-1")
-    found = await resolve(needs("a>=2.0rc1", "a[x]"), selector(), catalog)
+    found = await resolve(needs(*requirements), selector(), catalog)
     assert found.consistent
     assert versions(found) == {"a": "2.0rc1", "b": "1"}
 
@@ -598,7 +1059,98 @@ async def test_a_yanked_release_does_not_stand_in_for_one_that_cannot_be_install
     assert files(found) == ["a-2+patched-py3-none-any.whl"]
 
 
-@pytest.mark.parametrize("requirements", [["a[x]==2"], ["a==2", "a[x]"]])
+async def test_a_yanked_release_does_not_stand_in_for_one_that_was_given_up_later(
+    catalog: MemoryCatalog,
+) -> None:
+    # The release that fits the pin is given up only when b turns out to lead
+    # nowhere. It still fits the pin, so the yanked one is not offered.
+    catalog.add("a-2-py3-none-any.whl", yanked=True)
+    release(catalog, "a-2+patched", "b")
+    release(catalog, "b-1", "missing")
+    found = await resolve(needs("a==2"), selector(), catalog)
+    assert not found.consistent
+    assert files(found) == ["a-2+patched-py3-none-any.whl", "b-1-py3-none-any.whl"]
+
+
+async def test_a_yanked_release_does_not_stand_in_for_a_dependency_that_was_given_up(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "z-2", "a==2")
+    release(catalog, "z-1")
+    catalog.add("a-2-py3-none-any.whl", yanked=True)
+    release(catalog, "a-2+patched", "b")
+    release(catalog, "b-1", "missing")
+    found = await resolve(needs("z"), selector(), catalog)
+    assert found.consistent
+    assert files(found) == ["z-1-py3-none-any.whl"]
+
+
+@pytest.mark.parametrize(
+    ("yanked", "others", "requirement", "chosen"),
+    [
+        pytest.param(
+            ["a-2-1-py3-none-any.whl"],
+            ["a-2-py3-none-any.whl"],
+            "a",
+            "a-2-py3-none-any.whl",
+            id="another wheel of the release, though the yanked one is better",
+        ),
+        pytest.param(
+            ["a-2-py3-none-any.whl"],
+            ["a-2.tar.gz"],
+            "a",
+            "a-2.tar.gz",
+            id="the sdist of the release",
+        ),
+        pytest.param(
+            ["a-2-1-py3-none-any.whl", "a-2-py3-none-any.whl"],
+            [],
+            "a",
+            "a-1-py3-none-any.whl",
+            id="an older release when every file was yanked",
+        ),
+        pytest.param(
+            ["a-2-py3-none-any.whl", "a-2-1-py3-none-any.whl", "a-2.tar.gz"],
+            [],
+            "a==2",
+            "a-2-1-py3-none-any.whl",
+            id="the best of the yanked files when the release is pinned",
+        ),
+        pytest.param(
+            ["a-2-py3-none-any.whl"],
+            ["a-2-cp312-cp312-win_amd64.whl"],
+            "a",
+            "a-1-py3-none-any.whl",
+            id="an older release when the other file does not install",
+        ),
+        pytest.param(
+            ["a-2-py3-none-any.whl"],
+            ["a-2-cp312-cp312-win_amd64.whl"],
+            "a==2",
+            "a-2-py3-none-any.whl",
+            id="the yanked file when no other installs and the release is pinned",
+        ),
+    ],
+)
+async def test_a_yanked_file_is_passed_over_for_another_file_of_its_release(
+    catalog: MemoryCatalog,
+    yanked: list[str],
+    others: list[str],
+    requirement: str,
+    chosen: str,
+) -> None:
+    for filename in yanked:
+        catalog.add(filename, yanked=True)
+    for filename in others:
+        catalog.add(filename)
+    release(catalog, "a-1")
+    found = await resolve(needs(requirement), selector(), catalog)
+    assert files(found) == [chosen]
+
+
+@pytest.mark.parametrize(
+    "requirements", [["a[x]==2"], ["a==2", "a[x]"], ["a[x]", "a==2"]]
+)
 async def test_a_pinned_yanked_release_can_be_had_with_its_extras(
     catalog: MemoryCatalog, requirements: list[str]
 ) -> None:
@@ -667,8 +1219,33 @@ async def test_a_dependency_on_a_yanked_release_rules_the_dependent_out(
             "a-1.tar.gz",
             id="the sdist when no wheel fits",
         ),
-        pytest.param(["a-1.zip", "a-1.tar.gz"], "a-1.tar.gz", id="gz after zip"),
-        pytest.param(["a-1.tar.gz", "a-1.zip"], "a-1.tar.gz", id="gz before zip"),
+        pytest.param(
+            [MANYLINUX, MANYLINUX_TWICE],
+            MANYLINUX_TWICE,
+            id="the wheel listed last among equal tags",
+        ),
+        pytest.param(
+            [MANYLINUX_TWICE, MANYLINUX],
+            MANYLINUX,
+            id="the wheel listed last among equal tags, the other way round",
+        ),
+        pytest.param(
+            [
+                "a-1-2-py2.py3-none-any.whl",
+                "a-1-2-py3-none-any.whl",
+                "a-1-1-py3-none-any.whl",
+            ],
+            "a-1-2-py3-none-any.whl",
+            id="the wheel listed last among equal tags and build numbers",
+        ),
+        pytest.param(
+            ["a-1.zip", "a-1.tar.gz"], "a-1.tar.gz", id="the sdist listed last"
+        ),
+        pytest.param(
+            ["a-1.tar.gz", "a-1.zip"],
+            "a-1.zip",
+            id="the sdist listed last, the other way round",
+        ),
         pytest.param(["a-1.zip"], "a-1.zip", id="a zip when that is all"),
     ],
 )
@@ -728,9 +1305,18 @@ def test_the_sdist_of_a_release_is_found_beside_its_wheels() -> None:
     tarball = dist_file("a-1.tar.gz")
     chooser = selector()
     assert chooser.sdist([wheel, zipped, tarball]) is tarball
+    assert chooser.sdist([tarball, wheel, zipped]) is zipped
     assert chooser.sdist([zipped, wheel]) is zipped
     assert chooser.sdist([wheel]) is None
     assert chooser.sdist([]) is None
+
+
+def test_a_yanked_sdist_is_the_sdist_of_a_release_only_when_it_has_no_other() -> None:
+    yanked = dist_file("a-1.tar.gz", yanked=True)
+    kept = dist_file("a-1.zip")
+    assert selector().sdist([kept, yanked]) is kept
+    assert selector().sdist([yanked, kept]) is kept
+    assert selector().sdist([yanked]) is yanked
 
 
 def test_an_sdist_that_the_page_rules_out_is_not_the_sdist_of_a_release() -> None:
@@ -837,6 +1423,18 @@ async def test_an_older_release_that_the_search_turns_to_may_be_unreadable(
     assert found.consistent
     assert files(found) == ["a-1.tar.gz", "b-2-py3-none-any.whl"]
     assert found.unreadable == {"a-1.tar.gz"}
+
+
+async def test_an_unreadable_file_that_the_search_gave_up_is_not_named(
+    catalog: MemoryCatalog,
+) -> None:
+    catalog.add("a-2.tar.gz", readable=False)
+    release(catalog, "a-1")
+    release(catalog, "c-1", "a<2")
+    found = await resolve(needs("a", "c"), selector(), catalog)
+    assert found.consistent
+    assert files(found) == ["a-1-py3-none-any.whl", "c-1-py3-none-any.whl"]
+    assert not found.unreadable
 
 
 async def test_unreadable_files_are_also_named_when_there_is_no_solution(
@@ -951,6 +1549,88 @@ async def test_patch_sensitivity_is_also_reported_when_there_is_no_solution(
     assert not found.consistent
     assert versions(found) == {"a": "1", "b": "1"}
     assert found.patch_sensitive
+
+
+async def test_patch_sensitivity_only_the_search_sees_is_reported_without_a_solution(
+    catalog: MemoryCatalog,
+) -> None:
+    # Without a solution the pins are the newest releases, which tell no patch
+    # release apart. The older release that the search tried does: the first
+    # patch release of this Python can install it.
+    release(catalog, "a-2", "missing")
+    release(catalog, "a-1", 'missing; python_full_version >= "3.12.4"')
+    newest = await resolve(needs("a"), on(*NEWEST_3_12), catalog)
+    assert not newest.consistent
+    assert versions(newest) == {"a": "2"}
+    assert newest.patch_sensitive
+    first = await resolve(needs("a"), on(*FIRST_3_12), catalog)
+    assert first.consistent
+    assert versions(first) == {"a": "1"}
+
+
+async def test_patch_sensitivity_of_a_pin_the_search_never_tried_is_reported(
+    catalog: MemoryCatalog,
+) -> None:
+    # There is no solution, because c-1 does not go with the b-1 that a-1
+    # needs. The pins are then the newest release for every requirement, and
+    # one of them is b-2, which the search never looked into.
+    release(catalog, "a-1", "b<2", "c")
+    release(catalog, "b-2", 'd; python_full_version >= "3.12.4"')
+    release(catalog, "b-1")
+    release(catalog, "c-1", "b>=2")
+    release(catalog, "d-1")
+    found = await resolve(needs("a"), on(*NEWEST_3_12), catalog)
+    assert not found.consistent
+    assert "b-2-py3-none-any.whl" in files(found)
+    assert found.patch_sensitive
+
+
+# -- a page that could not be read ----------------------------------------------
+
+
+class Unread(MemoryCatalog):
+    """An index on which the page of the project called "lib" cannot be read."""
+
+    @override
+    async def releases(self, project: NormalizedName) -> Releases:
+        if project == "lib":
+            return UNAVAILABLE
+        return await super().releases(project)
+
+
+@pytest.mark.parametrize("requirement", ["lib", "lib>=2", "lib[x]", "lib[x]>=2"])
+async def test_a_dependency_on_a_project_whose_page_could_not_be_read_is_left_out(
+    requirement: str,
+) -> None:
+    catalog = Unread()
+    release(catalog, "a-2", requirement, "b")
+    release(catalog, "a-1")
+    release(catalog, "b-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert found.consistent
+    assert versions(found) == {"a": "2", "b": "1"}
+
+
+async def test_a_requirement_for_a_project_with_an_unread_page_is_left_out() -> None:
+    catalog = Unread()
+    release(catalog, "a-1")
+    found = await resolve(needs("lib>=2", "a", "lib[x]"), selector(), catalog)
+    assert found.consistent
+    assert files(found) == ["a-1-py3-none-any.whl"]
+
+
+async def test_only_projects_with_unread_pages_are_a_solution_without_pins() -> None:
+    assert await resolve(needs("lib"), selector(), Unread()) == Resolution()
+
+
+async def test_without_a_solution_projects_with_unread_pages_are_left_out_too() -> None:
+    catalog = Unread()
+    release(catalog, "a-2", "lib", "b", "missing")
+    release(catalog, "a-1", "missing")
+    release(catalog, "b-1")
+    found = await resolve(needs("lib", "a"), selector(), catalog)
+    assert not found.consistent
+    assert files(found) == ["a-2-py3-none-any.whl", "b-1-py3-none-any.whl"]
 
 
 # -- loading --------------------------------------------------------------------
@@ -1148,7 +1828,10 @@ async def test_when_one_coroutine_fails_the_others_are_cancelled() -> None:
         raise LookupError(msg)
 
     with pytest.raises(LookupError, match="no such page"):
-        await run_all([stuck("first"), broken(), stuck("last")])
+        # Coroutines that were left running would be waited for without end.
+        # The time limit turns that into a failure; it is never reached else.
+        async with asyncio.timeout(10):
+            await run_all([stuck("first"), broken(), stuck("last")])
     assert cancelled == ["first", "last"]
 
 
@@ -1322,6 +2005,14 @@ def test_what_a_file_requires_is_worked_out_once_per_record_and_extras() -> None
     assert chooser.expand(record, extras("x")) is with_extra
 
 
+def test_a_python_requirement_that_says_nothing_is_no_requirement() -> None:
+    stated = selector().expand(Dependencies((), SpecifierSet(">=3.8")), extras())
+    assert stated.python is not None
+    assert stated.python.specifier == SpecifierSet(">=3.8")
+    assert selector().expand(Dependencies((), SpecifierSet()), extras()).python is None
+    assert selector().expand(Dependencies(), extras()).python is None
+
+
 def test_a_file_that_limits_a_project_with_extras_limits_the_project_itself() -> None:
     record = Dependencies((Requirement("b[x]>=2"), Requirement("c[x]")))
     listed = selector().expand(record, extras()).needs
@@ -1330,12 +2021,3 @@ def test_a_file_that_limits_a_project_with_extras_limits_the_project_itself() ->
         ("b[x]", ">=2"),
         ("c[x]", ""),
     ]
-
-
-def test_the_interpreter_is_worked_on_before_any_project() -> None:
-    # No search gets this far: a release that needs another Python is given up
-    # before the interpreter is listed among what is left to pin.
-    provider = _Provider(_Workspace(MemoryCatalog()), selector(), needs("a", "b"))
-    left = ["a", _PYTHON, "b"]
-    first = provider.narrow_requirement_selection(left, {}, {}, {}, [])
-    assert list(first) == [_PYTHON]
