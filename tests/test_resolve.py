@@ -67,6 +67,7 @@ ABSURD_REQUIREMENTS: Final = (
     "b<=N",
     "b==N.*",
     "b>=1,<N",
+    "b<N,>=1",
     "b[x]>=N",
 )
 
@@ -646,8 +647,10 @@ async def test_projects_are_worked_on_in_the_order_pip_takes_them(
 # For pip a requirement that has to stay below a version is written with "<"
 # and that version. The pins are what pip 26.3.1 installs from each index for
 # the requirement written so. Every index comes out differently when the limit
-# does not count in pip's order at all, and when it counts wrongly in the part
-# of that order that its case is named for.
+# does not count in pip's order at all. The cases named for a part of that
+# order also do when the limit counts wrongly in that part, and the one with a
+# specifier of its own when the limit counts only for a requirement without
+# one.
 @pytest.mark.parametrize(
     ("requirement", "below", "index", "pinned"),
     [
@@ -696,6 +699,19 @@ async def test_projects_are_worked_on_in_the_order_pip_takes_them(
             id="as a limit at all",
         ),
         pytest.param(
+            "a[x]>=1",
+            "6",
+            {
+                "a-5": ["b[x]<6"],
+                "a-1": [],
+                "b-5": ["c==3"],
+                "b-3": [],
+                "c-3": ["a==1"],
+            },
+            {"a": "5", "b": "3"},
+            id="beside a specifier of the requirement itself",
+        ),
+        pytest.param(
             "c[x]",
             "3",
             {
@@ -725,6 +741,26 @@ async def test_a_limit_below_a_version_counts_in_pips_order_as_less_than_does(
     found = await resolve([limited], selector(), catalog)
     assert found.consistent
     assert versions(found) == pinned
+
+
+async def test_a_limit_below_a_version_counts_beside_a_requirement_without_one(
+    catalog: MemoryCatalog,
+) -> None:
+    # pip 26.3.1 installs a-2 for "a" and "a<4" together, in either order, as
+    # it does for "a<4" alone: the limit counts whichever of the requirements
+    # on the project has it. Without it in pip's order, a-3 comes out.
+    release(catalog, "a-4")
+    release(catalog, "a-3", "e")
+    release(catalog, "a-2")
+    release(catalog, "b-2", "e==3")
+    release(catalog, "e-4", "a!=3", "b<=2")
+    release(catalog, "e-3")
+    (unlimited,) = needs("a")
+    limited = replace(unlimited, below=Version("4"))
+    for requirements in ([unlimited, limited], [limited, unlimited]):
+        found = await resolve(requirements, selector(), catalog)
+        assert found.consistent
+        assert versions(found) == {"a": "2"}
 
 
 # -- Requires-Python ------------------------------------------------------------
@@ -1668,7 +1704,9 @@ async def test_a_requirement_whose_marker_cannot_be_decided_is_followed(
     assert versions(found) == {"a": "1", "b": "1"}
 
 
-@pytest.mark.parametrize("written", [">=N", ">=3.N", "!=N", "==N.*", ">=3.13,<N"])
+@pytest.mark.parametrize(
+    "written", [">=N", ">=3.N", "!=N", "==N.*", ">=3.13,<N", "<N,>=3.13"]
+)
 async def test_a_python_requirement_of_a_file_that_cannot_be_read_limits_nothing(
     catalog: MemoryCatalog, written: str
 ) -> None:
@@ -2720,7 +2758,7 @@ def test_a_need_on_a_version_that_cannot_be_read_admits_no_version(
     # However the need is made: from the requirement, or with its specifier.
     need = Need.of(requirement)
     plain = Need(canonicalize_name("b"), requirement.specifier)
-    for version in ("0.dev0", "0", "1.0rc1", "1", "2!3"):
+    for version in ("0.dev0", "0", "0.0.1", "0.5", "1.0rc1", "1", "2!3"):
         assert not need.admits(Version(version))
         assert not plain.admits(Version(version))
     assert not need.names_prerelease
