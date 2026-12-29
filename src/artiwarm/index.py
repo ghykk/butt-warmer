@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from typing import Final
 from urllib.parse import unquote, urljoin, urlsplit
 
+import httpx
 from mousebender import simple
 from packaging.specifiers import SpecifierSet
 from packaging.tags import Tag
@@ -51,6 +52,8 @@ _WITH_BUILD_TAG: Final = 6
 # digits and the punctuation of file names. Where its dots and slashes stand is
 # looked at separately.
 _PLAIN: Final = (string.ascii_letters + string.digits + "_.~%+!/-").encode()
+# A path longer than any index writes is looked at in full.
+_LONG_PATH: Final = 2000
 # Any version will do to make a specifier read its own.
 _SOME_VERSION: Final = Version("0")
 # warnings.catch_warnings() swaps the filters of the whole process. Two threads
@@ -319,7 +322,9 @@ def _dist_files(
         try:
             url = absolute(href)
         except ValueError:
-            continue  # no URL to Python, such as a host with half a bracket
+            # No URL to Python, such as a host with half a bracket, or none
+            # that httpx requests, such as a port that is no number.
+            continue
         if not url.isprintable():
             continue  # httpx refuses to request it
         metadata = entry.core_metadata
@@ -413,8 +418,8 @@ def _url_joiner(base_url: str) -> Callable[[str], str]:
     prefix and the path of plain names that follows is appended. Every other
     link takes the general route, so the result is urljoin's for any link.
 
-    The returned function raises ValueError where urljoin does: for a link that
-    is no URL to Python.
+    The returned function raises ValueError where urljoin does, for a link that
+    is no URL to Python, and where httpx would refuse to request the result.
     """
     prefixes: dict[str, str] = {}
 
@@ -432,11 +437,29 @@ def _url_joiner(base_url: str) -> Callable[[str], str]:
         plain = rest.isascii() and not rest.encode().translate(None, _PLAIN)
         dots = rest.startswith(".") or "/." in rest
         empty_name = rest.startswith("/") or "//" in rest
-        if not rest or not plain or dots or empty_name:
-            return urljoin(base_url, href)  # anything unusual takes the general route
+        long = len(rest) > _LONG_PATH
+        if not rest or not plain or dots or empty_name or long:
+            # Anything unusual takes the general route.
+            return _requestable(urljoin(base_url, href))
         prefix = href[:cut]
         if prefix not in prefixes:
-            prefixes[prefix] = urljoin(base_url, prefix or "./")
+            prefixes[prefix] = _requestable(urljoin(base_url, prefix or "./"))
         return prefixes[prefix] + rest
 
     return absolute
+
+
+def _requestable(url: str) -> str:
+    """Return a URL as it is, if httpx takes it into a request.
+
+    Raises:
+        ValueError: httpx refuses the URL for its length, for a character, for
+            its port or for the name or the number of its host.
+    """
+    try:
+        # A host in Punycode that is none fails when the host is read, with
+        # an error that is a ValueError already.
+        _ = httpx.URL(url).host
+    except httpx.InvalidURL as error:
+        raise ValueError(str(error)) from error
+    return url

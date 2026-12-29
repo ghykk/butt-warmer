@@ -128,7 +128,8 @@ def requested(page_url: str, href: str) -> str | None:
     """
     try:
         url = urljoin(page_url, href.partition("#")[0])
-    except ValueError:
+        httpx.Request("GET", url)
+    except (ValueError, httpx.InvalidURL):
         return None
     return url if url.isprintable() else None
 
@@ -777,6 +778,7 @@ def test_every_file_that_a_page_of_made_up_links_lists_can_be_used() -> None:
     assert 0 < len(listed) < len(hrefs)
     for file in listed:
         assert file.url.isprintable()
+        assert httpx.Request("GET", file.url).url == file.url
         assert "#" not in file.url
         assert file.key == file_key(file.url)
         assert file.tags == frozenset()
@@ -795,6 +797,13 @@ def test_every_file_that_a_page_of_made_up_links_lists_can_be_used() -> None:
         f"../../packages/packages/\x1b{FOLDER}/{NEWER_SDIST}",
         f"https://files.test/\x7f/{NEWER_SDIST}",
         f"{NEWER_SDIST}?file=\x01",
+        # A port, a number or a name of the host, or a length that it refuses.
+        f"https://files.test:https/{FOLDER}/{NEWER_SDIST}",
+        f"https://1.2.3.999/{FOLDER}/{NEWER_SDIST}",
+        f"https://xn--a/{FOLDER}/{NEWER_SDIST}",
+        f"https://xn--\xe9.test/{FOLDER}/{NEWER_SDIST}",
+        f"https://files.test/{'x' * 70_000}/{NEWER_SDIST}",
+        f"../../packages/{'x' * 70_000}/{NEWER_SDIST}",
     ],
 )
 def test_a_file_whose_url_cannot_be_requested_is_passed_over_and_the_others_kept(
