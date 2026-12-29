@@ -260,7 +260,7 @@ def test_linux_runs_on_every_architecture_that_manylinux_is_defined_for(
 
 
 @pytest.mark.parametrize(
-    "arch", ["armv6l", "armv8l", "sparc64", "aarch64_be", "mips64"]
+    "arch", ["armv6l", "armv5tel", "i586", "sparc64", "aarch64_be", "mips64"]
 )
 def test_on_another_architecture_the_wheels_of_the_machine_itself_install(
     arch: str,
@@ -271,15 +271,21 @@ def test_on_another_architecture_the_wheels_of_the_machine_itself_install(
     assert installs(on_glibc, f"cp312-abi3-linux_{arch}")
     assert installs(on_glibc, "py3-none-any")
     assert has(on_glibc, "platform_machine", arch)
-    # manylinux is not defined there, so no wheel is tagged with it.
-    assert not installs(on_glibc, f"cp312-cp312-manylinux_2_28_{arch}")
-    assert not installs(on_glibc, f"cp312-cp312-manylinux2014_{arch}")
-    assert not installs(on_glibc, f"cp312-cp312-musllinux_1_2_{arch}")
-    assert not installs(on_glibc, "cp312-cp312-linux_x86_64")
+    # manylinux is not defined there, so no wheel is tagged with it. A wheel
+    # for musl or for another machine does not install either.
+    others = [
+        *(f"manylinux_2_{glibc}_{arch}" for glibc in range(30)),
+        *(f"manylinux{year}_{arch}" for year in (1, 2010, 2014)),
+        *(f"musllinux_1_{musl}_{arch}" for musl in range(4)),
+        "linux_x86_64",
+        "linux_i686",
+        "linux_armv7l",
+    ]
+    assert not [tag for tag in others if installs(on_glibc, f"cp312-cp312-{tag}")]
 
 
 @pytest.mark.parametrize(
-    "arch", ["armv6l", "armv8l", "sparc64", "aarch64_be", "mips64"]
+    "arch", ["armv6l", "armv8l", "armv5tel", "i586", "sparc64", "aarch64_be", "mips64"]
 )
 def test_musllinux_wheels_install_on_any_architecture(arch: str) -> None:
     for platform in (f"linux-{arch}-musl1.2", f"musllinux_1_2_{arch}"):
@@ -293,6 +299,58 @@ def test_musllinux_wheels_install_on_any_architecture(arch: str) -> None:
         assert not installs(on_musl, f"cp312-cp312-musllinux_1_3_{arch}")
         assert not installs(on_musl, f"cp312-cp312-manylinux_2_28_{arch}")
         assert has(on_musl, "platform_machine", arch)
+
+
+def test_on_armv8l_the_wheels_of_armv7l_install_as_well() -> None:
+    # A 32-bit Python on a 64-bit ARM kernel. Wheels are built for armv7l, and
+    # pip lists every tag of armv8l before the same tag of armv7l.
+    for platform in ("linux-armv8l-glibc2.28", "manylinux_2_28_armv8l"):
+        on_glibc = Target("3.12", platform)
+        best_first = [
+            "linux_armv8l",
+            "linux_armv7l",
+            "manylinux_2_28_armv8l",
+            "manylinux_2_17_armv8l",
+            "manylinux2014_armv8l",
+            "manylinux_2_28_armv7l",
+            "manylinux_2_17_armv7l",
+            "manylinux2014_armv7l",
+        ]
+        ranks = [rank(on_glibc, f"cp312-cp312-{tag}") for tag in best_first]
+        assert ranks == sorted(set(ranks))
+        others = [
+            "manylinux_2_29_armv7l",
+            "manylinux_2_16_armv7l",
+            "manylinux2010_armv7l",
+            "musllinux_1_2_armv7l",
+            "linux_armv6l",
+            "linux_aarch64",
+            "manylinux_2_28_aarch64",
+        ]
+        assert not [tag for tag in others if installs(on_glibc, f"cp312-cp312-{tag}")]
+        assert has(on_glibc, "platform_machine", "armv8l")
+    for platform in ("linux-armv8l-musl1.2", "musllinux_1_2_armv8l"):
+        on_musl = Target("3.12", platform)
+        best_first = [
+            "linux_armv8l",
+            "linux_armv7l",
+            "musllinux_1_2_armv8l",
+            "musllinux_1_0_armv8l",
+            "musllinux_1_2_armv7l",
+            "musllinux_1_0_armv7l",
+        ]
+        ranks = [rank(on_musl, f"cp312-cp312-{tag}") for tag in best_first]
+        assert ranks == sorted(set(ranks))
+        others = ["musllinux_1_3_armv7l", "manylinux_2_28_armv7l", "linux_aarch64"]
+        assert not [tag for tag in others if installs(on_musl, f"cp312-cp312-{tag}")]
+        assert has(on_musl, "platform_machine", "armv8l")
+
+
+def test_the_wheels_of_armv8l_do_not_install_on_armv7l() -> None:
+    target = Target("3.12", "linux-armv7l-glibc2.28")
+    assert installs(target, "cp312-cp312-manylinux_2_28_armv7l")
+    assert not installs(target, "cp312-cp312-linux_armv8l")
+    assert not installs(target, "cp312-cp312-manylinux_2_28_armv8l")
 
 
 def test_a_platform_written_as_a_manylinux_tag_of_another_architecture_is_taken() -> (
@@ -320,6 +378,29 @@ def test_a_platform_written_as_a_manylinux_tag_of_another_architecture_is_taken(
 def test_a_linux_architecture_under_the_name_of_another_system_is_an_error(
     platform: str, meant: str
 ) -> None:
+    told = f"platform {platform!r}; Linux wheels call the architecture {meant}"
+    with pytest.raises(TargetError, match=re.escape(told)):
+        Target("3.12", platform)
+
+
+@pytest.mark.parametrize(
+    ("platform", "meant"),
+    [
+        ("linux-X86_64-glibc2.28", "x86_64, not X86_64"),
+        ("manylinux_2_28_X86_64", "x86_64, not X86_64"),
+        ("manylinux2014_Aarch64", "aarch64, not Aarch64"),
+        ("linux-ARMV6L-musl1.2", "armv6l, not ARMV6L"),
+        ("musllinux_1_2_S390X", "s390x, not S390X"),
+        # As Windows reports them.
+        ("linux-AMD64-glibc2.28", "x86_64, not AMD64"),
+        ("linux-ARM64-musl1.2", "aarch64, not ARM64"),
+    ],
+)
+def test_a_linux_architecture_that_is_not_in_lower_case_is_an_error(
+    platform: str, meant: str
+) -> None:
+    # No Linux machine reports such a name. Taken as written, the target would
+    # get no manylinux wheel and no requirement for the machine that is meant.
     told = f"platform {platform!r}; Linux wheels call the architecture {meant}"
     with pytest.raises(TargetError, match=re.escape(told)):
         Target("3.12", platform)
@@ -755,11 +836,12 @@ def test_a_marker_about_the_release_is_decided_as_where_the_system_tells_none(
         ('{name} in "10 11"', '{name} not in "10 11"'),
     ],
 )
-def test_of_two_conditions_on_the_release_that_no_machine_meets_both_one_applies(
+def test_a_condition_on_the_release_and_its_opposite_never_both_apply(
     name: str, one: str, other: str
 ) -> None:
     # A requirement for one release and another for every other release are
-    # alternatives. Taken together they may fit no release of a package.
+    # alternatives. Taken together they may fit no release of a package. With
+    # no release to go by, one of the two applies or neither does.
     for platform in (LINUX, MAC, WINDOWS):
         target = Target("3.12", platform)
         both = zip(

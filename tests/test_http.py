@@ -210,8 +210,15 @@ async def test_a_refused_stream_is_closed_before_the_next_try() -> None:
         await http.aclose()
 
 
-async def _authorization(*redirects: str) -> list[str | None]:
-    """Send a request with the environment's credentials; return what arrived."""
+async def _authorization(*redirects: str, to: str = URL) -> list[str | None]:
+    """Send a request with the environment's credentials; return what arrived.
+
+    The credentials are those of the server that ``URL`` is on.
+
+    Args:
+        redirects: Where the answers send the client on to, one after another.
+        to: Where the request goes.
+    """
     seen: list[str | None] = []
     targets = list(redirects)
 
@@ -221,10 +228,10 @@ async def _authorization(*redirects: str) -> list[str | None]:
             return httpx.Response(302, headers={"Location": targets.pop(0)})
         return httpx.Response(200)
 
-    client = new_client(auth=credentials(), transport=httpx.MockTransport(handle))
-    http = Http(client)
+    auth = credentials("https://server.test/artifactory")
+    http = Http(new_client(auth=auth, transport=httpx.MockTransport(handle)))
     try:
-        await http.request("GET", URL)
+        await http.request("GET", to)
     finally:
         await http.aclose()
     return seen
@@ -275,6 +282,55 @@ async def test_credentials_do_not_follow_a_redirect_to_another_host(
     seen = await _authorization("https://storage.test/signed")
     assert seen[0] is not None
     assert seen[1:] == [None]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://files.pythonhosted.test/packages/demo-1.0-py3-none-any.whl",
+        # A name that only starts like the server's.
+        "https://server.test.elsewhere.test/artifactory/thing",
+        # The server's name where a user name goes, and in the path.
+        "https://server.test@elsewhere.test/artifactory/thing",
+        "https://elsewhere.test/server.test/artifactory/thing",
+        # The same name on another port, and without encryption.
+        "https://server.test:8443/artifactory/thing",
+        "https://server.test:0/artifactory/thing",
+        "http://server.test/artifactory/thing",
+        "http://server.test:443/artifactory/thing",
+    ],
+)
+@pytest.mark.parametrize("variable", ["ARTIFACTORY_TOKEN", "ARTIFACTORY_PASSWORD"])
+async def test_credentials_are_sent_to_no_other_server(
+    environment: pytest.MonkeyPatch, variable: str, address: str
+) -> None:
+    environment.setenv("ARTIFACTORY_USER", "user")
+    environment.setenv(variable, "secret")
+    assert await _authorization(to=address) == [None]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://server.test/another/path",
+        "https://SERVER.Test/artifactory/thing",
+        "HTTPS://server.test:443/artifactory/thing",
+    ],
+)
+async def test_credentials_are_sent_to_their_server_however_it_is_written(
+    environment: pytest.MonkeyPatch, address: str
+) -> None:
+    environment.setenv("ARTIFACTORY_TOKEN", "t0ken")
+    assert await _authorization(to=address) == ["Bearer t0ken"]
+
+
+async def test_a_redirect_back_to_their_server_does_not_bring_credentials_along(
+    environment: pytest.MonkeyPatch,
+) -> None:
+    environment.setenv("ARTIFACTORY_TOKEN", "t0ken")
+    seen = await _authorization(URL, to="https://elsewhere.test/thing")
+    # What another server answers does not decide who gets them either.
+    assert seen == [None, None]
 
 
 def test_the_system_trust_store_is_used() -> None:
