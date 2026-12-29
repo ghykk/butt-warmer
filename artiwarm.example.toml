@@ -30,8 +30,10 @@ repo = "pypi-remote"
 # The longest wait for Artifactory to fetch one file.
 # warm_timeout_seconds = 1800
 
-# Credentials come from the environment, never from this file:
-# ARTIFACTORY_TOKEN, or ARTIFACTORY_USER with ARTIFACTORY_PASSWORD.
+# A login is optional. Where pip installs through this Artifactory without one,
+# the tool needs none either. Where pip logs in, give the same login in the
+# environment, never in this file: ARTIFACTORY_TOKEN, or ARTIFACTORY_USER with
+# ARTIFACTORY_PASSWORD.
 
 [pypi]
 # Read what a file depends on from PyPI directly when Artifactory does not
@@ -42,10 +44,12 @@ repo = "pypi-remote"
 # files_url = "https://files.pythonhosted.org/packages"
 
 [limits]
-# A run stops at whichever of the first three it reaches first.
+# A run stops at whichever of the first three it reaches first, and the next
+# run carries on from there. 0 is no limit: with gib_per_run and files_per_run
+# at 0, one run goes through everything the tiers select.
 # gib_per_run = 50       # newly cached data
 # files_per_run = 5000   # fetched files
-# minutes_per_run = 0    # 0 is no limit
+# minutes_per_run = 0
 # Leave larger files out, such as GPU wheels of several GiB. 0 is no limit.
 # This needs an index that gives file sizes, which Artifactory's HTML pages do
 # not: see "Limits worth knowing" in the README.
