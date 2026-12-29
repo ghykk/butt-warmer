@@ -7,11 +7,10 @@ import re
 from collections.abc import Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from functools import lru_cache
 from typing import Final
 
 from packaging import tags
-from packaging.markers import InvalidMarker, Marker, UndefinedEnvironmentName
+from packaging.markers import Marker, UndefinedEnvironmentName
 from packaging.specifiers import SpecifierSet
 from packaging.utils import NormalizedName
 from packaging.version import Version
@@ -47,37 +46,36 @@ _LEGACY_MANYLINUX: Final = {17: "manylinux2014", 12: "manylinux2010", 5: "manyli
 _OLDEST_GLIBC_X86: Final = 5
 _OLDEST_GLIBC: Final = 17
 _X86: Final = frozenset({"x86_64", "i686"})
-# The architectures that manylinux and musllinux wheels are built for.
-_LINUX_ARCHS: Final = (
-    "x86_64",
-    "i686",
-    "aarch64",
-    "armv7l",
-    "ppc64",
-    "ppc64le",
-    "s390x",
-    "riscv64",
-    "loongarch64",
+# The architectures that manylinux is defined for, as packaging knows them. On
+# any other one a wheel has the tag of the machine itself or a musllinux tag.
+_MANYLINUX_ARCHS: Final = frozenset(
+    {
+        "x86_64",
+        "i686",
+        "aarch64",
+        "armv7l",
+        "ppc64",
+        "ppc64le",
+        "s390x",
+        "riscv64",
+        "loongarch64",
+    }
 )
-# What Docker, macOS and Windows call two of them.
-_LINUX_ARCH_ELSEWHERE: Final = {"arm64": "aarch64", "amd64": "x86_64"}
+# What Docker, macOS and Windows call three architectures. No Linux machine
+# calls itself so and no Linux wheel is tagged with these names, so a target
+# under one would only get pure wheels.
+_LINUX_ARCH_ELSEWHERE: Final = {
+    "arm64": "aarch64",
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "x86": "i686",
+}
 # CPython dropped the "m" ABI flag in 3.8.
 _FIRST_WITHOUT_M: Final = 8
 # The first CPython that has a free-threaded build.
 _FIRST_FREE_THREADED: Final = 13
 # A patch number above any real one: "3.12" then stands for the newest 3.12.
 _NEWEST_PATCH: Final = 99
-
-# One comparison of a marker as packaging writes it: a name or a quoted text on
-# each side of the operator, with one space between them.
-_OPERAND: Final = r"""("[^"]*"|'[^']*'|\w+)"""
-_COMPARISON: Final = re.compile(
-    rf"{_OPERAND} (?:===|[=!~<>]=|[<>]|(?:not )?in) {_OPERAND}"
-)
-# The kernel release and the build of the operating system, which no
-# description of a machine tells.
-_ONLY_KNOWN_ON_THE_MACHINE: Final = frozenset({"platform_release", "platform_version"})
-_ALWAYS_TRUE: Final = 'python_version >= "0"'
 
 
 class TargetError(ValueError):
@@ -129,11 +127,12 @@ class Interpreter:
         """Say whether a requirement with this marker is needed here.
 
         As in pip, the marker is tried with each extra in turn, and without
-        any when none is asked for. A comparison of ``platform_release`` or
-        ``platform_version`` cannot be decided for a machine that is only
-        described, so it counts as true and the rest of the marker decides.
-        A marker that cannot be decided at all counts as needed: one file too
-        many in the cache is the cheaper mistake.
+        any when none is asked for. ``platform_release`` and
+        ``platform_version`` are empty, because a machine that is only
+        described has neither: a comparison with them is decided as pip
+        decides it on a machine that does not tell them. A marker that cannot
+        be decided at all counts as needed: one file too many in the cache is
+        the cheaper mistake.
 
         Args:
             marker: The requirement's environment marker, if it has one.
@@ -148,13 +147,12 @@ class Interpreter:
         if environment is None:
             environment = self._prepared[extra] = {**self._environment, "extra": extra}
         try:
-            return _decidable(marker).evaluate_prepared(environment)
+            return marker.evaluate_prepared(environment)
         except (ValueError, UndefinedEnvironmentName):
-            # A ValueError is packaging's for a comparison it does not define
-            # and for a marker it cannot write or does not read back as
-            # written, and Python's for a number with thousands of digits. The
-            # other is for a name that only means something elsewhere, such as
-            # in a lock file.
+            # A ValueError is packaging's for a comparison it does not define,
+            # and Python's for a number with thousands of digits. The other is
+            # for a name that only means something elsewhere, such as in a
+            # lock file.
             return True
 
 
@@ -169,7 +167,11 @@ class Target:
             "windows-amd64" or "macos-14-arm64". The platform tag of a wheel
             means the same machine: "manylinux_2_28_x86_64", "win_amd64". The
             architecture of a Linux platform is written as Linux wheels write
-            it: "aarch64" and "x86_64", not "arm64" and "amd64".
+            it: "aarch64" and "x86_64", not "arm64" and "amd64". On one that
+            manylinux is not defined for, such as "armv6l", the wheels that
+            install are those with the tag of the machine itself
+            ("linux_armv6l"), those with a musllinux tag on a musl platform,
+            and pure ones.
         interpreters: The patch releases to plan for, the preferred one first.
             A target without a patch number covers its newest and its first
             release, because a marker may tell them apart.
@@ -238,43 +240,6 @@ class Target:
         return min(ranks, default=None)
 
 
-@lru_cache(maxsize=4096)
-def _decidable(marker: Marker) -> Marker:
-    """Return a marker without the comparisons that no target can decide.
-
-    Each comparison of the release or the version of the operating system is
-    replaced by one that is always true. packaging does not show the parts of
-    a marker, so this is done in the marker's text, which packaging writes in
-    one fixed form. A marker without such a comparison is returned as it is.
-
-    packaging writes a quoted text as it stands, and reads a backslash in one
-    as the start of an escape, so what it wrote may be read back as another
-    marker or as none. The rewritten marker is therefore only used when it is
-    written as the text that it was read from.
-
-    Raises:
-        InvalidMarker: packaging does not read the rewritten text back as it
-            was written: a quoted text in it has a backslash or a line break.
-        ValueError: packaging cannot write the marker: a quoted text in it has
-            both quotation marks.
-    """
-    written = str(marker)
-    settled = _COMPARISON.sub(_settle, written)
-    if settled == written:
-        return marker
-    decided = Marker(settled)
-    if str(decided) != settled:
-        msg = f"{settled!r} is read back as {str(decided)!r}"
-        raise InvalidMarker(msg)
-    return decided
-
-
-def _settle(comparison: re.Match[str]) -> str:
-    if _ONLY_KNOWN_ON_THE_MACHINE.isdisjoint(comparison.groups()):
-        return comparison[0]
-    return _ALWAYS_TRUE
-
-
 def _tags(
     version: tuple[int, int], interpreter: str, abi: str, platforms: list[str]
 ) -> Iterator[tags.Tag]:
@@ -320,29 +285,35 @@ def _platform(name: str) -> tuple[list[str], dict[str, str]]:
 
 
 def _linux_arch(arch: str, written: str) -> str:
-    """Return the architecture of a Linux platform if wheels are built for it.
+    """Return the architecture of a Linux platform as Linux wheels write it.
+
+    Any architecture is taken, also one that only wheels with the tag of the
+    machine itself are built for, such as armv6l.
 
     Raises:
-        TargetError: No Linux wheel names the architecture, so nothing but pure
-            wheels would install on the target.
+        TargetError: The architecture is written as another system calls it.
+            No Linux wheel has that name in a tag, so nothing but pure wheels
+            would install on the target.
     """
-    if arch in _LINUX_ARCHS:
-        return arch
     if known := _LINUX_ARCH_ELSEWHERE.get(arch):
-        hint = f"Linux wheels call the architecture {known}, not {arch}"
-    else:
-        hint = (
-            "the architecture of a Linux platform is one of "
-            f"{', '.join(_LINUX_ARCHS)}, not {arch}"
+        msg = (
+            f"unknown platform {written!r}; "
+            f"Linux wheels call the architecture {known}, not {arch}"
         )
-    msg = f"unknown platform {written!r}; {hint}"
-    raise TargetError(msg)
+        raise TargetError(msg)
+    return arch
 
 
 def _manylinux(arch: str, glibc_minor: int) -> list[str]:
-    """List the manylinux tags of a glibc 2.x machine, as packaging orders them."""
-    oldest = _OLDEST_GLIBC_X86 if arch in _X86 else _OLDEST_GLIBC
+    """List the tags of a glibc 2.x machine, as packaging orders them.
+
+    The tag of the machine itself comes first. The manylinux tags follow on
+    the architectures that manylinux is defined for.
+    """
     platforms = [f"linux_{arch}"]
+    if arch not in _MANYLINUX_ARCHS:
+        return platforms
+    oldest = _OLDEST_GLIBC_X86 if arch in _X86 else _OLDEST_GLIBC
     for minor in range(glibc_minor, oldest - 1, -1):
         platforms.append(f"manylinux_2_{minor}_{arch}")
         if legacy := _LEGACY_MANYLINUX.get(minor):
@@ -356,13 +327,15 @@ def _environment(
     """Build the marker values that the platform decides.
 
     The release and version of the operating system are not known for a machine
-    that is only described, so they are left out: no marker is decided by them.
+    that is only described, so they stay empty.
     """
     return {
         "os_name": os_name,
         "sys_platform": sys_platform,
         "platform_system": system,
         "platform_machine": machine,
+        "platform_release": "",
+        "platform_version": "",
         "implementation_name": "cpython",
         "platform_python_implementation": "CPython",
     }

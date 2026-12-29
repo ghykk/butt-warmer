@@ -450,6 +450,21 @@ async def test_a_package_of_the_later_patch_releases_without_any_file_is_counted
     assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
 
 
+async def test_requirements_for_one_release_of_the_system_and_for_the_others_are_apart(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # No machine meets both conditions. Taken together they would fit no lib,
+    # and app 1.0 would be planned in place of the release that pip installs.
+    needs = ['lib<2; platform_release == "10"', 'lib>=2; platform_release != "10"']
+    app = pypi.add_wheel("app", "2.0", requires=needs)
+    pypi.add_wheel("app", "1.0")
+    pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("lib", "2.0")
+    # A target does not tell the release, so neither requirement is followed.
+    assert await files(planner, make_tier("app")) == [app.filename]
+    assert not planner.stats
+
+
 async def test_a_release_that_needs_a_later_patch_release_gets_an_older_one_too(
     pypi: FakePyPI, planner: Planner
 ) -> None:
