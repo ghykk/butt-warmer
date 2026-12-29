@@ -60,6 +60,9 @@ _ORIGIN: Final = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*")
 # A path with a part that is "." or "..". httpx resolves such a part before it
 # asks, so the path that is asked for is not the one that the text shows.
 _DOT_SEGMENT: Final = re.compile(r"[^?#]*/\.\.?(?:[/?#]|\Z)")
+# Slashes that follow each other. A link that is relative to its page is read
+# against the address of the page by urljoin, which writes them as one.
+_SLASHES: Final = re.compile(r"/{2,}")
 # How many servers are remembered in the form in which httpx asks them. A run
 # meets a few: the configured one, and those that pages link files on.
 _SERVERS: Final = 256
@@ -462,13 +465,21 @@ def _own_links(configured: str) -> Callable[[str], str | None]:
     whatever the case of its letters, the same port, where no port and the
     default port of the scheme are the same, and the same user and password,
     which is none unless the configured URL has them. Its path starts with
-    the path of the configured URL, as httpx writes that path, and a slash.
-    And no part of its path is "." or "..", which httpx would resolve, so
-    that it would ask for another path than the link shows. Of such a link
-    the function returns the configured URL as it was configured, followed
-    by what follows the configured path in the link, the query included,
-    exactly as the page gave it. httpx asks for that address as it would for
-    the link.
+    the path of the configured URL and a slash, where that path is written
+    as httpx writes it, or with slashes that follow each other as one. Every
+    link that is relative to its page comes in the second writing, because
+    it is read against the address of the page in a way that leaves out
+    what is empty between two slashes: under ``https://host//artifactory``
+    it reads ``https://host/artifactory/...``. Taken for another place, it
+    would give way to the address of its key and lose the metadata file
+    that the page offers beside it. And no part of its path is "." or "..",
+    which httpx would resolve, so that it would ask for another path than
+    the link shows. Of such a link the function returns the configured URL
+    as it was configured, followed by what follows the configured path in
+    the link, the query included, exactly as the page gave it. httpx asks
+    for that address as it would for the link, except that slashes of the
+    configured path which the link writes as one are asked for as they were
+    configured, as they were for the page itself.
 
     Args:
         configured: The URL of Artifactory as it was configured: a scheme, a
@@ -479,6 +490,8 @@ def _own_links(configured: str) -> Callable[[str], str | None]:
     prefix = f"{configured}/"
     server, target = _asked(configured) or (None, "")
     under = target.rstrip("/") + "/"
+    # No path starts with both writings where they differ.
+    starts = tuple(dict.fromkeys((under, _SLASHES.sub("/", under))))
 
     def own(url: str) -> str | None:
         if url.startswith(prefix) and "/." not in url:
@@ -488,14 +501,12 @@ def _own_links(configured: str) -> Callable[[str], str | None]:
             return None
         asked = _asked(origin.group())
         rest = url[origin.end() :]
-        if (
-            asked is None
-            or asked[0] != server
-            or not rest.startswith(under)
-            or _DOT_SEGMENT.match(rest)
-        ):
+        if asked is None or asked[0] != server or _DOT_SEGMENT.match(rest):
             return None
-        return prefix + rest[len(under) :]
+        for start in starts:
+            if rest.startswith(start):
+                return prefix + rest[len(start) :]
+        return None
 
     return own
 

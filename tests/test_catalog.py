@@ -601,14 +601,14 @@ async def test_a_link_to_artifactory_keeps_its_path_however_it_writes_the_server
     pypi.json_index = as_json
     pypi.sidecars = True
     # A virtual repository need not serve a file where a remote one does.
-    folder, query = "api/pypi/virtual/my files", f"?repo={REPO}"
+    folder, query = "api/pypi/Virtual/My files", f"?Repo={REPO}&As=Served"
     pypi.link = lambda file: (
         f"https://{server}/artifactory/{folder}/{file.filename}{query}"
     )
     hosted = pypi.add_wheel("demo", "1.0")
     [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
-    # The path and the query are the link's, to the letter. The server is
-    # written as it was configured.
+    # The path and the query are the link's, to the letter and to the case
+    # of each letter. The server is written as it was configured.
     assert file.url == f"{URL}/{folder}/{hosted.filename}{query}"
     assert file.url.startswith(f"{URL}/")
     assert file.has_metadata
@@ -628,6 +628,7 @@ async def test_a_link_to_artifactory_keeps_its_path_however_it_writes_the_server
         pytest.param(f"https://{HOST}/other", id="another path"),
         pytest.param(f"https://{HOST}/artifactoryX", id="a longer path"),
         pytest.param(f"https://{HOST}/Artifactory", id="a path in another case"),
+        pytest.param(f"https://{HOST}//artifactory", id="a path with a slash more"),
         pytest.param(f"https://{HOST}.example/artifactory", id="a longer host"),
         pytest.param(f"https://{HOST}@other.example/artifactory", id="a host as user"),
         pytest.param(f"https://other.example/{HOST}/artifactory", id="a host as path"),
@@ -763,6 +764,39 @@ async def test_a_configured_path_that_httpx_writes_otherwise_is_known_in_both_wr
     assert second.url == f"{written}/files/{newer}"
     assert first.has_metadata
     assert second.has_metadata
+
+
+@pytest.mark.parametrize("path", ["//artifactory", "/artifactory//deeper"])
+async def test_a_configured_path_with_a_doubled_slash_keeps_the_links_of_its_page(
+    door: Door, catalogs: Catalogs, art: Artifactory, path: str
+) -> None:
+    written = f"https://{HOST}{path}"
+    wheels = [f"demo-{version}-py3-none-any.whl" for version in ("1.0", "2.0", "3.0")]
+    # The first link is relative to the page, as every link of Artifactory
+    # is. Read against the address of the page it has one slash where the
+    # configuration has two. The second is written so by the page itself,
+    # and the third with both slashes; with the host in another case,
+    # neither of the two starts as the configuration does.
+    links = [
+        f"{RELATIVE}aa/{wheels[0]}",
+        f"https://{HOST.upper()}{path.replace('//', '/')}/files/{wheels[1]}",
+        f"https://{HOST.upper()}{path}/files/{wheels[2]}",
+    ]
+    page = "".join(
+        f'<a href="{link}" data-core-metadata="true">{name}</a>'
+        for link, name in zip(links, wheels, strict=True)
+    )
+    door.inside = httpx.MockTransport(lambda _: httpx.Response(200, html=page))
+    releases = await catalogs(None, art=configured(art, written)).releases(DEMO)
+    [first], [second], [third] = (
+        releases.files[Version(version)] for version in ("1.0", "2.0", "3.0")
+    )
+    assert first.url == f"{written}/api/pypi/{REPO}/packages/packages/aa/{wheels[0]}"
+    assert second.url == f"{written}/files/{wheels[1]}"
+    assert third.url == f"{written}/files/{wheels[2]}"
+    # None of them gave way to the address of its key, so each keeps the
+    # metadata file that the page offers beside it.
+    assert [file.has_metadata for file in (first, second, third)] == [True] * 3
 
 
 async def test_a_configured_url_without_a_path_has_every_path_of_its_server_under_it(

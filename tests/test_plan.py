@@ -594,6 +594,36 @@ async def test_a_line_is_not_met_by_what_other_patch_releases_get_of_another_pro
     assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
 
 
+@pytest.mark.parametrize("late", [["maker<3", "ghost"], ["ghost", "maker<3"]])
+async def test_each_line_of_a_patch_release_that_gets_nothing_has_to_be_met_elsewhere(
+    pypi: FakePyPI, planner: Planner, late: list[str]
+) -> None:
+    # The later patch releases cannot have maker 2.0, have no ghost and so
+    # get nothing. What the first ones get meets one of their two lines.
+    maker = pypi.add_wheel("maker", "2.0", requires_python="<3.12.3")
+    lines = [*(f"{line}; {LATE}" for line in late), f"maker>=2; {EARLY}"]
+    assert await files(planner, make_tier(files={"all.txt": lines})) == [maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+@pytest.mark.parametrize("versions", [("1.0", "2.0"), ("2.0", "1.0")])
+async def test_a_line_is_met_by_any_of_the_releases_that_other_patch_releases_get(
+    pypi: FakePyPI, planner: Planner, versions: tuple[str, str]
+) -> None:
+    # The first patch releases ask for two makers at once and get both, in
+    # the order of their lines. The later ones can have neither, and ask for
+    # nothing that maker 1.0 is not.
+    for version in versions:
+        pypi.add_wheel("maker", version, requires_python="<3.12.3")
+    early = [f"maker=={version}; {EARLY}" for version in versions]
+    tier = make_tier(files={"all.txt": [f"maker<2; {LATE}", *early]})
+    assert await files(planner, tier) == [
+        f"maker-{version}-py3-none-any.whl" for version in versions
+    ]
+    # What is counted is that the lines of the first ones do not fit together.
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
 async def test_a_line_without_any_file_beside_one_that_has_is_counted_as_not_fitting(
     pypi: FakePyPI, planner: Planner
 ) -> None:
@@ -1346,6 +1376,58 @@ async def test_a_build_requirement_is_not_met_by_a_pin_of_another_project(
     assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
 
 
+@pytest.mark.parametrize("late", [["maker<3", "ghost"], ["ghost", "maker<3"]])
+async def test_each_build_requirement_that_got_no_file_has_to_be_met_elsewhere(
+    pypi: FakePyPI, planner: Planner, late: list[str]
+) -> None:
+    # The later patch releases cannot have maker 2.0 and have no ghost. The
+    # maker that the first ones build with meets one of the two.
+    build = [*(f"{line}; {LATE}" for line in late), f"maker>=2; {EARLY}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "2.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_the_extras_of_a_build_requirement_play_no_part_in_whether_it_is_met(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The later patch releases cannot have maker 2.0. The first ones build
+    # with it, and are not asked for any extra of it.
+    build = [f"maker[fast]<3; {LATE}", f"maker>=2; {EARLY}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "2.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert not planner.stats
+
+
+@pytest.mark.parametrize(
+    "patches",
+    [
+        pytest.param(EARLY, id="the first patch releases"),
+        pytest.param(LATE, id="the later patch releases"),
+        pytest.param('python_version >= "3.12"', id="every patch release"),
+    ],
+)
+@pytest.mark.parametrize("beside", ["maker", "tool"])
+async def test_a_build_requirement_is_missing_beside_another_release_of_its_project(
+    pypi: FakePyPI, planner: Planner, patches: str, beside: str
+) -> None:
+    # The patch releases that the marker names build with a maker below 2,
+    # and there is none. The maker 2.0 that another build requirement brings
+    # them, by itself or by what it depends on, is no file for that one.
+    build = [f"maker<2; {patches}", beside]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "2.0")
+    tool = pypi.add_wheel("tool", "1.0", requires=["maker"])
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        *([tool.filename] if beside == "tool" else []),
+        maker.filename,
+    ]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+
+
 async def test_sdists_that_share_a_build_requirement_are_each_judged_by_their_own(
     pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1526,11 +1608,13 @@ async def test_an_item_keeps_the_path_of_a_link_that_writes_artifactory_in_anoth
     pypi.sidecars = True
     # A virtual repository need not serve a file where a remote one does.
     pypi.link = lambda file: (
-        f"https://{HOST.upper()}:443/artifactory/api/pypi/virtual/{file.filename}"
+        f"https://{HOST.upper()}:443/artifactory/api/pypi/Virtual/{file.filename}"
     )
-    hosted = pypi.add_wheel("demo", "1.0")
+    hosted = pypi.add_wheel("Demo", "1.0")
     [item] = await plan(planners(pypi=False), make_tier("demo"))
-    assert item.url == f"{URL}/api/pypi/virtual/{hosted.filename}"
+    # The path is the link's, to the case of each letter.
+    assert hosted.filename == "Demo-1.0-py3-none-any.whl"
+    assert item.url == f"{URL}/api/pypi/Virtual/{hosted.filename}"
     assert item.metadata_url == f"{item.url}.metadata"
     assert [request.url for request in pypi.sent("GET", ".metadata")] == [
         item.metadata_url

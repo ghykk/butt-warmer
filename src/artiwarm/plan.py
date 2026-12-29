@@ -94,8 +94,10 @@ class _Build:
             the sdists among them need to be built.
         patch_sensitive: Whether another patch release of the same Python
             could get other files.
-        unmet: The build requirements that got no file there: those of
-            which no release of the project is among the pins.
+        unmet: The build requirements that got no file there: those that
+            admit none of the pins. A pin of the same project in a version
+            that the requirement does not admit, which another requirement
+            or a dependency brought, is no file for it.
         conflict: Whether each of the build requirements has a file and
             there is still no consistent set of versions.
     """
@@ -347,8 +349,7 @@ class Planner:
         if not roots:
             return _Build(name, patch_sensitive=sensitive)
         resolution = await resolve(roots, selector, self._catalog)
-        pinned = {pin.project for pin in resolution.pins}
-        unmet = tuple(need for need in roots if need.project not in pinned)
+        unmet = tuple(need for need in roots if not _met(need, resolution.pins))
         return _Build(
             name,
             resolution.pins,
@@ -367,13 +368,15 @@ class Planner:
         requirement. So a build requirement that got no file on one patch
         release is let pass when the same sdist's build environment on
         another one has a pin of that project in a version that the
-        requirement admits. No other pin lets it pass: ``maker<2`` for the
-        later patch releases is still missing when the first ones build with
-        maker 2.0. The environment is missing as well if each patch release
-        lacks one requirement or another. Whether the build requirements fit
-        together is said by the newest patch release that has a file of
-        each, as the newest one decides for an install. Either is said once
-        per sdist and target, however many installs lead to the sdist.
+        requirement admits. No other pin lets it pass, of whichever patch
+        release: ``maker<2`` for the later patch releases is still missing
+        when the first ones build with maker 2.0, and when another
+        requirement of the later ones brings them maker 2.0. The
+        environment is missing as well if each patch release lacks one
+        requirement or another. Whether the build requirements fit together
+        is said by the newest patch release that has a file of each, as the
+        newest one decides for an install. Either is said once per sdist
+        and target, however many installs lead to the sdist.
 
         Args:
             builds: The build environments of one install, on every patch
