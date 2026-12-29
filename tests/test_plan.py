@@ -1,0 +1,946 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
+"""Tests of the planner: the files that installing a tier's packages downloads."""
+
+import asyncio
+import contextlib
+import json
+from collections.abc import AsyncGenerator, Sequence
+from pathlib import Path
+from typing import Final
+
+import httpx
+import pytest
+
+from artiwarm.artifactory import Artifactory, ArtifactoryError
+from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE
+from artiwarm.config import SdistPolicy, Tier
+from artiwarm.http import Http, new_client
+from artiwarm.metadata import READ_THROUGH_ARTIFACTORY, UNREADABLE
+from artiwarm.plan import NO_SOLUTION, NOT_INSTALLABLE, Item, Planner
+from artiwarm.state import State
+from tests.fake_artifactory import REPO, URL
+from tests.fake_pypi import (
+    FILES_HOST,
+    LINUX,
+    PYPI_HOST,
+    FakePyPI,
+    core_metadata,
+    make_config,
+    make_tier,
+)
+
+WINDOWS: Final = "windows-amd64"
+PAGES: Final = f"{URL}/api/pypi/{REPO}/simple/"
+
+
+class Stuck:
+    """Passes requests on to the fake Artifactory, except for pages it never sends.
+
+    Attributes:
+        projects: The projects whose page is asked for in vain.
+    """
+
+    def __init__(self, pypi: FakePyPI) -> None:
+        self._pypi = pypi
+        self._inside = pypi.artifactory()
+        self._answered = asyncio.Event()
+        self.projects: set[str] = set()
+
+    async def answered(self, part: str) -> None:
+        """Wait until Artifactory was asked for a URL that contains a text."""
+        async with asyncio.timeout(10):
+            while not self._pypi.sent("GET", part):
+                self._answered.clear()
+                await self._answered.wait()
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.split("/")[-2] in self.projects:
+            await asyncio.Event().wait()
+        response = await self._inside.handle_async_request(request)
+        self._answered.set()
+        return response
+
+
+class Planners:
+    """Makes planners for the fake Artifactory, and closes them after the test."""
+
+    def __init__(
+        self, art: Artifactory, direct: Http, state: State, folder: Path
+    ) -> None:
+        self._art = art
+        self._direct = direct
+        self._state = state
+        self._folder = folder
+        self._made: list[Planner] = []
+
+    def __call__(
+        self,
+        *,
+        pypi: bool = True,
+        read_files: bool = False,
+        exclude: Sequence[str] = (),
+        lookups: int = 4,
+    ) -> Planner:
+        """Return a planner.
+
+        Args:
+            pypi: Whether it may read from PyPI itself.
+            read_files: Whether it may read files through Artifactory.
+            exclude: Projects that are not to be cached.
+            lookups: How many requests it may have under way at once.
+        """
+        planner = Planner(
+            make_config(self._folder, lookups=lookups, exclude=exclude),
+            self._art,
+            self._state,
+            self._direct if pypi else None,
+            read_files=read_files,
+        )
+        self._made.append(planner)
+        return planner
+
+    async def aclose(self) -> None:
+        for planner in self._made:
+            await planner.aclose()
+
+
+@pytest.fixture
+def pypi() -> FakePyPI:
+    return FakePyPI()
+
+
+@pytest.fixture
+def stuck(pypi: FakePyPI) -> Stuck:
+    return Stuck(pypi)
+
+
+@pytest.fixture
+async def art(stuck: Stuck, tmp_path: Path) -> AsyncGenerator[Artifactory]:
+    http = Http(new_client(transport=httpx.MockTransport(stuck.handle)), retries=0)
+    yield Artifactory(make_config(tmp_path).artifactory, http)
+    await http.aclose()
+
+
+@pytest.fixture
+async def direct(pypi: FakePyPI) -> AsyncGenerator[Http]:
+    http = Http(new_client(transport=pypi.pypi()), retries=0)
+    yield http
+    await http.aclose()
+
+
+@pytest.fixture
+async def planners(
+    art: Artifactory, direct: Http, state: State, tmp_path: Path
+) -> AsyncGenerator[Planners]:
+    planners = Planners(art, direct, state, tmp_path)
+    yield planners
+    await planners.aclose()
+
+
+@pytest.fixture
+def planner(planners: Planners) -> Planner:
+    """Return a planner that may read from PyPI, but no file through Artifactory."""
+    return planners()
+
+
+async def plan(planner: Planner, tier: Tier) -> list[Item]:
+    return [item async for item in planner.plan(tier)]
+
+
+async def files(planner: Planner, tier: Tier) -> list[str]:
+    """Name the files of a tier's plan, in order."""
+    return [item.filename for item in await plan(planner, tier)]
+
+
+def source(
+    name: str,
+    version: str,
+    *,
+    requires: Sequence[str] = (),
+    build: Sequence[str] | None = None,
+) -> dict[str, bytes]:
+    """Return the members of an sdist that says what it needs.
+
+    Args:
+        name: The distribution name.
+        version: The version.
+        requires: What installing it needs.
+        build: What building it needs; None for an sdist without pyproject.toml.
+    """
+    info = core_metadata(name, version, requires=requires, metadata_version="2.2")
+    members = {"PKG-INFO": info}
+    if build is not None:
+        table = f"[build-system]\nrequires = {json.dumps(list(build))}\n"
+        members["pyproject.toml"] = table.encode()
+    return members
+
+
+def pages_asked(pypi: FakePyPI) -> list[str]:
+    """Name the projects whose page Artifactory was asked for, in order."""
+    return [request.url.path.split("/")[-2] for request in pypi.sent("GET", PAGES)]
+
+
+# -- what is planned, and in which order ---------------------------------------
+
+
+async def test_a_package_comes_first_and_what_it_depends_on_after_it(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["lib>=1"])
+    pypi.add_wheel("lib", "1.0")
+    lib = pypi.add_wheel("lib", "2.0", requires=["base"])
+    base = pypi.add_wheel("base", "1.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        lib.filename,
+        base.filename,
+    ]
+    assert not planner.stats
+
+
+async def test_a_file_that_several_packages_need_is_planned_once(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["base"])
+    tool = pypi.add_wheel("tool", "1.0", requires=["base"])
+    base = pypi.add_wheel("base", "1.0")
+    assert await files(planner, make_tier("app", "tool", "base")) == [
+        app.filename,
+        base.filename,
+        tool.filename,
+    ]
+
+
+async def test_the_extras_that_are_asked_of_a_package_bring_what_they_need(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    requires = ['speedup; extra == "fast"', 'docs; extra == "doc"', "base"]
+    app = pypi.add_wheel("app", "1.0", requires=requires)
+    base = pypi.add_wheel("base", "1.0")
+    speedup = pypi.add_wheel("speedup", "1.0")
+    pypi.add_wheel("docs", "1.0")
+    assert await files(planner, make_tier("app[fast]")) == [
+        app.filename,
+        base.filename,
+        speedup.filename,
+    ]
+
+
+@pytest.mark.parametrize("lookups", [1, 4])
+async def test_packages_are_planned_in_the_order_of_the_tier(
+    pypi: FakePyPI, planners: Planners, lookups: int
+) -> None:
+    names = ["delta", "alpha", "echo", "charlie", "bravo"]
+    for name in names:
+        pypi.add_wheel(name, "1.0")
+    planned = await plan(planners(lookups=lookups), make_tier(*names))
+    assert [item.project for item in planned] == names
+
+
+async def test_requirements_files_come_before_single_packages(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    for name in ("app", "first", "second"):
+        pypi.add_wheel(name, "1.0")
+    tier = make_tier("app", files={"one.txt": ["first"], "two.txt": ["second"]})
+    assert [item.project for item in await plan(planner, tier)] == [
+        "first",
+        "second",
+        "app",
+    ]
+
+
+async def test_the_requirements_of_one_file_are_installed_together(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    old_app = pypi.add_wheel("app", "1.0", requires=["lib<2"])
+    new_app = pypi.add_wheel("app", "2.0", requires=["lib>=2"])
+    tool = pypi.add_wheel("tool", "1.0", requires=["lib<2"])
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    together = make_tier(files={"requirements.txt": ["app", "tool"]})
+    assert await files(planner, together) == [
+        old_app.filename,
+        tool.filename,
+        old_lib.filename,
+    ]
+    # Each on its own gets the newest that it can have.
+    assert await files(planner, make_tier("app", "tool")) == [
+        new_app.filename,
+        new_lib.filename,
+        tool.filename,
+        old_lib.filename,
+    ]
+    assert not planner.stats
+
+
+async def test_a_tier_without_packages_has_an_empty_plan(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    assert await plan(planner, make_tier()) == []
+    assert not pypi.requests
+
+
+async def test_another_tier_is_planned_from_what_is_already_known(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.add_wheel("app", "1.0", requires=["lib"])
+    pypi.add_wheel("lib", "1.0")
+    first = await plan(planner, make_tier("app", name="first"))
+    asked = len(pypi.requests)
+    second = await plan(planner, make_tier("lib", "app", name="second"))
+    assert [(item.project, item.tier) for item in first] == [
+        ("app", "first"),
+        ("lib", "first"),
+    ]
+    assert [(item.project, item.tier) for item in second] == [
+        ("lib", "second"),
+        ("app", "second"),
+    ]
+    assert len(pypi.requests) == asked
+
+
+# -- targets -------------------------------------------------------------------
+
+
+async def test_every_target_gets_the_files_that_install_on_it(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    requires = ['colorama; sys_platform == "win32"']
+    for_linux = pypi.add_wheel(
+        "fast", "1.0", tag="cp312-cp312-manylinux_2_28_x86_64", requires=requires
+    )
+    for_windows = pypi.add_wheel(
+        "fast", "1.0", tag="cp312-cp312-win_amd64", requires=requires
+    )
+    pypi.add_wheel("fast", "1.0", tag="cp311-cp311-win_amd64", requires=requires)
+    colorama = pypi.add_wheel("colorama", "0.4")
+    assert await files(planner, make_tier("fast", platforms=(LINUX, WINDOWS))) == [
+        for_linux.filename,
+        for_windows.filename,
+        colorama.filename,
+    ]
+    assert await files(planner, make_tier("fast")) == [for_linux.filename]
+
+
+async def test_every_python_version_gets_the_files_that_install_on_it(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    older = pypi.add_wheel("fast", "1.0", tag="cp311-cp311-manylinux_2_28_x86_64")
+    newer = pypi.add_wheel("fast", "1.0", tag="cp312-cp312-manylinux_2_28_x86_64")
+    pypi.add_wheel("fast", "1.0", tag="cp313-cp313-manylinux_2_28_x86_64")
+    assert await files(planner, make_tier("fast", pythons=("3.12", "3.11"))) == [
+        newer.filename,
+        older.filename,
+    ]
+
+
+async def test_a_package_whose_marker_does_not_apply_on_a_target_is_left_out_there(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    only_windows = pypi.add_wheel("pywin", "1.0")
+    app = pypi.add_wheel("app", "1.0")
+    seed = 'pywin; sys_platform == "win32"'
+    assert await files(planner, make_tier(seed)) == []
+    assert await files(planner, make_tier(files={"all.txt": ["app", seed]})) == [
+        app.filename
+    ]
+    # It is not even looked for, and nothing is wrong with that.
+    assert pages_asked(pypi) == ["app"]
+    assert not planner.stats
+    assert await files(planner, make_tier(seed, platforms=(LINUX, WINDOWS))) == [
+        only_windows.filename
+    ]
+
+
+async def test_a_requirement_that_names_a_url_is_left_out(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0")
+    pypi.add_wheel("elsewhere", "1.0")
+    elsewhere = "elsewhere @ https://example.test/elsewhere-1.0-py3-none-any.whl"
+    tier = make_tier(elsewhere, files={"requirements.txt": ["app", elsewhere]})
+    assert await files(planner, tier) == [app.filename]
+    assert pages_asked(pypi) == ["app"]
+
+
+# -- patch releases of one Python ----------------------------------------------
+
+
+async def test_a_marker_on_the_patch_release_gets_the_files_of_both_answers(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel(
+        "app",
+        "1.0",
+        requires=[
+            'modern; python_full_version >= "3.12.5"',
+            'backport; python_full_version < "3.12.5"',
+        ],
+    )
+    modern = pypi.add_wheel("modern", "1.0")
+    backport = pypi.add_wheel("backport", "1.0")
+    assert await files(planner, make_tier("app", pythons=("3.12",))) == [
+        app.filename,
+        modern.filename,
+        backport.filename,
+    ]
+    assert await files(planner, make_tier("app", pythons=("3.12.4",))) == [
+        app.filename,
+        backport.filename,
+    ]
+    assert await files(planner, make_tier("app", pythons=("3.12.5",))) == [
+        app.filename,
+        modern.filename,
+    ]
+
+
+async def test_a_release_that_needs_a_later_patch_release_gets_an_older_one_too(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    old = pypi.add_wheel("app", "1.0")
+    new = pypi.add_wheel("app", "2.0", requires_python=">=3.12.3")
+    assert await files(planner, make_tier("app")) == [new.filename, old.filename]
+    assert not planner.stats
+
+
+async def test_a_package_that_the_first_patch_release_cannot_have_is_no_trouble(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires_python=">=3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename]
+    assert not planner.stats
+
+
+async def test_a_package_that_only_the_first_patch_releases_can_have_is_planned(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename]
+
+
+@pytest.mark.parametrize(
+    ("marker", "times"),
+    [('python_version >= "3.12"', 1), ('python_full_version >= "3.12.5"', 2)],
+)
+async def test_the_other_patch_release_is_only_planned_for_where_it_could_differ(
+    pypi: FakePyPI,
+    planners: Planners,
+    monkeypatch: pytest.MonkeyPatch,
+    marker: str,
+    times: int,
+) -> None:
+    # No more than one page is kept in memory, so that every time the planner
+    # works an install out shows in the requests.
+    monkeypatch.setattr("artiwarm.catalog.MAX_FILES", 0)
+    pypi.add_wheel("app", "1.0", requires=[f"lib; {marker}"])
+    pypi.add_wheel("lib", "1.0")
+    planned = await plan(planners(), make_tier("app"))
+    assert [item.project for item in planned] == ["app", "lib"]
+    assert pages_asked(pypi).count("app") == times
+
+
+# -- several releases ----------------------------------------------------------
+
+
+async def test_the_newest_releases_are_planned_each_with_what_it_depends_on(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.add_wheel("app", "1.0")
+    middle = pypi.add_wheel("app", "2.0", requires=["lib<2"])
+    newest = pypi.add_wheel("app", "3.0", requires=["lib>=2"])
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    assert await files(planner, make_tier("app", latest=2)) == [
+        newest.filename,
+        new_lib.filename,
+        middle.filename,
+        old_lib.filename,
+    ]
+
+
+async def test_a_marker_in_any_of_the_releases_gets_the_other_patch_release_planned(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    old = pypi.add_wheel("app", "1.0")
+    new = pypi.add_wheel(
+        "app", "2.0", requires=['backport; python_full_version < "3.12.5"']
+    )
+    backport = pypi.add_wheel("backport", "1.0")
+    assert await files(planner, make_tier("app", latest=2)) == [
+        new.filename,
+        old.filename,
+        backport.filename,
+    ]
+
+
+async def test_fewer_releases_than_asked_for_are_no_trouble(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    old = pypi.add_wheel("app", "1.0")
+    new = pypi.add_wheel("app", "2.0")
+    assert await files(planner, make_tier("app", latest=5)) == [
+        new.filename,
+        old.filename,
+    ]
+    assert not planner.stats
+
+
+async def test_the_releases_before_the_newest_keep_to_what_was_asked_for(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.add_wheel("app", "1.0")
+    old = pypi.add_wheel("app", "2.0")
+    new = pypi.add_wheel("app", "2.1")
+    pypi.add_wheel("app", "3.0")
+    assert await files(planner, make_tier("app>=2,<3", latest=3)) == [
+        new.filename,
+        old.filename,
+    ]
+
+
+# -- projects that are not to be cached ----------------------------------------
+
+
+async def test_an_excluded_project_is_neither_planned_nor_followed(
+    pypi: FakePyPI, planners: Planners
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["Big_Thing", "lib"])
+    lib = pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("big_thing", "1.0", requires=["part"])
+    pypi.add_wheel("part", "1.0")
+    planner = planners(exclude=["Big.Thing"])
+    tier = make_tier("big-thing", "app", files={"all.txt": ["big_thing"]})
+    assert await files(planner, tier) == [app.filename, lib.filename]
+    assert pages_asked(pypi) == ["app", "lib"]
+    assert not planner.stats
+
+
+# -- source distributions ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        (SdistPolicy.NEVER, ["both-1.0-py3-none-any.whl"]),
+        (
+            SdistPolicy.FALLBACK,
+            [
+                "both-1.0-py3-none-any.whl",
+                "only-1.0.tar.gz",
+                "maker-1.0-py3-none-any.whl",
+            ],
+        ),
+        (
+            SdistPolicy.ALWAYS,
+            [
+                "both-1.0-py3-none-any.whl",
+                "both-1.0.tar.gz",
+                "maker-1.0-py3-none-any.whl",
+                "only-1.0.tar.gz",
+            ],
+        ),
+    ],
+)
+async def test_sdists_are_planned_as_the_tier_wants_them(
+    pypi: FakePyPI, planner: Planner, policy: SdistPolicy, expected: list[str]
+) -> None:
+    pypi.add_wheel("both", "1.0")
+    pypi.add_sdist("both", "1.0", source("both", "1.0", build=["maker"]))
+    pypi.add_sdist("only", "1.0", source("only", "1.0", build=["maker"]))
+    pypi.add_wheel("maker", "1.0")
+    pypi.add_sdist("maker", "1.0", source("maker", "1.0", build=[]))
+    assert await files(planner, make_tier("both", "only", sdist=policy)) == expected
+
+
+async def test_without_sdists_a_package_that_has_no_wheel_cannot_be_installed(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    pypi.add_sdist("only", "1.0", source("only", "1.0"))
+    assert await files(planner, make_tier("only", sdist=SdistPolicy.NEVER)) == []
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    assert f"{NOT_INSTALLABLE}: only on py3.12/{LINUX}" in caplog.messages
+
+
+async def test_with_sdists_always_wanted_those_of_dependencies_are_planned_too(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["lib", "pure"])
+    app_source = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker"]))
+    lib = pypi.add_wheel("lib", "1.0")
+    lib_source = pypi.add_sdist("lib", "1.0", source("lib", "1.0", build=["tools"]))
+    wheel_only = pypi.add_wheel("pure", "1.0")
+    maker = pypi.add_wheel("maker", "1.0")
+    tools = pypi.add_wheel("tools", "1.0")
+    assert await files(planner, make_tier("app", sdist=SdistPolicy.ALWAYS)) == [
+        app.filename,
+        lib.filename,
+        wheel_only.filename,
+        app_source.filename,
+        lib_source.filename,
+        maker.filename,
+        tools.filename,
+    ]
+
+
+async def test_what_building_an_sdist_needs_is_read_from_its_pyproject_toml(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    build = ["flit_core>=3,<4", "helper"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    flit = pypi.add_wheel("flit_core", "3.9")
+    pypi.add_wheel("flit_core", "4.0")
+    helper = pypi.add_wheel("helper", "1.0", requires=["part"])
+    part = pypi.add_wheel("part", "1.0")
+    pypi.add_wheel("setuptools", "75.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        flit.filename,
+        helper.filename,
+        part.filename,
+    ]
+    assert not planner.stats
+
+
+@pytest.mark.parametrize(
+    ("offered", "expected"),
+    [
+        (["75.0", "40.8.0"], ["app-1.0.tar.gz", "setuptools-75.0-py3-none-any.whl"]),
+        (["40.7.0"], ["app-1.0.tar.gz"]),
+    ],
+)
+async def test_an_sdist_that_does_not_say_what_building_it_needs_gets_setuptools(
+    pypi: FakePyPI, planner: Planner, offered: list[str], expected: list[str]
+) -> None:
+    pypi.add_sdist("app", "1.0", source("app", "1.0"))
+    for version in offered:
+        pypi.add_wheel("setuptools", version)
+    assert await files(planner, make_tier("app")) == expected
+
+
+async def test_an_sdist_that_cannot_be_read_is_taken_to_need_setuptools(
+    pypi: FakePyPI, planners: Planners
+) -> None:
+    pypi.sidecars = True
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["flit_core"]))
+    setuptools = pypi.add_wheel("setuptools", "75.0")
+    pypi.add_wheel("flit_core", "3.9")
+    planner = planners(pypi=False)
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        setuptools.filename,
+    ]
+    assert planner.stats == {UNREADABLE: 1}
+
+
+async def test_a_build_requirement_that_is_an_sdist_is_built_first(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["builder"]))
+    builder = pypi.add_sdist(
+        "builder", "1.0", source("builder", "1.0", requires=["part"], build=["core"])
+    )
+    part = pypi.add_wheel("part", "1.0")
+    core = pypi.add_wheel("core", "1.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        builder.filename,
+        part.filename,
+        core.filename,
+    ]
+
+
+async def test_sdists_that_need_each_other_to_be_built_are_each_planned_once(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    chicken = pypi.add_sdist("chicken", "1.0", source("chicken", "1.0", build=["egg"]))
+    egg = pypi.add_sdist("egg", "1.0", source("egg", "1.0", build=["chicken"]))
+    assert await files(planner, make_tier("chicken")) == [
+        chicken.filename,
+        egg.filename,
+    ]
+    assert await files(planner, make_tier("egg")) == [egg.filename, chicken.filename]
+
+
+async def test_an_sdist_that_builds_itself_is_planned_once(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    own = pypi.add_sdist("own", "1.0", source("own", "1.0", build=["own"]))
+    assert await files(planner, make_tier("own")) == [own.filename]
+
+
+@pytest.mark.parametrize("build", [[], ["setuptools"], ['wheel; python_version < "3"']])
+async def test_an_sdist_may_need_nothing_that_is_planned_to_be_built(
+    pypi: FakePyPI, planners: Planners, build: list[str]
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    pypi.add_wheel("setuptools", "75.0")
+    pypi.add_wheel("wheel", "0.45")
+    planner = planners(exclude=["setuptools"])
+    assert await files(planner, make_tier("app")) == [app.filename]
+    assert pages_asked(pypi) == ["app"]
+
+
+# -- what an item says ---------------------------------------------------------
+
+
+async def test_an_item_says_where_artifactory_serves_the_file(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    hosted = pypi.add_wheel("Demo_App", "1.0")
+    [item] = await plan(planner, make_tier("demo.app", name="first"))
+    assert item == Item(
+        key=hosted.key,
+        url=hosted.artifactory_url,
+        project="demo-app",
+        version="1.0",
+        filename="Demo_App-1.0-py3-none-any.whl",
+        size=0,
+        sha256=hosted.sha256,
+        tier="first",
+        metadata_url="",
+    )
+
+
+async def test_an_item_gives_the_size_where_the_index_tells_it(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.json_index = True
+    hosted = pypi.add_wheel("demo", "1.0", payload=1000)
+    [item] = await plan(planner, make_tier("demo"))
+    assert item.size == len(hosted.content) > 1000
+    assert item.url == hosted.artifactory_url
+
+
+async def test_an_item_names_the_metadata_file_where_artifactory_offers_one(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.sidecars = True
+    wheel = pypi.add_wheel("demo", "1.0")
+    sdist = pypi.add_sdist("demo", "1.0", source("demo", "1.0", build=[]))
+    planned = await plan(planner, make_tier("demo", sdist=SdistPolicy.ALWAYS))
+    assert [(item.filename, item.metadata_url) for item in planned] == [
+        (wheel.filename, f"{wheel.artifactory_url}.metadata"),
+        (sdist.filename, ""),
+    ]
+
+
+async def test_a_file_that_only_pypi_lists_is_still_fetched_through_artifactory(
+    pypi: FakePyPI, planner: Planner, art: Artifactory
+) -> None:
+    pypi.sidecars = True
+    hosted = pypi.add_wheel("demo", "1.0")
+    pypi.index_status["demo"] = 500
+    [item] = await plan(planner, make_tier("demo"))
+    assert item == Item(
+        key=hosted.key,
+        url=art.file_url(hosted.key),
+        project="demo",
+        version="1.0",
+        filename=hosted.filename,
+        size=len(hosted.content),
+        sha256=hosted.sha256,
+        tier="base",
+        # PyPI's page offers one, which says nothing about Artifactory.
+        metadata_url="",
+    )
+    assert item.url.startswith(f"{URL}/")
+    assert planner.stats == {INDEX_FROM_PYPI: 1}
+
+
+# -- what goes differently from the plain case ---------------------------------
+
+
+async def test_a_package_without_any_file_for_a_target_is_counted(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    for_windows = pypi.add_wheel("fast", "1.0", tag="cp312-cp312-win_amd64")
+    tier = make_tier("fast", platforms=(LINUX, WINDOWS), sdist=SdistPolicy.NEVER)
+    assert await files(planner, tier) == [for_windows.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    assert f"{NOT_INSTALLABLE}: fast on py3.12/{LINUX}" in caplog.messages
+
+
+async def test_a_package_that_artifactory_does_not_have_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0")
+    assert await files(planner, make_tier("ghost", "app")) == [app.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_a_package_is_planned_even_if_what_it_depends_on_cannot_be_had(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["ghost", "lib"])
+    lib = pypi.add_wheel("lib", "1.0")
+    assert await files(planner, make_tier("app")) == [app.filename, lib.filename]
+    # pip would not install it at all.
+    assert planner.stats == {NO_SOLUTION: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_requirements_that_do_not_fit_together_get_the_newest_of_each(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["lib>=2"])
+    tool = pypi.add_wheel("tool", "1.0", requires=["lib<2"])
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    tier = make_tier(files={"requirements.txt": ["app", "tool"]})
+    assert await files(planner, tier) == [
+        app.filename,
+        tool.filename,
+        new_lib.filename,
+        old_lib.filename,
+    ]
+    assert planner.stats == {NO_SOLUTION: 1}
+    assert f"{NO_SOLUTION}: requirements.txt on py3.12/{LINUX}" in caplog.messages
+
+
+async def test_requirements_that_do_not_fit_together_are_counted_once_per_target(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.add_wheel("app", "1.0", requires=["lib>=2"])
+    pypi.add_wheel(
+        "tool", "1.0", requires=["lib<2", 'backport; python_full_version < "3.12.5"']
+    )
+    pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("lib", "2.0")
+    pypi.add_wheel("backport", "1.0")
+    tier = make_tier(
+        files={"requirements.txt": ["app", "tool"]}, platforms=(LINUX, WINDOWS)
+    )
+    planned = await plan(planner, tier)
+    assert [item.project for item in planned] == [
+        "app",
+        "tool",
+        "lib",
+        "lib",
+        "backport",
+    ]
+    assert planner.stats == {NO_SOLUTION: 2}
+
+
+async def test_the_planner_counts_what_the_catalog_and_the_reader_count(
+    pypi: FakePyPI, planners: Planners
+) -> None:
+    pypi.add_wheel("closed", "1.0", requires=["lib"])
+    planner = planners(pypi=False)
+    planned = await plan(planner, make_tier("closed", "ghost"))
+    assert [item.project for item in planned] == ["closed"]
+    assert planner.stats == {
+        UNREADABLE: 1,
+        INDEX_UNAVAILABLE: 1,
+        NOT_INSTALLABLE: 1,
+    }
+
+
+# -- where a planner reads from ------------------------------------------------
+
+
+async def test_a_planner_reads_nothing_from_pypi_and_no_file_unless_told_to(
+    pypi: FakePyPI, art: Artifactory, state: State, tmp_path: Path
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["lib"])
+    pypi.add_wheel("lib", "1.0")
+    planner = Planner(make_config(tmp_path), art, state)
+    try:
+        assert await files(planner, make_tier("app")) == [app.filename]
+    finally:
+        await planner.aclose()
+    assert planner.stats == {UNREADABLE: 1}
+    assert [request.url for request in pypi.requests] == [
+        f"{PAGES}app/",
+        f"{app.artifactory_url}.metadata",
+    ]
+
+
+async def test_a_planner_that_may_read_files_does_so_through_artifactory(
+    pypi: FakePyPI, planners: Planners
+) -> None:
+    app = pypi.add_wheel("app", "1.0", requires=["lib"])
+    lib = pypi.add_wheel("lib", "1.0")
+    planner = planners(pypi=False, read_files=True)
+    assert await files(planner, make_tier("app")) == [app.filename, lib.filename]
+    assert planner.stats == {READ_THROUGH_ARTIFACTORY: 2}
+    assert {request.url.host for request in pypi.requests}.isdisjoint(
+        {PYPI_HOST, FILES_HOST}
+    )
+
+
+# -- an Artifactory that will not do -------------------------------------------
+
+
+async def test_an_artifactory_that_serves_no_page_at_all_ends_the_plan(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.index_status["*"] = 404
+    with pytest.raises(ArtifactoryError, match="does not serve its index"):
+        await plan(planner, make_tier(*"abcdefgh"))
+
+
+async def test_rejected_credentials_end_the_plan(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    for name in ("app", "lib"):
+        pypi.add_wheel(name, "1.0")
+    pypi.index_status["lib"] = 401
+    with pytest.raises(ArtifactoryError, match="rejected the credentials"):
+        await plan(planner, make_tier("app", "lib"))
+
+
+# -- working ahead -------------------------------------------------------------
+
+
+async def test_twice_as_many_installs_as_there_may_be_requests_are_worked_on_at_once(
+    pypi: FakePyPI, stuck: Stuck, planners: Planners
+) -> None:
+    pypi.sidecars = True
+    hosted = {name: pypi.add_wheel(name, "1.0") for name in ("slow", *"abcdefgh")}
+    stuck.projects.add("slow")
+    planner = planners(pypi=False, lookups=2)
+    planning = asyncio.ensure_future(plan(planner, make_tier(*hosted)))
+    # The last request of the three installs after the one that is waited for.
+    await stuck.answered(f"{hosted['c'].filename}.metadata")
+    planning.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await planning
+    assert sorted(pages_asked(pypi)) == ["a", "b", "c"]
+
+
+# -- stopping ------------------------------------------------------------------
+
+
+async def test_a_plan_that_is_not_read_to_its_end_leaves_nothing_running(
+    pypi: FakePyPI, stuck: Stuck, planner: Planner
+) -> None:
+    quick = pypi.add_wheel("quick", "1.0")
+    pypi.add_wheel("slow", "1.0")
+    stuck.projects.add("slow")
+    before = asyncio.all_tasks()
+    read: list[str] = []
+    async with contextlib.aclosing(planner.plan(make_tier("quick", "slow"))) as items:
+        async for item in items:
+            read.append(item.filename)
+            break
+    assert read == [quick.filename]
+    # At most the page that Artifactory never sent is still waited for.
+    assert len(asyncio.all_tasks() - before) <= 1
+    await planner.aclose()
+    assert asyncio.all_tasks() == before
+
+
+async def test_a_plan_that_fails_leaves_nothing_running(
+    pypi: FakePyPI, stuck: Stuck, planner: Planner
+) -> None:
+    pypi.add_wheel("slow", "1.0")
+    pypi.index_status["denied"] = 401
+    stuck.projects.add("slow")
+    before = asyncio.all_tasks()
+    with pytest.raises(ArtifactoryError):
+        await plan(planner, make_tier("denied", "slow"))
+    assert len(asyncio.all_tasks() - before) <= 1
+    await planner.aclose()
+    assert asyncio.all_tasks() == before
