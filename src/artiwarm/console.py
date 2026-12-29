@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
+"""Terminal output: rich consoles, logging and number formatting."""
+
+import logging
+from typing import Final
+
+from rich.console import Console
+from rich.logging import RichHandler
+
+KIB: Final = 1024
+UNITS: Final = ("KiB", "MiB", "GiB", "TiB")
+
+out: Final = Console()
+err: Final = Console(stderr=True)
+
+
+def setup_logging(*, verbose: bool) -> None:
+    """Send log records to the terminal through rich.
+
+    Args:
+        verbose: Show debug records too, which means every file.
+    """
+    handler = RichHandler(console=err, show_path=False, rich_tracebacks=True)
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(message)s",
+        datefmt="[%X]",
+        handlers=[handler],
+        force=True,
+    )
+    # These log every request at INFO and every connection step at DEBUG.
+    for noisy in ("httpx", "httpcore", "aiosqlite", "filelock", "asyncio"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def human(size: float) -> str:
+    """Format a number of bytes with a binary unit, such as ``1.5 GiB``."""
+    if size < KIB:
+        return f"{size:.0f} B"
+    for unit in UNITS[:-1]:
+        size /= KIB
+        if size < KIB:
+            return f"{size:.1f} {unit}"
+    return f"{size / KIB:.1f} {UNITS[-1]}"

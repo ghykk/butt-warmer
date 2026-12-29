@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 
 [[package]]
@@ -50,6 +50,7 @@ dependencies = [
     { name = "aiosqlite" },
     { name = "filelock" },
     { name = "httpx" },
+    { name = "mousebender" },
     { name = "packaging" },
     { name = "pydantic" },
     { name = "resolvelib" },
@@ -69,6 +70,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "filelock", specifier = ">=4.7.0" },
     { name = "httpx", specifier = ">=0.29.0" },
+    { name = "mousebender", specifier = ">=2025.1" },
     { name = "packaging", specifier = ">=26.4" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "resolvelib", specifier = ">=1.2.1" },
@@ -184,6 +186,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec958cb99bd3efefba235e65cdeb9c84d24a8293ba1d90/mdurl-0.1.2.tar.gz", hash = "sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba", size = 8729, upload-time = "2022-08-14T12:40:10.846Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", hash = "sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8", size = 9979, upload-time = "2022-08-14T12:40:09.779Z" },
+]
+
+[[package]]
+name = "mousebender"
+version = "2025.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "packaging" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ff/65/f329f44a80be8a05014dd822350b54b183285172780a5c4fe0ff1b9dc3ed/mousebender-2025.1.tar.gz", hash = "sha256:a3b22eed69b86feb03c8359e168ad9663476598667dcc809b7e0dac10eb1976e", size = 4858715, upload-time = "2025-08-22T19:07:19.984Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9d/c6/90ee231df162dc477e9a0a6993b6851b1ae65ab5a0b16d4744e90f2e4dee/mousebender-2025.1-py3-none-any.whl", hash = "sha256:9711636ec912dba7597ba11281b9c1bd3757cda623d41756fe625d1d0ced52a2", size = 8011, upload-time = "2025-08-22T19:07:18.417Z" },
 ]
 
 [[package]]
