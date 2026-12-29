@@ -8,6 +8,7 @@ import gzip
 import io
 import lzma
 import tarfile
+import tracemalloc
 import zipfile
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
@@ -19,10 +20,12 @@ from typing_extensions import override
 
 from artiwarm.archive import (
     KIB,
+    MIB,
     PART_LIMIT,
     WHOLE_FILE_LIMIT,
     ZIP_TAIL,
     TarMembers,
+    _Downloaded,
     _NotDownloadedError,
     _SparseFile,
     read_tar_members,
@@ -62,9 +65,12 @@ TAIL: Final = f"bytes=-{ZIP_TAIL}"
 NEEDED_VERSION: Final = 6
 FLAGS: Final = 8
 METHOD: Final = 10
+UNPACKED_SIZE: Final = 24
 NAME: Final = 46
 # How long the header is that stands before the name and the data of a member.
 MEMBER_HEADER: Final = 30
+# The number of the method zstd in a zip file. Python knows it from 3.14 on.
+ZSTD: Final = 93
 
 # How a tar file is compressed as a whole. bz2 packs blocks of 100 kB here, so
 # that half of a file of some size holds whole blocks.
@@ -168,6 +174,20 @@ def unreachable(request: httpx.Request) -> httpx.Response:
 
 def demo_wheel(payload: int = 0, *, metadata_first: bool = False) -> bytes:
     return wheel("demo", "1.0", CORE, payload=payload, metadata_first=metadata_first)
+
+
+def wheel_packed(packing: int) -> bytes:
+    """Build a wheel whose members are all packed in one way."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", packing) as archive:
+        archive.writestr(METADATA, CORE)
+        archive.writestr(MODULE, b"")
+    return buffer.getvalue()
+
+
+def entry_at(content: bytes | bytearray, name: str) -> int:
+    """Return where the directory of a zip file has its entry for a member."""
+    return content.rindex(name.encode()) - NAME
 
 
 def starts(content: bytes) -> dict[str, int]:
@@ -602,6 +622,16 @@ async def test_a_member_is_asked_for_when_it_is_no_longer_than_a_part_may_be(
     assert (found, len(server.requests)) == found_with_requests
 
 
+@pytest.mark.parametrize(
+    "packing", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED], ids=["stored", "deflated"]
+)
+async def test_a_member_is_read_whether_it_is_stored_or_deflated(
+    server: Server, http: Http, packing: int
+) -> None:
+    server.content = wheel_packed(packing)
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) == {METADATA: CORE}
+
+
 @pytest.mark.parametrize(("room", "left_out"), [(0, False), (-1, True)])
 async def test_a_member_that_unpacks_to_more_than_a_part_may_hold_is_left_out(
     server: Server,
@@ -655,29 +685,66 @@ async def test_a_zip_file_with_an_entry_that_python_does_not_read_cannot_be_read
     server: Server, http: Http, damage: Mapping[int, bytes]
 ) -> None:
     content = bytearray(demo_wheel())
-    entry_at = content.rindex(METADATA.encode()) - NAME
+    start = entry_at(content, METADATA)
     for field_at, value in damage.items():
-        content[entry_at + field_at : entry_at + field_at + len(value)] = value
+        content[start + field_at : start + field_at + len(value)] = value
     server.content = bytes(content)
     assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
 
 
 @pytest.mark.parametrize(
-    "packing", [zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2], ids=["deflate", "bz2"]
+    ("packing", "packed_from"),
+    [(zipfile.ZIP_STORED, 0), (zipfile.ZIP_DEFLATED, 0), (zipfile.ZIP_LZMA, 9)],
+    ids=["stored", "deflated", "LZMA"],
 )
 async def test_a_zip_file_with_damaged_data_in_a_wanted_member_cannot_be_read(
-    server: Server, http: Http, packing: int
+    server: Server, http: Http, packing: int, packed_from: int
 ) -> None:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", packing) as archive:
-        archive.writestr(METADATA, CORE)
-        archive.writestr(MODULE, b"")
-    content = bytearray(buffer.getvalue())
-    data_at = MEMBER_HEADER + len(METADATA)
+    content = bytearray(wheel_packed(packing))
+    # LZMA first says in nine bytes how it packed what follows.
+    data_at = MEMBER_HEADER + len(METADATA) + packed_from
     content[data_at : data_at + 4] = b"\xff\xff\xff\xff"
     server.content = bytes(content)
     assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
     assert await read_zip_members(http, WHEEL_URL, lambda _: False) == {}
+
+
+@pytest.mark.parametrize(
+    ("packing", "method"),
+    [
+        (zipfile.ZIP_BZIP2, zipfile.ZIP_BZIP2),
+        (zipfile.ZIP_LZMA, zipfile.ZIP_LZMA),
+        (zipfile.ZIP_DEFLATED, ZSTD),
+    ],
+    ids=["bz2", "LZMA", "zstd"],
+)
+async def test_a_wanted_member_that_is_neither_stored_nor_deflated_is_not_unpacked(
+    server: Server, http: Http, packing: int, method: int
+) -> None:
+    content = bytearray(wheel_packed(packing))
+    # Not every Python packs with zstd, so for it the directory only says so.
+    content[entry_at(content, METADATA) + METHOD] = method
+    server.content = bytes(content)
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
+    assert await read_zip_members(http, WHEEL_URL, lambda _: False) == {}
+
+
+async def test_a_member_that_holds_more_than_it_states_is_not_unpacked_in_full(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", LONG)
+    content = bytearray(wheel("demo", "1.0", bytes(16 * MIB)))
+    size_at = entry_at(content, METADATA) + UNPACKED_SIZE
+    content[size_at : size_at + 4] = (100).to_bytes(4, "little")
+    server.content = bytes(content)
+    tracemalloc.start()
+    try:
+        found = await read_zip_members(http, WHEEL_URL, is_metadata)
+        _, most_in_use = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert found is None
+    assert most_in_use < MIB
 
 
 @pytest.mark.parametrize("length", [20, 65_535])
@@ -838,6 +905,43 @@ async def test_of_a_tar_file_compressed_in_two_runs_the_first_is_read(
     assert found == whole({PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT})
 
 
+async def test_a_header_with_a_number_that_is_none_ends_the_reading_of_a_tar_file(
+    server: Server, http: Http
+) -> None:
+    odd = entry(PYPROJECT_NAME)
+    odd.pax_headers = {"GNU.sparse.map": "a,b"}
+    server.content = packed(
+        (entry(PKG_INFO), CORE),
+        (odd, PYPROJECT),
+        (entry(SETUP_CFG), b"[metadata]\n"),
+        layout=tarfile.PAX_FORMAT,
+    )
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    assert found == whole({PKG_INFO: CORE})
+
+
+def test_what_was_downloaded_says_only_once_that_it_has_ended() -> None:
+    file = _Downloaded(b"0123456789")
+    assert file.read(4) == b"0123"
+    assert file.read(100) == b"456789"
+    assert file.read(1) == b""
+    with pytest.raises(EOFError):
+        file.read(1)
+
+
+@pytest.mark.parametrize("how", ["tar", "gz"])
+async def test_a_member_said_to_be_larger_than_all_that_came_ends_the_reading(
+    server: Server, http: Http, how: str
+) -> None:
+    first = packed((entry(PKG_INFO), CORE), how="tar")[: 2 * tarfile.BLOCKSIZE]
+    # More than any Python gets through that goes looking for every byte of it.
+    huge = entry("demo-1.0/src/demo/data.bin")
+    huge.size = 2**60
+    server.content = PACKED_AS[how](first + huge.tobuf(tarfile.GNU_FORMAT))
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    assert found == whole({PKG_INFO: CORE})
+
+
 async def test_an_sdist_that_the_server_calls_encoded_is_read_as_it_is_stored(
     server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -948,8 +1052,11 @@ async def test_the_download_of_an_sdist_is_cut_off_at_the_limit_for_a_whole_file
     monkeypatch.setattr("artiwarm.archive._TAR_FIRST_LOOK", KIB)
     # Not a length at which the sdist would be looked into anyway.
     monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 8 * KIB)
-    body = Pieces(large_sdist())
-    server.first.append(httpx.Response(200, stream=body))
+    content = large_sdist()
+    body = Pieces(content)
+    # The server says how long the file is, which is longer than the limit.
+    headers = {"Content-Length": str(len(content))}
+    server.first.append(httpx.Response(200, headers=headers, stream=body))
     looks: list[int] = []
 
     def look(_: Mapping[str, bytes]) -> bool:
@@ -962,6 +1069,47 @@ async def test_the_download_of_an_sdist_is_cut_off_at_the_limit_for_a_whole_file
     )
     assert body.sent == 8 * KIB
     assert looks == [KIB, 4 * KIB, 8 * KIB]
+
+
+async def test_an_sdist_cut_off_before_anything_wanted_holds_nothing_so_far(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 8 * KIB)
+    server.first.append(httpx.Response(200, stream=Pieces(large_sdist())))
+    found = await read_tar_members(
+        http, SDIST_URL, lambda name: name == SETUP_CFG, never
+    )
+    assert found == TarMembers({}, cut_off=True)
+
+
+@pytest.mark.parametrize("room", [0, -1], ids=["at the limit", "in the last piece"])
+async def test_an_sdist_known_to_end_where_the_limit_is_reached_is_not_cut_off(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch, room: int
+) -> None:
+    content = large_sdist()
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", len(content) + room)
+    body = Pieces(content)
+    headers = {"Content-Length": str(len(content))}
+    server.first.append(httpx.Response(200, headers=headers, stream=body))
+    found = await read_tar_members(http, SDIST_URL, describes, never)
+    assert found == whole(
+        {PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT, SETUP_CFG: b"[metadata]\n"}
+    )
+    assert body.sent == len(content)
+
+
+async def test_an_sdist_of_a_length_nobody_told_is_cut_off_where_the_limit_is_reached(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = large_sdist()
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", len(content))
+    server.first.append(httpx.Response(200, stream=Pieces(content)))
+    found = await read_tar_members(http, SDIST_URL, describes, never)
+    # It ends there, but only reading on would tell, and that is not done.
+    assert found == TarMembers(
+        {PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT, SETUP_CFG: b"[metadata]\n"},
+        cut_off=True,
+    )
 
 
 async def test_an_sdist_with_enough_in_it_at_the_limit_is_not_cut_off(

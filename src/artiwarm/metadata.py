@@ -53,13 +53,11 @@ _PYPROJECT: Final = "pyproject.toml"
 _REQUIRES_TXT: Final = "requires.txt"
 # The egg-info folder of an sdist is at its top, or one folder below as in src.
 _EGG_INFO_DEPTH: Final = 2
+_EGG_INFO: Final = ".egg-info"
 # Stop asking Artifactory for unadvertised .metadata files after this many
 # misses without a hit, and stop asking PyPI after this many failures in a row.
 _BLIND_TRIES: Final = 3
 _PYPI_FAILURES: Final = 3
-# What a request raises when its server gives no answer: the transport failed,
-# or httpx does not take the URL, which is not an HTTPError.
-_NO_ANSWER: Final = (httpx.HTTPError, httpx.InvalidURL)
 
 _Read = TypeVar("_Read")
 
@@ -323,17 +321,23 @@ def _is_sdist_member(name: str) -> bool:
     """Whether a member of an sdist says what the sdist depends on.
 
     PKG-INFO and pyproject.toml do at the top of the sdist only, and
-    requires.txt does in an egg-info folder there or one folder below. A
-    deeper one belongs to a bundled project or to test data.
+    requires.txt does in the egg-info folder of the project, there or one
+    folder below. setuptools names that folder after the project, and the top
+    folder of the sdist after the project and its version. A deeper egg-info
+    folder or one with another name belongs to a bundled project or to test
+    data.
     """
-    _, _, path = name.removeprefix("./").partition("/")
+    top, _, path = name.removeprefix("./").partition("/")
     *folders, filename = path.split("/")
     if not folders:
         return filename in {_PKG_INFO, _PYPROJECT}
+    own = canonicalize_name(top.rpartition("-")[0])
+    folder = folders[-1]
     return (
         filename == _REQUIRES_TXT
         and len(folders) <= _EGG_INFO_DEPTH
-        and folders[-1].endswith(".egg-info")
+        and folder.endswith(_EGG_INFO)
+        and canonicalize_name(folder.removesuffix(_EGG_INFO)) == own
     )
 
 
@@ -431,7 +435,9 @@ class MetadataReader:
             response = await self._art.http.request(
                 "GET", f"{file.url}.metadata", retries=1
             )
-        except _NO_ANSWER:
+        except (httpx.HTTPError, httpx.InvalidURL):
+            # The transport failed, or httpx does not take the address, which
+            # is not an HTTPError.
             return None
         core = _metadata_file(response, file)
         if blind:
@@ -446,7 +452,10 @@ class MetadataReader:
             response = await pypi.request(
                 "GET", f"{self._pypi_url(file)}.metadata", retries=1
             )
-        except _NO_ANSWER:
+        except httpx.InvalidURL:
+            # PyPI was not asked, so this says nothing about reaching it.
+            return None
+        except httpx.HTTPError:
             self._failed(pypi)
             return None
         self._answered(pypi)
@@ -568,7 +577,10 @@ class MetadataReader:
         for source in self._file_sources(file):
             try:
                 found = await read(source)
-            except _NO_ANSWER:
+            except httpx.InvalidURL:
+                # The server was not asked, so this says nothing about it.
+                continue
+            except httpx.HTTPError:
                 self._failed(source.http)
                 continue
             self._answered(source.http)

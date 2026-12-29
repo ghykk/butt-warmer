@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from typing import Final, Self
 
 import httpx
+from typing_extensions import override
 
 from artiwarm.http import Http
 
@@ -42,13 +43,20 @@ _TAR_LOOK_GROWTH: Final = 4
 _CONTENT_RANGE: Final = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 _UNSATISFIED_RANGE: Final = re.compile(r"bytes \*/(\d+)")
 _IDENTITY: Final = {"Accept-Encoding": "identity"}
-# What zipfile raises for a file it cannot read. Damaged data is a zlib.error,
-# or an OSError in a member packed with bz2. A member that claims more data
-# than the file has was an EOFError before zipfile looked for members that
-# overlap. A compression or a format version that Python does not know is a
-# NotImplementedError, which is a RuntimeError like the one for an encrypted
-# member. A name that is not in the encoding its flag states is a
-# UnicodeDecodeError, which is a ValueError.
+# How a member of a zip file must be packed to be unpacked here. PyPI takes no
+# file with a member packed in another way. Only of these does zipfile unpack
+# no more at a time than it is asked for, and what it raises for damage in
+# another one may be an error of a module that a Python need not have (lzma,
+# zstd).
+_PACKINGS: Final = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+# What zipfile raises for a file it cannot read. Damaged data is a zlib.error.
+# A member that claims more data than the file has was an EOFError before
+# zipfile looked for members that overlap. A format version that Python does
+# not know is a NotImplementedError, which is a RuntimeError like the one for
+# an encrypted member. A name that is not in the encoding its flag states is a
+# UnicodeDecodeError, which is a ValueError. An OSError was damage in a member
+# packed with bz2. No such member is unpacked now, so nothing is known to
+# raise it any more.
 _UNREADABLE_ZIP: Final = (
     zipfile.BadZipFile,
     zlib.error,
@@ -58,9 +66,19 @@ _UNREADABLE_ZIP: Final = (
     OSError,
 )
 # tarfile makes a TarError of most failures, but not of all: a stream that ends
-# inside its gzip header is a TypeError, and data after the end of a bz2 or xz
-# stream is an EOFError.
-_UNREADABLE_TAR: Final = (tarfile.TarError, EOFError, OSError, TypeError, zlib.error)
+# inside its gzip header is a TypeError, data after the end of a bz2 or xz
+# stream is an EOFError, as is reading on beyond what was downloaded (see
+# _Downloaded), and a number in a PAX header that is none is a ValueError. Of
+# the zlib.error and the OSError that damaged data is to zlib and bz2 it makes
+# a TarError itself, so neither is known to get here.
+_UNREADABLE_TAR: Final = (
+    tarfile.TarError,
+    EOFError,
+    OSError,
+    TypeError,
+    ValueError,
+    zlib.error,
+)
 
 Select = Callable[[str], bool]
 
@@ -72,8 +90,10 @@ class TarMembers:
     Attributes:
         found: The content of each selected member that was found, by name.
         cut_off: Whether the download was stopped at ``WHOLE_FILE_LIMIT``
-            before enough was found. What is missing may then still be in
-            the file.
+            before enough was found and before the end of the file. What is
+            missing may then still be in the file. A file that ends just
+            where the download stopped counts as cut off too, unless its
+            server had said how long it is.
     """
 
     found: Mapping[str, bytes]
@@ -142,6 +162,33 @@ class _SparseFile:
                 self._position = end
                 return data[start - first : end - first]
         raise _NotDownloadedError(start, end)
+
+
+class _Downloaded(io.BytesIO):
+    """What was downloaded of a file, which says only once that it has ended.
+
+    tarfile skips a member by reading as many blocks as its header claims,
+    and not every version of it stops when no more come. A header that claims
+    2**60 bytes would keep such a version busy for years.
+    """
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self._ended = False
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        """Read up to this many bytes.
+
+        Raises:
+            EOFError: None are left, as an earlier read has shown already.
+        """
+        data = super().read(size)
+        if not data:
+            if self._ended:
+                raise EOFError
+            self._ended = True
+        return data
 
 
 class _Remote:
@@ -232,7 +279,8 @@ async def read_zip_members(
         The content of each selected member by name, or None when the file
         cannot be read this way: the server neither honours Range nor offers
         a file small enough to take whole, the members take more requests
-        than are made for one file, or it is not a zip file that Python reads.
+        than are made for one file, it is not a zip file that Python reads,
+        or a selected member is neither stored nor deflated.
 
     Raises:
         httpx.HTTPError: The transport failed.
@@ -281,13 +329,24 @@ async def _fill(remote: _Remote, sparse: _SparseFile, gap: _NotDownloadedError) 
 
 
 def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
-    """Extract from what is downloaded, or raise the first gap that is in the way."""
+    """Extract from what is downloaded.
+
+    Raises:
+        _NotDownloadedError: The first gap that is in the way.
+        NotImplementedError: A wanted member is neither stored nor deflated.
+            zipfile says the same of a member that it cannot unpack, and
+            what else it raises for a file that it cannot read is in
+            ``_UNREADABLE_ZIP``.
+    """
     with zipfile.ZipFile(sparse) as archive:
         infos = sorted(archive.infolist(), key=lambda info: info.header_offset)
         found: dict[str, bytes] = {}
         for position, info in enumerate(infos):
             if not select(info.filename) or info.file_size > PART_LIMIT:
                 continue
+            if info.compress_type not in _PACKINGS:
+                msg = f"{info.filename} is neither stored nor deflated"
+                raise NotImplementedError(msg)
             # A member lasts until the next one starts, or until the directory.
             end = (
                 infos[position + 1].header_offset
@@ -296,7 +355,11 @@ def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
             )
             if not sparse.has(info.header_offset, end):
                 raise _NotDownloadedError(info.header_offset, end)
-            found[info.filename] = archive.read(info)
+            with archive.open(info) as content:
+                # That is all of it, as it states no more. Read this way, a
+                # member that holds more than it states is not unpacked any
+                # further than that either.
+                found[info.filename] = content.read(PART_LIMIT)
         return found
 
 
@@ -347,9 +410,17 @@ async def read_tar_members(
             if members is not None and enough(members.found):
                 return members
             if len(data) >= WHOLE_FILE_LIMIT:
-                return None if members is None else replace(members, cut_off=True)
+                if members is None:
+                    return None
+                return replace(members, cut_off=not _is_whole(response, len(data)))
             look_at = min(look_at * _TAR_LOOK_GROWTH, WHOLE_FILE_LIMIT)
     return await asyncio.to_thread(_tar_members, bytes(data), select)
+
+
+def _is_whole(response: httpx.Response, received: int) -> bool:
+    """Whether as much of a body has come as its server said there would be."""
+    announced = response.headers.get("Content-Length", "")
+    return announced.isdecimal() and received >= int(announced)
 
 
 def _tar_members(data: bytes, select: Select) -> TarMembers | None:
@@ -362,7 +433,7 @@ def _tar_members(data: bytes, select: Select) -> TarMembers | None:
     found: dict[str, bytes] = {}
     is_tar = False
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r|*") as archive:
+        with tarfile.open(fileobj=_Downloaded(data), mode="r|*") as archive:
             for member in archive:
                 is_tar = True
                 wanted = (
