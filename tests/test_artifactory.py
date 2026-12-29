@@ -274,3 +274,33 @@ async def test_no_patience_means_one_look(
     # One request for each place the file could be in.
     assert len(fake.requests) == 3
     assert clock.waits == []
+
+
+async def test_a_metadata_file_is_downloaded_whole(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    file = fake.add(WHEEL, requires=("idna>=3",))
+    attempt = await art.fetch_metadata(file.url + ".metadata")
+    assert attempt == Attempt(200, received=len(file.metadata))
+    [request] = fake.requests
+    assert request.method == "GET"
+    assert "Range" not in request.headers
+
+
+async def test_a_metadata_file_that_is_not_served_is_an_answer_too(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    file = fake.add(WHEEL)
+    fake.metadata_status = 404
+    attempt = await art.fetch_metadata(file.url + ".metadata")
+    assert attempt == Attempt(404)
+    assert not attempt.ok
+
+
+async def test_a_lost_connection_while_fetching_metadata_is_an_answer_too(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    file = fake.add(WHEEL)
+    fake.down = True
+    attempt = await art.fetch_metadata(file.url + ".metadata")
+    assert attempt == Attempt(error="ConnectError")

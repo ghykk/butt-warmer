@@ -76,6 +76,14 @@ Where nothing but `stream` works, the files travel to the machine running
 `artiwarm` and are thrown away there. That costs bandwidth between the two, so run
 the tool close to the server.
 
+An index can offer a wheel's metadata as a small file of its own beside the wheel
+(PEP 658). Artifactory does so only where an administrator has turned it on. pip
+reads that file first when it resolves, and stops if it cannot be had. So where
+the index offers one, `artiwarm` asks for it in full once the wheel is cached, as
+pip would. It takes Artifactory's answer as enough and does not look for that file
+in the cache. If Artifactory does not serve it, the run says for how many files,
+and the wheels count as cached all the same.
+
 ## What gets planned
 
 A tier lists packages and targets. A target is a Python version on a platform.

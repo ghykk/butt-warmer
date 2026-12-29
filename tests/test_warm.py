@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 warm butts
 # SPDX-License-Identifier: MPL-2.0
 
+import logging
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -407,6 +408,85 @@ async def test_a_file_without_a_digest_in_the_index_is_taken_as_it_is(
     [file] = small(fake, 1)
     totals = await run(file.item(sha256=""))
     assert totals.warmed == 1
+
+
+async def test_metadata_that_the_index_offers_is_asked_for_once_the_file_is_cached(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    [file] = small(fake, 1)
+    totals = await run(file.item(metadata=True))
+    assert (totals.warmed, totals.metadata_missing) == (1, 0)
+    assert str(fake.requests[-1].url) == file.url + ".metadata"
+    assert len(fake.sent("GET", ".metadata")) == 1
+    # What the run reports as downloaded is file content, and this is not.
+    assert totals.transferred == file.size
+
+
+async def test_metadata_is_asked_for_when_somebody_else_cached_the_file(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    [file] = small(fake, 1)
+    fake.store(file)
+    totals = await run(file.item(metadata=True))
+    assert (totals.found_cached, totals.warmed) == (1, 0)
+    assert len(fake.sent("GET", ".metadata")) == 1
+
+
+async def test_no_metadata_is_asked_for_when_the_index_offers_none(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    [file] = small(fake, 1)
+    await run(file)
+    assert not fake.sent("GET", ".metadata")
+
+
+async def test_no_metadata_is_asked_for_when_the_file_could_not_be_cached(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    [file] = small(fake, 1)
+    fake.blocked.add(file.key)
+    totals = await run(file.item(metadata=True))
+    assert (totals.failed, totals.metadata_missing) == (1, 0)
+    assert not fake.sent("GET", ".metadata")
+
+
+async def test_metadata_that_is_not_served_is_reported_and_the_file_is_kept(
+    fake: FakeArtifactory, run: Run, state: State, caplog: pytest.LogCaptureFixture
+) -> None:
+    [file] = small(fake, 1)
+    fake.metadata_status = 404
+    totals = await run(file.item(metadata=True))
+    assert (totals.warmed, totals.failed, totals.metadata_missing) == (1, 0, 1)
+    assert await state.skip_reason(file.key, recheck_days=14) is Skip.CACHED
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        f"Artifactory offers metadata for {file.filename} but does not serve it: "
+        "HTTP 404"
+    )
+
+
+async def test_a_lost_connection_while_asking_for_metadata_is_reported_too(
+    fake: FakeArtifactory, run: Run, caplog: pytest.LogCaptureFixture
+) -> None:
+    [file] = small(fake, 1)
+    fake.unreachable = ".metadata"
+    totals = await run(file.item(metadata=True))
+    assert (totals.warmed, totals.failed, totals.metadata_missing) == (1, 0, 1)
+    [record] = caplog.records
+    assert record.getMessage().endswith("does not serve it: ConnectError")
+
+
+async def test_only_the_first_missing_metadata_files_are_warned_about(
+    fake: FakeArtifactory, run: Run, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake.metadata_status = 404
+    files = small(fake, 22)
+    totals = await run(*(file.item(metadata=True) for file in files))
+    assert (totals.warmed, totals.metadata_missing) == (22, 22)
+    # Missing metadata does not count towards giving up, as failed files do.
+    assert not totals.gave_up
+    assert len(caplog.records) == 20
 
 
 async def test_a_download_cut_off_by_a_proxy_still_counts_once_cached(

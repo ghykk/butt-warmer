@@ -284,7 +284,7 @@ def test_a_run_caches_an_application_and_what_it_depends_on(
 ) -> None:
     result = cli("run")
     assert result.exit_code == 0
-    assert "Warmed 3 files (70 B); 70 B came down to this machine" in result.stdout
+    assert "Warmed 3 files (70 B); 70 B of file content came down" in result.stdout
     assert "Already cached: 0. Failed: 0." in result.stdout
     assert "The whole plan was covered." in result.stdout
     assert sorted(fake.cached) == sorted(f"packages/{file.key}" for file in files)
@@ -297,6 +297,37 @@ def test_a_run_caches_an_application_and_what_it_depends_on(
     assert "No fetch method has been tested yet." in result.stdout
     assert cells(result, "base") == ["base", "3", "3", "70 B", "3", "0"]
     assert cells(cli("plan"), "base") == ["base", "0", "0 B", "3", "0"]
+
+
+def test_a_run_asks_for_metadata_as_an_installer_would(
+    cli: Cli, fake: FakeArtifactory, files: list[Upstream]
+) -> None:
+    result = cli("run")
+    assert "metadata" not in result.stdout
+    for file in files:
+        # Planning read it already. With the file in the cache it is asked for
+        # once more, which is the last that Artifactory hears of the file.
+        asked = [str(request.url) for request in fake.sent("GET", file.key)]
+        assert asked[-1] == file.url + ".metadata"
+        assert asked.index(file.url) < len(asked) - 1
+
+
+@pytest.mark.usefixtures("files")
+def test_metadata_that_artifactory_offers_and_does_not_serve_is_reported(
+    cli: Cli, fake: FakeArtifactory
+) -> None:
+    # Planning keeps what the files depend on, so the run can still plan.
+    cli("plan")
+    fake.metadata_status = 404
+    result = cli("run")
+    assert result.exit_code == 0
+    assert "Warmed 3 files" in result.stdout
+    assert "Already cached: 0. Failed: 0." in result.stdout
+    assert (
+        "Artifactory's index offers a metadata file for 3 of the cached files that "
+        "it did not serve. pip asks for that file first and stops without it."
+    ) in result.stdout
+    assert "but does not serve it: HTTP 404" in result.stderr
 
 
 @pytest.mark.usefixtures("files")
@@ -556,7 +587,7 @@ def test_probe_finds_the_cheapest_method_and_runs_use_it(
     assert "A one-byte range request: works" in result.stdout
 
     result = cli("run")
-    assert "Warmed 4 files (4.0 MiB); 4 B came down to this machine" in result.stdout
+    assert "Warmed 4 files (4.0 MiB); 4 B of file content came" in result.stdout
     assert "Already cached: 2." in result.stdout
 
 

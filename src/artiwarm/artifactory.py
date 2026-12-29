@@ -206,6 +206,21 @@ class Artifactory:
         except httpx.HTTPError as error:
             return Attempt(error=type(error).__name__)
 
+    async def fetch_metadata(self, url: str) -> Attempt:
+        """Download the metadata file that the index offers beside a file.
+
+        It is a few kilobytes, and asking for all of it is the one request
+        that an installer makes too.
+
+        Args:
+            url: The address of the metadata file.
+        """
+        try:
+            response = await self.http.request("GET", url)
+        except httpx.HTTPError as error:
+            return Attempt(error=type(error).__name__)
+        return Attempt(response.status_code, len(response.content))
+
     async def _fetch(self, method: Method, key: str, url: str) -> Attempt:
         match method:
             case Method.HEAD:

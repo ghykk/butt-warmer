@@ -89,7 +89,12 @@ class Upstream:
         return f"{URL}/api/pypi/{REPO}/packages/packages/{self.key}"
 
     def item(
-        self, *, tier: str = "base", size: int | None = None, sha256: str | None = None
+        self,
+        *,
+        tier: str = "base",
+        size: int | None = None,
+        sha256: str | None = None,
+        metadata: bool = False,
     ) -> Item:
         """Return the file as the planner would hand it to the warmer.
 
@@ -97,6 +102,7 @@ class Upstream:
             tier: The tier that asks for the file.
             size: The size the index gives, if not the real one; 0 is none.
             sha256: The digest the index gives, if not the real one.
+            metadata: Whether the index offers the file's metadata on its own.
         """
         return Item(
             key=self.key,
@@ -107,6 +113,7 @@ class Upstream:
             size=self.size if size is None else size,
             sha256=self.sha256 if sha256 is None else sha256,
             tier=tier,
+            metadata_url=f"{self.url}.metadata" if metadata else "",
         )
 
 
@@ -163,6 +170,8 @@ class FakeArtifactory:
     """Whether project pages are JSON, with file sizes, instead of HTML."""
     metadata: bool = True
     """Whether a wheel's metadata is served next to it (PEP 658)."""
+    metadata_status: int = 200
+    """What a request for such a metadata file answers, if not the file."""
     upstream: dict[str, Upstream] = field(default_factory=dict[str, Upstream])
     blocked: set[str] = field(default_factory=set[str])
     """Keys of files that a policy refuses with 403."""
@@ -287,10 +296,17 @@ class FakeArtifactory:
             attributes += f' data-core-metadata="sha256={digest}"'
         return f"<a {attributes}>{file.filename}</a><br/>\n"
 
+    def _metadata(self, key: str) -> httpx.Response:
+        wheel = self.upstream.get(key)
+        if wheel is None or not self.metadata or not key.endswith(".whl"):
+            return httpx.Response(404)
+        if self.metadata_status != httpx.codes.OK:
+            return httpx.Response(self.metadata_status)
+        return httpx.Response(200, content=wheel.metadata)
+
     def _file(self, request: httpx.Request, key: str) -> httpx.Response:
-        wheel = self.upstream.get(key.removesuffix(".metadata"))
-        if key.endswith(".whl.metadata") and wheel is not None and self.metadata:
-            return httpx.Response(200, content=wheel.metadata)
+        if key.endswith(".metadata"):
+            return self._metadata(key.removesuffix(".metadata"))
         file = self.upstream.get(key)
         if file is None:
             return httpx.Response(404)

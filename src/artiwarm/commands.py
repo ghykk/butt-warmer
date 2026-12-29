@@ -189,7 +189,8 @@ async def run(
 
     out.print(
         f"Warmed {totals.warmed} files ({human(totals.warmed_bytes)}); "
-        f"{human(totals.transferred)} came down to this machine for it."
+        f"{human(totals.transferred)} of file content came down to this machine "
+        "for it."
     )
     out.print(f"Already cached: {totals.already_cached}. Failed: {totals.failed}.")
     if totals.not_due:
@@ -202,6 +203,12 @@ async def run(
         out.print("The whole plan was covered.")
     if totals.failed:
         out.print("Failed files are tried again by later runs; see artiwarm status.")
+    if totals.metadata_missing:
+        out.print(
+            f"Artifactory's index offers a metadata file for {totals.metadata_missing} "
+            "of the cached files that it did not serve. pip asks for that file "
+            "first and stops without it."
+        )
     _print_notes(planner, out)
     return 1 if totals.gave_up or (strict and totals.failed) else 0
 

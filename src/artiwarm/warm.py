@@ -126,6 +126,7 @@ class Totals:
     not_due: int = 0
     too_large: int = 0
     deferred: int = 0
+    metadata_missing: int = 0
     stop_reason: str = ""
     gave_up: bool = False
 
@@ -327,6 +328,29 @@ class Warmer:
             log.debug("Cached %s (%s).", item.filename, human(cached.size))
         else:
             self.totals.found_cached += 1
+        if item.metadata_url:
+            await self._fetch_metadata(item)
+
+    async def _fetch_metadata(self, item: Item) -> None:
+        """Ask for the metadata file that the index offers beside a file.
+
+        An installer that sees the offer reads that file first, and pip stops
+        when it cannot be had. Artifactory fetches it like any other file,
+        only when somebody asks, so a cache that is to serve the file while
+        PyPI is out of reach needs both. The file itself is in the cache
+        either way, so a problem here is reported and nothing more.
+        """
+        attempt = await self.art.fetch_metadata(item.metadata_url)
+        if attempt.ok:
+            return
+        self.totals.metadata_missing += 1
+        few = self.totals.metadata_missing <= LOGGED_FAILURES
+        log.log(
+            logging.WARNING if few else logging.DEBUG,
+            "Artifactory offers metadata for %s but does not serve it: %s",
+            item.filename,
+            attempt,
+        )
 
     async def _fail(self, item: Item, error: str) -> None:
         await self.state.record_failed(item, error)
