@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
 [build-system]
 requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
@@ -7,6 +10,8 @@ name = "artiwarm"
 version = "0.2.0"
 description = "Warm an Artifactory PyPI pull-through cache with a useful, growing subset of PyPI"
 readme = "README.md"
+license = "MPL-2.0"
+license-files = ["LICENSES/*.txt"]
 requires-python = ">=3.11"
 dependencies = [
     "aiosqlite>=0.22.1",
@@ -25,10 +30,40 @@ dependencies = [
 artiwarm = "artiwarm.cli:app"
 
 [dependency-groups]
+# "uv sync" installs dev, which is everything. CI installs only the group a job needs.
 dev = [
+    { include-group = "lint" },
+    { include-group = "repo" },
+    { include-group = "test" },
+    { include-group = "types" },
+]
+lint = ["ruff>=0.17.8"]
+repo = ["reuse>=6.3.0", "zizmor>=1.33.1"]
+test = [
+    "coverage>=7.18.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
 ]
+types = ["pyrefly>=1.5.3"]
+
+[tool.coverage.run]
+branch = true
+source_pkgs = ["artiwarm"]
+# One data file per test job, with paths that mean the same on every system.
+parallel = true
+relative_files = true
+# Also measure the command when a test starts it as a separate process.
+patch = ["subprocess"]
+
+[tool.coverage.paths]
+# CI tests the installed wheel. Report its files as the sources they came from.
+source = ["src/artiwarm", "*/site-packages/artiwarm"]
+
+[tool.coverage.report]
+# Of the lines and branches, over all test jobs together.
+fail_under = 90
+show_missing = true
+skip_covered = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/artiwarm"]
@@ -38,3 +73,87 @@ strict = true
 filterwarnings = ["error"]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+# Pyrefly does not read project.requires-python. Without this it checks against
+# whatever interpreter is in the environment. CI also checks the newest version.
+python-version = "3.11"
+preset = "strict"
+# Warnings fail the check like errors do.
+min-severity = "warn"
+# Only "# pyrefly: ignore[kind]" suppresses anything. "# type: ignore" does nothing.
+enabled-ignores = ["pyrefly"]
+
+[tool.pyrefly.errors]
+# On top of the strict preset: kinds Pyrefly leaves off by default.
+# A value whose type was lost must not pass silently.
+no-any-return = "error"
+unannotated-return = "error"
+unknown-argument-type = "error"
+unknown-attribute-access = "error"
+unknown-attribute-type = "error"
+unknown-base-class = "error"
+unknown-from-error = "error"
+unknown-return-type = "error"
+unknown-variable-type = "error"
+untyped-class-decorator = "error"
+untyped-function-decorator = "error"
+untyped-namedtuple = "error"
+# Imports.
+implicit-reexport = "error"
+missing-source = "error"
+# Code that cannot run, or cannot do what it says.
+incompatible-comparison = "error"
+invalid-cast = "error"
+invalid-format-spec = "error"
+not-required-key-access = "error"
+string-as-iterable = "error"
+unreachable = "error"
+# Classes.
+empty-body = "error"
+implicit-abstract-class = "error"
+implicitly-defined-attribute = "error"
+invalid-abstract-method = "error"
+uninitialized-instance-variable = "error"
+unsupported-dynamic-base = "error"
+
+[tool.ruff]
+# The Python version comes from project.requires-python, the line length is the
+# default of 88, and the Ruff version comes from uv.lock. This lower bound only
+# stops an older Ruff, started by other means, from applying a different rule set.
+required-version = ">=0.17.8"
+
+[tool.ruff.lint]
+# Every stable rule. A rule is switched off only with a reason, here or on the line.
+select = ["ALL"]
+ignore = [
+    "COM812", # The formatter decides on trailing commas, and its output breaks this rule.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/artiwarm/cli.py" = [
+    "PLR0913", # A command takes one parameter per command-line option.
+]
+"tests/**" = [
+    "D1",      # A test's name says what it tests.
+    "PLR2004", # Expected values are written out.
+    "S101",    # pytest tests are assert statements.
+    "SLF001",  # Tests may look at private state.
+]
+
+[tool.ruff.lint.flake8-copyright]
+# CPY001 demands the REUSE header that "reuse lint" checks for in every file.
+# Like REUSE, it leaves empty files alone.
+min-file-size = 1
+notice-rgx = "SPDX-FileCopyrightText: \\d{4} .+\\n# SPDX-License-Identifier: MPL-2\\.0\\n"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "Python 3.11 and newer do not need it. Write the annotation directly."
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.uv]
+# uv 0.11 and older rewrite uv.lock in an older format without saying so.
+required-version = ">=0.13.0"
