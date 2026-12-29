@@ -288,23 +288,36 @@ def test_pages_read_in_several_threads_leave_the_warning_filters_alone() -> None
         "text/html; charset=UTF-8",
         "application/vnd.pypi.simple.v1+html",
         "Text/HTML",
-        "",
+        " text/html ;charset=utf-8",
     ],
 )
-def test_a_page_that_is_not_called_json_is_read_as_html(content_type: str) -> None:
+def test_a_page_that_is_called_html_is_read_as_html(content_type: str) -> None:
     releases = parse(link(SDIST), content_type, PAGE_URL, DEMO)
     assert names(releases) == [SDIST]
 
 
 @pytest.mark.parametrize(
-    "content_type", ["application/json", "application/json; charset=utf-8", "text/json"]
+    ("content_type", "called"),
+    [
+        ("application/json", "application/json"),
+        ("application/json; charset=utf-8", "application/json"),
+        ("text/json", "text/json"),
+        ("text/plain", "text/plain"),
+        ("application/vnd.pypi.simple.v2+json", "application/vnd.pypi.simple.v2+json"),
+        ("text/htmlx", "text/htmlx"),
+        ("", "nothing at all"),
+    ],
 )
-def test_json_that_is_not_called_a_simple_index_page_is_not_read_as_json(
-    content_type: str,
+@pytest.mark.parametrize(
+    "page", [json.dumps({"files": [entry(SDIST)]}), link(SDIST)], ids=["JSON", "HTML"]
+)
+def test_a_page_that_pip_would_not_take_for_an_index_page_is_an_error(
+    page: str, content_type: str, called: str
 ) -> None:
-    page = json.dumps({"files": [entry(SDIST)]})
-    # Read as HTML, the text has no links.
-    assert not parse(page, content_type, PAGE_URL, DEMO)
+    # Read as HTML, JSON has no links, and would pass for a project without files.
+    with pytest.raises(IndexFormatError, match="served as") as raised:
+        parse(page, content_type, PAGE_URL, DEMO)
+    assert str(raised.value) == f"index page for demo is served as {called}"
 
 
 @pytest.mark.parametrize(

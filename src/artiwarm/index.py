@@ -31,6 +31,7 @@ from typing_extensions import override
 ACCEPT: Final = simple.ACCEPT_SUPPORTED
 
 _JSON: Final = "application/vnd.pypi.simple.v1+json"
+_HTML: Final = frozenset({"application/vnd.pypi.simple.v1+html", "text/html"})
 # Every archive format that pip installs an sdist from.
 _SDIST_EXTENSIONS: Final = (
     ".tar.gz",
@@ -240,12 +241,18 @@ def parse(
         project: The normalized name of the project the page is for.
 
     Raises:
-        IndexFormatError: The page is in no format this tool reads: JSON that
+        IndexFormatError: The page is in no format this tool reads: a content
+            type that pip does not take for an index page either, JSON that
             cannot be read or has no list of files, HTML with a character
             reference that Python refuses to read, or a version of the API
             other than 1.x.
     """
     mime = content_type.partition(";")[0].strip().lower()
+    if mime != _JSON and mime not in _HTML:
+        # JSON under a plain name such as application/json would read as an
+        # HTML page without a single link.
+        msg = f"index page for {project} is served as {mime or 'nothing at all'}"
+        raise IndexFormatError(msg)
     try:
         if mime == _JSON:
             page = _Page.model_validate_json(body)
