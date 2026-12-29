@@ -217,7 +217,7 @@ class Planner:
         """Plan one install on one target, for each patch release that matters."""
         pins: list[Candidate] = []
         builds: list[_Build] = []
-        conflicts = 0
+        conflicts: int | None = None
         wanted = False
         sensitive = self._patch_decides(install.requirements, target)
         for interpreter in target.interpreters:
@@ -227,15 +227,19 @@ class Planner:
             planned = await self._newest_releases(install, tier, selector, roots)
             pins += planned.pins
             builds += planned.builds
-            conflicts = max(conflicts, planned.conflicts)
+            if conflicts is None and planned.pins:
+                conflicts = planned.conflicts
             sensitive = sensitive or planned.patch_sensitive
             if not sensitive:
                 break  # every patch release of this Python gets the same files
-        # What cannot be had is only known once every patch release was tried,
-        # and what does not fit together is said once for all of them.
+        # What cannot be had is only known once every patch release was tried.
+        # Whether an install fits is said once, by the newest patch release
+        # that has anything of it to install: the target stands for that one,
+        # and a real index keeps files from the first ones that install on
+        # every later one.
         if wanted and not pins:
             self._note(NOT_INSTALLABLE, install.name, target)
-        for _ in range(conflicts):
+        for _ in range(conflicts or 0):
             self._note(NO_SOLUTION, install.name, target)
         self._judge_builds(builds, target)
         return [(pin, pin.file) for pin in pins]
@@ -353,22 +357,32 @@ class Planner:
         """Count the sdists whose build environment a target cannot have.
 
         Like an install, a build environment is judged by all patch releases
-        together: a project is only missing if none of them has a file of it
-        to build the sdist with. Build requirements that do not fit together
-        on one of them are counted too. Either is said once per sdist and
-        target, however many installs lead to the sdist.
+        together. A project is only missing if none of them has a file of it
+        to build the sdist with, and the environment is missing as well if
+        each of them lacks one project or another. Whether the build
+        requirements fit together is said by the newest patch release that
+        has a file of each, as the newest one decides for an install. Either
+        is said once per sdist and target, however many installs lead to the
+        sdist.
 
         Args:
             builds: The build environments of one install, on every patch
-                release of the target that it was planned for.
+                release of the target that it was planned for, those of the
+                newest first.
             target: The target.
         """
         had = {(build.sdist, pin.project) for build in builds for pin in build.pins}
+        whole = {build.sdist for build in builds if not build.unmet}
+        judged: set[str] = set()
         for build in builds:
-            if any((build.sdist, project) not in had for project in build.unmet):
+            if build.sdist not in whole or any(
+                (build.sdist, project) not in had for project in build.unmet
+            ):
                 self._note_build(NOT_INSTALLABLE, build.sdist, target)
-            if build.conflict:
-                self._note_build(NO_SOLUTION, build.sdist, target)
+            if build.pins and not build.unmet and build.sdist not in judged:
+                judged.add(build.sdist)
+                if build.conflict:
+                    self._note_build(NO_SOLUTION, build.sdist, target)
 
     def _note_build(self, what: str, sdist: str, target: Target) -> None:
         if (what, sdist, target) not in self._noted:
