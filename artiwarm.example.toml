@@ -30,8 +30,10 @@ repo = "pypi-remote"
 # The longest wait for Artifactory to fetch one file.
 # warm_timeout_seconds = 1800
 
-# Credentials come from the environment, never from this file:
-# ARTIFACTORY_TOKEN, or ARTIFACTORY_USER with ARTIFACTORY_PASSWORD.
+# A login is optional. Where pip installs through this Artifactory without one,
+# the tool needs none either. Where pip logs in, give the same login in the
+# environment, never in this file: ARTIFACTORY_TOKEN, or ARTIFACTORY_USER with
+# ARTIFACTORY_PASSWORD.
 
 [pypi]
 # Read what a file depends on from PyPI directly when Artifactory does not

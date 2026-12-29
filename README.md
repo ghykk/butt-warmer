@@ -16,7 +16,8 @@ every run. With the limits switched off, one run caches all of it.
 It is an ordinary Artifactory client. It needs no admin rights, changes no setting
 on the server and depends on no paid feature. If `pip install` through your
 Artifactory can fetch a package that nobody has installed before, `artiwarm` can
-warm it with the same account.
+warm it the same way: without a login where pip needs none, and with the same
+login where pip needs one.
 
 ## Quick start
 
@@ -26,13 +27,17 @@ It needs Python 3.11 or newer.
 $ git clone https://github.com/ghykk/butt-warmer && cd butt-warmer
 $ uv tool install .                         # or: pipx install .
 $ cp artiwarm.example.toml artiwarm.toml    # set url, repo and tiers
-$ export ARTIFACTORY_TOKEN=...
 
 $ artiwarm plan      # what the next runs would cache; fetches no package
 $ artiwarm run       # cache what is missing, up to the limits
 $ artiwarm status    # totals per tier and the latest failures
 $ artiwarm probe     # optional: test which requests make this server cache a file
 ```
+
+No login is needed where `pip install` works through your Artifactory without
+one: `artiwarm` is then anonymous too, and there is nothing to set. Only where pip
+has to log in, give `artiwarm` the same login before you run it, in
+`ARTIFACTORY_TOKEN`, or in `ARTIFACTORY_USER` and `ARTIFACTORY_PASSWORD`.
 
 Then schedule `artiwarm run`, for example every night. A run only does what is
 still missing, and two runs never work on the same state file at once.
@@ -195,12 +200,15 @@ A requirements file may be the output of `pip freeze`, `pip-compile` or
 as `-r other.txt`, `-e .`, an index option or a direct URL, are skipped with a
 warning.
 
-Credentials come from the environment, never from the file: `ARTIFACTORY_TOKEN`,
-or `ARTIFACTORY_USER` with `ARTIFACTORY_PASSWORD`. With neither the tool is
-anonymous. They are sent to Artifactory only, not to PyPI and not along a redirect
-to another host. Proxy settings are taken from the usual `HTTPS_PROXY` and
-`NO_PROXY` variables. Certificates are checked against the operating system's
-trust store, so a company CA that the system trusts needs no setting.
+Credentials are optional. With none the tool is anonymous, and that is all it
+takes where `pip install` works through your Artifactory without a login. Where
+pip logs in, give the same login through the environment, never in the file:
+`ARTIFACTORY_TOKEN`, or `ARTIFACTORY_USER` with `ARTIFACTORY_PASSWORD`. They are
+sent to Artifactory only, not to PyPI and not along a redirect to another host.
+
+Proxy settings are taken from the usual `HTTPS_PROXY` and `NO_PROXY` variables.
+Certificates are checked against the operating system's trust store, so a company
+CA that the system trusts needs no setting.
 
 ## What a run leaves behind
 
@@ -225,9 +233,10 @@ records it again.
   plain server on the same machine for what each request does on the wire. They
   do not run against a real Artifactory. That a `HEAD` request is enough was seen
   on one real server. What yours does with each method is what `probe` reports.
-- The account needs what `pip install` needs: to read the repository and to make
-  it cache new files, which Artifactory calls the Deploy/Cache permission. It also
-  has to see the cache repository, which ordinary read access covers.
+- The tool needs what `pip install` needs, as the anonymous user or as the account
+  it logs in with: to read the repository and to make it cache new files, which
+  Artifactory calls the Deploy/Cache permission. It also has to see the cache
+  repository, which ordinary read access covers.
 - A file that a policy refuses (HTTP 403, as curation or Xray do) is recorded as
   failed and retried later. Nothing gets around it.
 - Artifactory's HTML index pages carry no file sizes. `plan` then shows the size
