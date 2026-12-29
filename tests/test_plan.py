@@ -4,9 +4,12 @@
 """Tests of the planner: the files that installing a tier's packages downloads."""
 
 import asyncio
+import bz2
 import contextlib
+import gzip
 import html
 import json
+import lzma
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -2030,3 +2033,31 @@ async def test_a_pyproject_toml_left_out_for_its_size_is_planned_for_as_unknown(
     ]
     assert planner.stats == {BUILD_UNKNOWN: 1}
     assert await state.get_metadata(demo.filename) is None
+
+
+# -- an sdist in an archive format that the reader was taught ------------------
+
+
+@pytest.mark.parametrize(
+    ("suffix", "pack"),
+    [("tar.bz2", bz2.compress), ("tar.xz", lzma.compress), ("tar", bytes)],
+)
+async def test_an_sdist_listed_before_one_in_a_zip_file_is_read_for_what_it_needs(
+    pypi: FakePyPI, planner: Planner, suffix: str, pack: Callable[[bytes], bytes]
+) -> None:
+    members = source("demo", "1.0", requires=["dependency"], build=["builder"])
+    packed = pack(gzip.decompress(sdist("demo", "1.0", members)))
+    # Of the two sdists of the release this one is planned, so it is the one
+    # that has to say what the release needs.
+    chosen = pypi.add(f"demo-1.0.{suffix}", packed)
+    pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", members))
+    dependency = pypi.add_wheel("dependency", "1")
+    builder = pypi.add_wheel("builder", "1")
+    # What would be planned for an sdist that says nothing of its build.
+    pypi.add_wheel("setuptools", "80")
+    assert await files(planner, make_tier("demo")) == [
+        chosen.filename,
+        dependency.filename,
+        builder.filename,
+    ]
+    assert not planner.stats
