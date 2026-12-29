@@ -120,6 +120,11 @@ download there:
   install of its own.
 - A requirements file is planned as one environment: all its lines are resolved
   together. Pinned lock files come out exactly as pinned.
+- Where a marker asks for the release of the operating system, which a target
+  does not name (`platform_release` or `platform_version`), the install is
+  planned once for every release that such markers tell apart, and the plan
+  holds the files of all of them. pyobjc is the usual case: each of its
+  frameworks is only needed from a certain release of macOS on.
 
 What a file depends on is read from the small metadata file that an index offers
 next to a wheel. Where Artifactory does not serve it, the tool reads it from PyPI
@@ -292,11 +297,15 @@ records it again.
   letter. Here the files of a release count as one version however their names
   write it. So where one page writes a version in two ways, the plan for such
   a requirement can differ from what pip installs.
-- A target does not give `platform_release` and `platform_version`, which are
-  those of the kernel. That holds for a macOS target as well, whose name gives
-  the version of macOS. A requirement with a marker on either is decided as on
-  a machine that reports none, so it can be left out, and so can the one with
-  the opposite marker.
+- An install whose markers ask for the release of the operating system is
+  planned on 32 releases at the most, for each patch release of Python that a
+  target stands for. One whose markers tell more apart is counted at the end
+  of the run, as "installs whose markers tell more releases of the operating
+  system apart than were planned". The releases that are tried come from the
+  texts in the markers: each text, the text with `.1` appended, and one below
+  them all. What only some other release would get is not planned. One between
+  two texts that are closer together than that is such a release: above `20.0`
+  and below `20.0.1`.
 
 ## Development
 
