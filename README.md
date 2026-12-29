@@ -257,6 +257,31 @@ records it again.
 - `artifactory.repo` is meant to be the remote repository. A virtual repository
   should work as long as `cache_repo` names the cache of the remote repository
   behind it, but that is untested.
+- Where the requirements of an install cannot all be met on a target, pip stops
+  with an error. The plan then holds the newest release of every project that
+  the install needs, so that at least those are cached, and the run counts the
+  install. The same goes for a search that has no answer after 10,000 rounds.
+- A project whose index page could not be read is missing from the plan, and
+  the run counts it. What depends on it is planned as if the project were
+  there.
+- What building a source distribution needs is read from its `pyproject.toml`.
+  The tool reads up to 32 MiB of an sdist and up to 8 MiB of one file in it.
+  Where the `pyproject.toml` may lie beyond that, setuptools is assumed, the
+  run counts the sdist, and the next run reads it again.
+- Of a tar sdist that is compressed in more than one stream, or written without
+  its end block, only the first stream counts as seen, with the same
+  consequence. An sdist in lzip format, or a `.tar.lzma` with an unusual
+  dictionary size, cannot be read at all and is counted as unreadable. PyPI
+  has none of these.
+- An sdist made to be costly to unpack, a few hundred bytes that claim
+  gigabytes, keeps one worker busy for minutes and takes that much memory.
+- pip compares the versions of a requirement written with `===` letter by
+  letter. Here the files of a release count as one version however their names
+  write it. So where one page writes a version in two ways, the plan for such
+  a requirement can differ from what pip installs.
+- A target does not say which release of its operating system it runs. A
+  requirement with a marker on `platform_release` or `platform_version` is
+  decided as on a machine that reports none, so it can be left out.
 
 ## Development
 
