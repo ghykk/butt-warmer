@@ -53,8 +53,8 @@ _WITH_BUILD_TAG: Final = 6
 # digits and the punctuation of file names. Where its dots and slashes stand is
 # looked at separately.
 _PLAIN: Final = (string.ascii_letters + string.digits + "_.~%+!/-").encode()
-# A path longer than any index writes is looked at in full.
-_LONG_PATH: Final = 2000
+# A URL longer than any index writes is looked at in full.
+_LONG_URL: Final = 2000
 # Any version will do to make a specifier read its own.
 _SOME_VERSION: Final = Version("0")
 # warnings.catch_warnings() swaps the filters of the whole process. Two threads
@@ -223,9 +223,11 @@ def parse(
     A file is left out when it is named for another project, when it is neither
     a wheel nor an sdist in an archive format that pip installs (eggs and
     Windows installers are retired), when its version or build tag cannot be
-    read, when its URL is none to Python (a host with half a bracket), or when
-    its URL has a character that cannot be printed (httpx refuses to request a
-    URL with a control character).
+    read, when its URL is none to Python (a host with half a bracket), when
+    httpx refuses to request its URL (a port that is no number, a host that is
+    no valid name or number, more characters than httpx allows), or when its
+    URL has a character that cannot be printed (httpx refuses a control
+    character as well).
 
     An entry of a JSON page is left out as well when it has no file name or no
     URL or a field of the wrong type; a field that is null counts as not
@@ -244,21 +246,27 @@ def parse(
         IndexFormatError: The page is in no format this tool reads: a content
             type that pip does not take for an index page either, JSON that
             cannot be read or has no list of files, HTML with a character
-            reference that Python refuses to read, or a version of the API
-            other than 1.x.
+            reference that Python refuses to read or with markup that an
+            older Python gives up on, or a version of the API other than 1.x.
     """
     mime = content_type.partition(";")[0].strip().lower()
-    if mime != _JSON and mime not in _HTML:
+    # As pip, by how the name starts: a header that was sent twice is handed
+    # over as "text/html, text/html".
+    if not mime.startswith((_JSON, *_HTML)):
         # JSON under a plain name such as application/json would read as an
         # HTML page without a single link.
         msg = f"index page for {project} is served as {mime or 'nothing at all'}"
         raise IndexFormatError(msg)
     try:
-        if mime == _JSON:
-            page = _Page.model_validate_json(body)
+        if mime.startswith(_JSON):
+            # pip reads JSON that starts with a byte order mark, which the
+            # decoded text of a response still has.
+            page = _Page.model_validate_json(body.removeprefix("\ufeff"))
         else:
             page = _Page.model_validate({"files": _html_files(body, project)})
-    except (ValueError, simple.UnsupportedAPIVersion) as error:
+    except (ValueError, AssertionError, simple.UnsupportedAPIVersion) as error:
+        # AssertionError is what html.parser of older patch releases raises
+        # for markup such as "<![word", which newer ones read as a comment.
         msg = f"unreadable index page for {project}: {error}"
         raise IndexFormatError(msg) from error
     if page.meta.api_version.partition(".")[0] != "1":
@@ -279,6 +287,7 @@ def _html_files(
     Raises:
         ValueError: The page states a version of the API that is no version,
             or has a character reference that Python refuses to read.
+        AssertionError: The page has markup that an older Python gives up on.
         simple.UnsupportedAPIVersion: The page states a version other than 1.x.
     """
     with _WARNING_FILTERS, warnings.catch_warnings():
@@ -444,14 +453,16 @@ def _url_joiner(base_url: str) -> Callable[[str], str]:
         plain = rest.isascii() and not rest.encode().translate(None, _PLAIN)
         dots = rest.startswith(".") or "/." in rest
         empty_name = rest.startswith("/") or "//" in rest
-        long = len(rest) > _LONG_PATH
-        if not rest or not plain or dots or empty_name or long:
+        if not rest or not plain or dots or empty_name:
             # Anything unusual takes the general route.
             return _requestable(urljoin(base_url, href))
         prefix = href[:cut]
         if prefix not in prefixes:
             prefixes[prefix] = _requestable(urljoin(base_url, prefix or "./"))
-        return prefixes[prefix] + rest
+        url = prefixes[prefix] + rest
+        # httpx took the prefix, and plain names add nothing that it refuses
+        # but their length.
+        return _requestable(url) if len(url) > _LONG_URL else url
 
     return absolute
 
