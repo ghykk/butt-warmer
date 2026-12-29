@@ -7,8 +7,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    # Raise each minimum in pyproject.toml to the version that was locked and
-    # tested. Left to itself, Dependabot decides by looking the project up on PyPI.
+    # Raise each minimum in pyproject.toml to the version the update was tested
+    # with. That includes build-system.requires, which uv.lock does not hold.
+    # Left to itself, Dependabot decides by looking the project up on PyPI.
     versioning-strategy: increase
     cooldown:
       default-days: 7

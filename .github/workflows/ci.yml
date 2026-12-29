@@ -7,9 +7,8 @@ on:
   pull_request:
   push:
     branches: [master]
-  schedule:
-    # Mondays. A new advisory, or a release that breaks something, shows without a push.
-    - cron: "23 5 * * 1"
+  # weekly.yml calls this file every Monday. The event is then "schedule".
+  workflow_call:
   workflow_dispatch:
 
 # Each job asks for what it needs. Nothing here writes to the repository.
@@ -68,7 +67,7 @@ jobs:
         # "# pyrefly: ignore-errors". Neither Pyrefly nor Ruff reports those.
         if: ${{ !cancelled() }}
         run: |
-          if git grep -nE 'pyrefly:[[:space:]]*ignore(-errors|[[:space:]]*($|[^[[:space:]]))' -- '*.py' '*.pyi'; then
+          if git grep -nE 'pyrefly:[^[:alnum:]]*ignore(-errors|[[:space:]]*($|[^[[:space:]]))' -- '*.py' '*.pyi'; then
             echo "::error::Suppress one line and name the kind: # pyrefly: ignore[kind]"
             exit 1
           elif [ $? -ne 1 ]; then
@@ -111,8 +110,9 @@ jobs:
         env:
           PYTHON: ${{ matrix.python }}
           PLATFORM: ${{ matrix.platform }}
-          # The six jobs report mostly the same errors. One of them annotates the pull request.
-          FORMAT: ${{ matrix.python == '3.15' && matrix.platform == 'linux' && 'full-text-with-github' || 'full-text' }}
+          # The six jobs report mostly the same errors, so only the first of them
+          # annotates the pull request. What only another one finds is in its log.
+          FORMAT: ${{ strategy.job-index == 0 && 'full-text-with-github' || 'full-text' }}
         run: >-
           uv run --no-sync pyrefly check
           --python-version "$PYTHON"
@@ -259,9 +259,12 @@ jobs:
           require-checksums: true
           python-version: "3.15"
       - name: No locked package has a known vulnerability
-        # Asks osv.dev about every package in uv.lock, and PyPI whether a project
-        # was withdrawn. Installs nothing. uv still calls this command a preview.
-        run: uv audit --locked --preview-features audit-command
+        # Asks osv.dev about every package in uv.lock. It also prints the projects
+        # that PyPI marks as archived, deprecated or quarantined, but only a
+        # vulnerability fails the step. --frozen: uv.lock is read as it is and
+        # nothing is installed. The other jobs fail when it is out of date.
+        # uv still calls this command a preview.
+        run: uv audit --frozen --preview-features audit-command
 
   workflows:
     name: Workflow files
@@ -302,7 +305,7 @@ jobs:
           tar --extract --gzip --file "$RUNNER_TEMP/actionlint.tar.gz" --directory "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
       - name: The actionlint pin is the newest release
-        # Only the weekly run asks, and fails when the pin has fallen behind.
+        # Only the weekly run asks, and it fails when the pin has fallen behind.
         if: ${{ !cancelled() && github.event_name == 'schedule' }}
         run: |
           newest="$(git ls-remote --tags --refs --sort=version:refname https://github.com/rhysd/actionlint 'v*' | tail --lines=1 | cut --delimiter=/ --fields=3)"

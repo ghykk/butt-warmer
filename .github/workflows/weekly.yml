@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 warm butts
+# SPDX-License-Identifier: MPL-2.0
+
+name: Weekly
+
+on:
+  schedule:
+    # Mondays. A new advisory, or a release that breaks something, shows without a
+    # push. GitHub switches a scheduled workflow off when a public repository has
+    # seen no activity for 60 days, and "Enable workflow" on the Actions page
+    # switches it on again. The schedule has a file of its own so that this
+    # cannot switch off ci.yml, which every pull request needs.
+    - cron: "23 5 * * 1"
+
+permissions: {}
+
+jobs:
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    # zizmor asks for "$/" in place of "./". actionlint does not know that form yet.
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
