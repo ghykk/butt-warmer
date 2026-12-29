@@ -24,6 +24,7 @@ dependencies = [
     "rich>=15.0.0",
     "truststore>=0.10.5",
     "typer>=0.30.3",
+    "typing-extensions>=4.16.0",
 ]
 
 [project.scripts]
@@ -68,11 +69,17 @@ skip_covered = true
 [tool.hatch.build.targets.wheel]
 packages = ["src/artiwarm"]
 
-[tool.pytest.ini_options]
+[tool.pytest]
+minversion = "9.0"
+testpaths = ["tests"]
 strict = true
 filterwarnings = ["error"]
 asyncio_mode = "auto"
-testpaths = ["tests"]
+# Unset, pytest-asyncio warns at startup, which filterwarnings turns into an error.
+asyncio_default_fixture_loop_scope = "function"
+# Report never-awaited coroutines and slow callbacks; PYTHONDEVMODE does not reach
+# the event loops that pytest-asyncio creates.
+asyncio_debug = true
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]
