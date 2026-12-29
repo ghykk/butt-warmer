@@ -606,12 +606,17 @@ class _Provider(AbstractProvider[Need, _Pinned, str]):
         After what kept conflicting comes what a release with extras requires
         of its own project, then what is pinned to one version, what has an
         upper limit, the requirements in the order given, and what is limited
-        at all. Like pip, pins and limits are read off the operators alone.
+        at all. Like pip, pins and limits are read off the operators alone. A
+        limit below a version counts as the operator ``<``, which is how the
+        same requirement is written for pip.
         """
         del resolutions, candidates, backtrack_causes
         needs = [info.requirement for info in information[identifier]]
         operators = [
             (spec.operator, spec.version) for need in needs for spec in need.specifier
+        ]
+        operators += [
+            ("<", str(need.below)) for need in needs if need.below is not None
         ]
         pinned = any(
             operator.startswith("==") and "*" not in version

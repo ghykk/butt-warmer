@@ -621,6 +621,90 @@ async def test_projects_are_worked_on_in_the_order_pip_takes_them(
     assert versions(found) == pinned
 
 
+# For pip a requirement that has to stay below a version is written with "<"
+# and that version. The pins are what pip 26.3.1 installs from each index for
+# the requirement written so. Every index comes out differently when the limit
+# does not count in pip's order at all, and when it counts wrongly in the part
+# of that order that its case is named for.
+@pytest.mark.parametrize(
+    ("requirement", "below", "index", "pinned"),
+    [
+        pytest.param(
+            "a",
+            "4",
+            {
+                "a-4": [],
+                "a-3": ["e"],
+                "a-2": [],
+                "b-2": ["e==3"],
+                "e-4": ["a!=3", "b<=2"],
+                "e-3": [],
+            },
+            {"a": "2"},
+            id="as an upper limit",
+        ),
+        pytest.param(
+            "c[x]",
+            "3",
+            {
+                "c-3": [],
+                "c-2": ["a>=1", 'b<2; extra == "x"'],
+                "c-1": [],
+                "a-2": ["b>=2"],
+                "a-1": [],
+                "b-2": [],
+                "b-1": [],
+            },
+            {"c": "2", "a": "1", "b": "1"},
+            id="on the extras of the requirement as well",
+        ),
+        pytest.param(
+            "a[x]",
+            "3",
+            {
+                "a-3": [],
+                "a-2": ["b<=2", 'c<2; extra == "x"'],
+                "a-1": [],
+                "b-2": ["c>=2"],
+                "b-1": [],
+                "c-2": [],
+                "c-1": [],
+            },
+            {"a": "2", "b": "1", "c": "1"},
+            id="as a limit at all",
+        ),
+        pytest.param(
+            "c[x]",
+            "3",
+            {
+                "c-3": [],
+                "c-2": ["a>=1", "b<4"],
+                "c-1": [],
+                "a-3": ["b<=2"],
+                "b-3": ["c==1.*"],
+                "b-2": [],
+            },
+            {"c": "1"},
+            id="but not as a pin to one version",
+        ),
+    ],
+)
+async def test_a_limit_below_a_version_counts_in_pips_order_as_less_than_does(
+    catalog: MemoryCatalog,
+    requirement: str,
+    below: str,
+    index: dict[str, list[str]],
+    pinned: dict[str, str],
+) -> None:
+    for name, requires in index.items():
+        release(catalog, name, *requires)
+    (need,) = needs(requirement)
+    limited = replace(need, below=Version(below))
+    found = await resolve([limited], selector(), catalog)
+    assert found.consistent
+    assert versions(found) == pinned
+
+
 # -- Requires-Python ------------------------------------------------------------
 
 
