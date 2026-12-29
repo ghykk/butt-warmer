@@ -3,9 +3,23 @@
 
 """Stand-ins that more than one test module uses."""
 
+import logging
 from typing import Final
 
+import pytest
+
 DAY: Final = 86400.0
+_OURS: Final = logging.Filter("artiwarm")
+
+
+def logged(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return what the tool has logged, without what anything else has.
+
+    The tests run asyncio in debug mode, where it logs a warning of its own
+    about every step that holds the loop for more than 100 ms. On a slow
+    machine that can be any step of any test.
+    """
+    return [record for record in caplog.records if _OURS.filter(record)]
 
 
 class Clock:
