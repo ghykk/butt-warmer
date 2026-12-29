@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 warm butts
 # SPDX-License-Identifier: MPL-2.0
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -8,9 +10,11 @@ import pytest
 from artiwarm.config import Method
 from artiwarm.plan import Item
 from artiwarm.state import (
+    FORMAT,
     Failure,
     Skip,
     State,
+    StateError,
     StateLockedError,
     TierSummary,
     open_state,
@@ -194,3 +198,59 @@ async def test_only_one_run_at_a_time_may_change_the_state(tmp_path: Path) -> No
             assert len(await reader.summary()) == 1
     async with open_state(path, exclusive=True):
         pass
+
+
+async def test_the_folder_of_the_state_file_is_made(tmp_path: Path) -> None:
+    path = tmp_path / "var" / "lib" / "state.sqlite3"
+    async with open_state(path) as state:
+        await cache(state, WHEEL)
+    assert path.is_file()
+
+
+async def test_a_folder_that_cannot_be_made_is_said_in_words(tmp_path: Path) -> None:
+    in_the_way = tmp_path / "var"
+    in_the_way.write_text("a file where the folder should be", encoding="utf-8")
+    path = in_the_way / "state.sqlite3"
+    with pytest.raises(
+        StateError, match=r"cannot use the state file .*state\.sqlite3: "
+    ):
+        async with open_state(path, exclusive=True):
+            pytest.fail("opened a state file inside a file")
+
+
+async def test_a_state_file_that_cannot_be_opened_is_said_in_words(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(StateError, match=r"cannot open the state file .*: unable to"):
+        async with open_state(tmp_path):
+            pytest.fail("opened a folder as a state file")
+
+
+async def test_a_file_that_is_no_database_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite3"
+    path.write_text("Not a database, whatever the name says. " * 30, encoding="utf-8")
+    with pytest.raises(StateError, match=r"cannot use the state file .*: file is not"):
+        async with open_state(path):
+            pytest.fail("opened a text file as a state file")
+    # Nothing holds the file afterwards, so it can be moved out of the way.
+    path.unlink()
+
+
+async def test_the_state_file_says_which_format_it_has(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite3"
+    async with open_state(path):
+        pass
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (FORMAT,)
+
+
+async def test_a_state_file_of_a_later_version_is_left_alone(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(f"PRAGMA user_version = {FORMAT + 1}")
+        db.execute("CREATE TABLE files (something_else TEXT)")
+    before = path.read_bytes()
+    with pytest.raises(StateError, match=f"it has format {FORMAT + 1}, written by"):
+        async with open_state(path):
+            pytest.fail("opened a state file that a later version wrote")
+    assert path.read_bytes() == before

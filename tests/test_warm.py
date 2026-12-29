@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
+import httpx
 import pytest
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
@@ -546,6 +547,26 @@ async def test_rejected_credentials_stop_the_run(
     fake.token = "secret"  # noqa: S105
     with pytest.raises(ArtifactoryError, match="rejected the credentials"):
         await run(*small(fake, 3))
+
+
+@pytest.mark.parametrize(
+    "error", [ArtifactoryError("index gone"), httpx.ConnectError("index gone")]
+)
+async def test_a_plan_that_cannot_go_on_ends_the_run_with_its_own_error(
+    fake: FakeArtifactory, run: Run, error: Exception
+) -> None:
+    [file] = small(fake, 1)
+
+    async def plan() -> AsyncGenerator[Item]:
+        yield file.item()
+        raise error
+
+    with pytest.raises(type(error)) as caught:
+        await run.warmer().run(plan())
+    # The error itself, not a group of errors from the tasks of the run.
+    assert caught.value is error
+    # The file that was next in line was still fetched.
+    assert fake.holds(file)
 
 
 async def test_a_lost_connection_fails_the_file_not_the_run(

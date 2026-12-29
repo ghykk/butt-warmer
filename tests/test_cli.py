@@ -244,6 +244,20 @@ def test_status_before_any_run_creates_nothing(cli: Cli) -> None:
     assert not cli.state.exists()
 
 
+@pytest.mark.usefixtures("connected", "files")
+@pytest.mark.parametrize("command", ["status", "plan", "run", "probe"])
+def test_a_state_file_that_is_no_database_is_an_error_in_words(
+    cli: Cli, command: str
+) -> None:
+    text = "Not a database, whatever the name says. " * 30
+    cli.state.write_text(text, encoding="utf-8")
+    result = cli(command)
+    assert result.exit_code == 2
+    assert "Error: cannot use the state file" in result.stderr
+    assert "file is not a database" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 @pytest.mark.usefixtures("files")
 def test_a_plan_counts_what_a_run_would_fetch_and_fetches_nothing(
     cli: Cli, fake: FakeArtifactory

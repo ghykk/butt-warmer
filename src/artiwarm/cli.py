@@ -19,7 +19,7 @@ from artiwarm.artifactory import ArtifactoryError
 from artiwarm.config import ConfigError, Draft, read
 from artiwarm.console import Terminal, open_terminal, setup_logging
 from artiwarm.session import Session, open_session
-from artiwarm.state import StateLockedError
+from artiwarm.state import StateError
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +91,7 @@ def _launch(
 
     try:
         status = asyncio.run(launch(read(options.config)))
-    except (ConfigError, ArtifactoryError, StateLockedError) as error:
+    except (ConfigError, ArtifactoryError, StateError) as error:
         _fail(terminal, str(error))
     except httpx.HTTPError as error:
         _fail(terminal, f"cannot talk to Artifactory: {error!r}")
@@ -174,4 +174,8 @@ def status(ctx: typer.Context) -> None:
     if not draft.state.exists():
         terminal.out.print(f"No state file at {draft.state} yet: nothing has been run.")
         raise typer.Exit
-    raise typer.Exit(asyncio.run(commands.status(draft.state, terminal)))
+    try:
+        code = asyncio.run(commands.status(draft.state, terminal))
+    except StateError as error:
+        _fail(terminal, str(error))
+    raise typer.Exit(code)

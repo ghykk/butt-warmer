@@ -151,13 +151,14 @@ class Warmer:
     _attempted: int = 0
     _streak: int = 0
     _unverified: int = 0
-    _fatal: ArtifactoryError | None = None
+    _fatal: ArtifactoryError | httpx.HTTPError | None = None
 
     async def run(self, items: AsyncGenerator[Item]) -> Totals:
         """Cache the files in the order given, several at a time.
 
         Raises:
             ArtifactoryError: Artifactory will not work with us at all.
+            httpx.HTTPError: Planning lost its connection for good.
         """
         limits = self.cfg.limits
         deadline = self.clock() + limits.minutes_per_run * 60
@@ -177,8 +178,10 @@ class Warmer:
                         await slots.acquire()
                         task = tasks.create_task(self._guarded(item))
                         task.add_done_callback(lambda _: slots.release())
-            except ArtifactoryError as error:
+            except (ArtifactoryError, httpx.HTTPError) as error:
                 # The planner cannot go on. What is being fetched may finish.
+                # Raised from here, the error would also come out wrapped in
+                # a group, which no caller is prepared for.
                 self._fatal = self._fatal or error
         if self._fatal is not None:
             raise self._fatal

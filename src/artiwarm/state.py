@@ -3,9 +3,10 @@
 
 """What has been cached and what failed, kept in SQLite between runs."""
 
+import sqlite3
 import time
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -21,6 +22,9 @@ DAY: Final = 86400.0
 FIRST_RETRY: Final = DAY / 4
 LAST_RETRY: Final = 14 * DAY
 
+# The number of the file's format, kept in the file as SQLite's user_version.
+# A change that this code could not read raises it.
+FORMAT: Final = 1
 _SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS files (
   key TEXT PRIMARY KEY, project TEXT, version TEXT, filename TEXT, tier TEXT,
@@ -41,7 +45,11 @@ class _TopPackages(BaseModel):
     names: tuple[str, ...]
 
 
-class StateLockedError(Exception):
+class StateError(Exception):
+    """The state file cannot be used."""
+
+
+class StateLockedError(StateError):
     """Another run is using the same state file."""
 
 
@@ -300,7 +308,7 @@ class State:
 async def open_state(
     path: Path, *, exclusive: bool = False, clock: Callable[[], float] = time.time
 ) -> AsyncGenerator[State]:
-    """Open the state file, creating it if needed.
+    """Open the state file, creating it and its folder if needed.
 
     Args:
         path: The SQLite file.
@@ -309,21 +317,78 @@ async def open_state(
 
     Raises:
         StateLockedError: ``exclusive`` was asked for and somebody else has it.
+        StateError: The file cannot be opened, or is not a state file that
+            this version of the tool reads.
     """
-    lock = FileLock(path.with_name(f"{path.name}.lock")) if exclusive else None
-    if lock is not None:
+    with _folder_and_lock(path, exclusive=exclusive):
+        db = await _connect(path)
         try:
-            lock.acquire(blocking=False)
-        except Timeout:
-            msg = f"another artiwarm run is using {path}"
-            raise StateLockedError(msg) from None
-    try:
-        async with aiosqlite.connect(path, isolation_level=None) as db:
-            db.row_factory = aiosqlite.Row
-            await db.execute("PRAGMA journal_mode = WAL")
-            await db.execute("PRAGMA synchronous = NORMAL")
-            await db.executescript(_SCHEMA)
             yield State(db, clock)
+        finally:
+            await db.close()
+
+
+@contextmanager
+def _folder_and_lock(path: Path, *, exclusive: bool) -> Generator[None]:
+    """Make the folder of the state file and, if asked, keep other runs out."""
+    lock = FileLock(path.with_name(f"{path.name}.lock")) if exclusive else None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if lock is not None:
+            lock.acquire(blocking=False)
+    except Timeout:  # which is an OSError, so it has to come first
+        msg = f"another artiwarm run is using {path}"
+        raise StateLockedError(msg) from None
+    except OSError as error:
+        msg = f"cannot use the state file {path}: {error}"
+        raise StateError(msg) from None
+    try:
+        yield
     finally:
         if lock is not None:
             lock.release()
+
+
+async def _connect(path: Path) -> aiosqlite.Connection:
+    """Open the database, ready for use.
+
+    Raises:
+        StateError: The file cannot be opened, or is not a state file that
+            this version of the tool reads.
+    """
+    try:
+        db = await aiosqlite.connect(path, isolation_level=None)
+    except sqlite3.Error as error:
+        msg = f"cannot open the state file {path}: {error}"
+        raise StateError(msg) from None
+    db.row_factory = aiosqlite.Row
+    problem = await _prepare(db)
+    if problem:
+        await db.close()
+        msg = f"cannot use the state file {path}: {problem}"
+        raise StateError(msg)
+    return db
+
+
+async def _prepare(db: aiosqlite.Connection) -> str:
+    """Give the database the tables that it lacks.
+
+    Returns:
+        What is wrong with the file, or "" if it is ready for use.
+    """
+    try:
+        async with db.execute("PRAGMA user_version") as cursor:
+            row = await cursor.fetchone()
+        found = 0 if row is None else int(row[0])
+        if found > FORMAT:
+            return (
+                f"it has format {found}, written by a later artiwarm; "
+                f"this one reads up to format {FORMAT}"
+            )
+        await db.execute("PRAGMA journal_mode = WAL")
+        await db.execute("PRAGMA synchronous = NORMAL")
+        await db.executescript(_SCHEMA)
+        await db.execute(f"PRAGMA user_version = {FORMAT}")
+    except sqlite3.Error as error:
+        return str(error)
+    return ""
