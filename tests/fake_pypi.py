@@ -424,7 +424,7 @@ def serve(request: httpx.Request, content: bytes, ranges: Ranges) -> httpx.Respo
     wanted = request.headers.get("Range")
     total = len(content)
     if wanted is None or ranges == "ignored":
-        return httpx.Response(200, content=content)
+        return _unread(200, content, {})
     first, _, last = wanted.removeprefix("bytes=").partition("-")
     if first:
         start, end = int(first), min(int(last), total - 1)
@@ -442,7 +442,15 @@ def serve(request: httpx.Request, content: bytes, ranges: Ranges) -> httpx.Respo
     headers = {"Content-Range": f"bytes {start}-{end}/{total}"}
     if ranges == "no-content-range":
         del headers["Content-Range"]
-    return httpx.Response(206, content=body, headers=headers)
+    return _unread(206, body, headers)
+
+
+def _unread(status: int, body: bytes, headers: Mapping[str, str]) -> httpx.Response:
+    """Answer with a body that is still to be read, as that of a server is."""
+    length = {"Content-Length": str(len(body))}
+    return httpx.Response(
+        status, headers={**headers, **length}, stream=httpx.ByteStream(body)
+    )
 
 
 # -- configuration ------------------------------------------------------------

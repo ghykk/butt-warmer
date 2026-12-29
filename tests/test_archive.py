@@ -3,8 +3,10 @@
 
 """Tests of reading a few members out of remote wheels and sdists."""
 
+import bz2
 import gzip
 import io
+import lzma
 import tarfile
 import zipfile
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
@@ -17,13 +19,16 @@ from typing_extensions import override
 
 from artiwarm.archive import (
     KIB,
+    PART_LIMIT,
+    WHOLE_FILE_LIMIT,
     ZIP_TAIL,
+    TarMembers,
     _NotDownloadedError,
     _SparseFile,
     read_tar_members,
     read_zip_members,
 )
-from artiwarm.http import Http, new_client
+from artiwarm.http import READ_TIMEOUT, Http, new_client
 from tests.fake_pypi import (
     Ranges,
     core_metadata,
@@ -46,10 +51,29 @@ METADATA: Final = "demo-1.0.dist-info/METADATA"
 MODULE: Final = "demo/__init__.py"
 PKG_INFO: Final = "demo-1.0/PKG-INFO"
 
+PYPROJECT_NAME: Final = "demo-1.0/pyproject.toml"
+SETUP_CFG: Final = "demo-1.0/setup.cfg"
+
 # A module of this size makes a wheel longer than what the first request asks for.
 LONG: Final = 100_000
 # The first request, when the size of the file is not known.
 TAIL: Final = f"bytes=-{ZIP_TAIL}"
+# Where fields start in the entry that the directory of a zip file has for a member.
+NEEDED_VERSION: Final = 6
+FLAGS: Final = 8
+METHOD: Final = 10
+NAME: Final = 46
+# How long the header is that stands before the name and the data of a member.
+MEMBER_HEADER: Final = 30
+
+# How a tar file is compressed as a whole. bz2 packs blocks of 100 kB here, so
+# that half of a file of some size holds whole blocks.
+PACKED_AS: Final[Mapping[str, Callable[[bytes], bytes]]] = {
+    "tar": bytes,
+    "gz": gzip.compress,
+    "bz2": lambda data: bz2.compress(data, 1),
+    "xz": lzma.compress,
+}
 
 
 class Pieces(httpx.AsyncByteStream):
@@ -102,15 +126,27 @@ class Server:
     def answer(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.first:
-            return self.first.pop(0)
+            return unread(self.first.pop(0))
         if self.always is not None:
-            return self.always(request)
-        return serve(request, self.content, self.ranges)
+            return unread(self.always(request))
+        return unread(serve(request, self.content, self.ranges))
 
     @property
     def asked(self) -> list[str | None]:
         """The Range header of each request, None where there was none."""
         return [request.headers.get("Range") for request in self.requests]
+
+
+def unread(response: httpx.Response) -> httpx.Response:
+    """Return an answer whose body is still to be read, as a server's is.
+
+    httpx reads the body of a response that a test makes from bytes at once,
+    and such a body cannot be read again as it was sent.
+    """
+    if not response.is_stream_consumed:
+        return response
+    body = httpx.ByteStream(response.content)
+    return httpx.Response(response.status_code, headers=response.headers, stream=body)
 
 
 @pytest.fixture
@@ -166,25 +202,40 @@ def entry(
     return info
 
 
-def packed(*members: tuple[tarfile.TarInfo, bytes]) -> bytes:
-    """Build a ``.tar.gz`` file of members with exactly the names they are given."""
+def packed(
+    *members: tuple[tarfile.TarInfo, bytes],
+    how: str = "gz",
+    layout: int = tarfile.DEFAULT_FORMAT,
+) -> bytes:
+    """Build a tar file of members with exactly the names they are given.
+
+    Args:
+        *members: Each member and its content, in the order they are stored.
+        how: How the file is compressed, one of ``PACKED_AS``.
+        layout: The tar format, which decides how a long name is written.
+    """
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+    with tarfile.open(fileobj=buffer, mode="w:", format=layout) as archive:
         for info, content in members:
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content))
-    return buffer.getvalue()
+    return PACKED_AS[how](buffer.getvalue())
 
 
-def large_sdist(data: int = 2 * LONG) -> bytes:
+def large_sdist(data: int = 2 * LONG, how: str = "gz") -> bytes:
     """Build an sdist that starts with its metadata and ends with a setup.cfg."""
-    members = {
-        "PKG-INFO": CORE,
-        "pyproject.toml": PYPROJECT,
-        "src/demo/data.bin": noise(data),
-        "setup.cfg": b"[metadata]\n",
-    }
-    return sdist("demo", "1.0", members)
+    return packed(
+        (entry(PKG_INFO), CORE),
+        (entry(PYPROJECT_NAME), PYPROJECT),
+        (entry("demo-1.0/src/demo/data.bin"), noise(data)),
+        (entry(SETUP_CFG), b"[metadata]\n"),
+        how=how,
+    )
+
+
+def whole(members: Mapping[str, bytes]) -> TarMembers:
+    """Return what reading a tar file gives when nothing kept it from its end."""
+    return TarMembers(members, cut_off=False)
 
 
 def is_metadata(name: str) -> bool:
@@ -316,6 +367,61 @@ async def test_a_part_of_another_length_than_announced_ends_the_reading(
     assert server.asked == [TAIL]
 
 
+async def test_a_part_that_goes_on_beyond_what_was_announced_is_not_read_to_its_end(
+    server: Server, http: Http
+) -> None:
+    size = len(demo_wheel(payload=LONG))
+    body = Pieces(noise(10 * ZIP_TAIL))
+    headers = {"Content-Range": f"bytes {size - ZIP_TAIL}-{size - 1}/{size}"}
+    server.first.append(httpx.Response(206, headers=headers, stream=body))
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
+    assert body.sent == ZIP_TAIL + KIB
+    assert server.asked == [TAIL]
+
+
+async def test_a_whole_file_is_read_as_far_as_its_announced_length_and_no_further(
+    server: Server, http: Http
+) -> None:
+    content = demo_wheel(payload=LONG)
+    size = len(content)
+    body = Pieces(content + noise(10 * LONG))
+    server.first.append(
+        httpx.Response(200, headers={"Content-Length": str(size)}, stream=body)
+    )
+    # With the size known, a whole file of another size would not be taken.
+    found = await read_zip_members(http, WHEEL_URL, is_metadata, size)
+    assert found == {METADATA: CORE}
+    assert size <= body.sent < size + KIB
+    assert len(server.requests) == 1
+
+
+async def test_a_part_is_taken_as_it_was_sent_whatever_the_server_calls_its_encoding(
+    server: Server, http: Http
+) -> None:
+    content = demo_wheel(payload=LONG)
+    size = len(content)
+    headers = {
+        "Content-Range": f"bytes {size - ZIP_TAIL}-{size - 1}/{size}",
+        "Content-Encoding": "gzip",
+    }
+    body = Pieces(content[-ZIP_TAIL:])
+    server.first.append(httpx.Response(206, headers=headers, stream=body))
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) == {METADATA: CORE}
+
+
+@pytest.mark.parametrize(
+    ("status", "described"),
+    [(206, "bytes 0-9/100 x"), (206, "x bytes 0-9/100"), (416, "bytes */100 x")],
+)
+async def test_a_description_of_the_part_with_more_text_around_it_is_not_believed(
+    server: Server, http: Http, status: int, described: str
+) -> None:
+    headers = {"Content-Range": described}
+    server.first.append(httpx.Response(status, headers=headers, content=b"0123456789"))
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
+    assert server.asked == [TAIL]
+
+
 @pytest.mark.parametrize("headers", [{}, {"Content-Range": "bytes */*"}])
 async def test_a_refused_range_that_does_not_tell_the_size_ends_the_reading(
     server: Server, http: Http, headers: dict[str, str]
@@ -356,6 +462,16 @@ async def test_a_part_longer_than_a_part_may_be_is_not_read_but_tells_the_size(
     assert server.asked == [TAIL, f"bytes={size - ZIP_TAIL}-{size - 1}"]
 
 
+async def test_a_part_as_long_as_a_part_may_be_is_read(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", ZIP_TAIL)
+    server.content = demo_wheel(payload=LONG)
+    found = await read_zip_members(http, WHEEL_URL, is_metadata)
+    assert found == {METADATA: CORE}
+    assert server.asked == [TAIL]
+
+
 async def test_a_server_that_always_sends_a_wrong_part_is_not_asked_forever(
     server: Server, http: Http
 ) -> None:
@@ -385,6 +501,19 @@ async def test_a_connection_lost_in_the_middle_of_a_part_is_an_error(
     with pytest.raises(httpx.HTTPError, match="connection lost"):
         await read_zip_members(http, WHEEL_URL, is_metadata)
     assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize(("read_timeout", "waited"), [(None, READ_TIMEOUT), (7.5, 7.5)])
+async def test_every_request_for_a_part_waits_as_long_as_the_caller_says(
+    server: Server, http: Http, read_timeout: float | None, waited: float
+) -> None:
+    server.content = demo_wheel(payload=3 * LONG, metadata_first=True)
+    found = await read_zip_members(
+        http, WHEEL_URL, is_metadata, read_timeout=read_timeout
+    )
+    assert found == {METADATA: CORE}
+    patience = [request.extensions["timeout"]["read"] for request in server.requests]
+    assert patience == [waited, waited]
 
 
 # -- zip files: a size that the index told --------------------------------------
@@ -453,14 +582,43 @@ async def test_a_large_member_is_read_whole(server: Server, http: Http) -> None:
     assert found == {MODULE: noise(3 * LONG)}
 
 
-async def test_a_member_larger_than_a_part_may_be_is_not_asked_for(
-    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("room", "found_with_requests"),
+    [(0, ({"demo-1.0/src/demo.py": noise(LONG)}, 2)), (-1, (None, 1))],
+)
+async def test_a_member_is_asked_for_when_it_is_no_longer_than_a_part_may_be(
+    server: Server,
+    http: Http,
+    monkeypatch: pytest.MonkeyPatch,
+    room: int,
+    found_with_requests: tuple[Mapping[str, bytes] | None, int],
 ) -> None:
-    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", LONG)
-    server.content = demo_wheel(payload=3 * LONG)
-    found = await read_zip_members(http, WHEEL_URL, lambda name: name == MODULE)
-    assert found is None
-    assert server.asked == [TAIL]
+    members = {"src/demo.py": noise(LONG), "tests/data.bin": noise(LONG)}
+    server.content = content = zip_sdist("demo", "1.0", members)
+    # A member lasts from its header to that of the next one.
+    length = starts(content)["demo-1.0/tests/data.bin"]
+    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", length + room)
+    found = await read_zip_members(http, ZIP_URL, lambda name: "src" in name)
+    assert (found, len(server.requests)) == found_with_requests
+
+
+@pytest.mark.parametrize(("room", "left_out"), [(0, False), (-1, True)])
+async def test_a_member_that_unpacks_to_more_than_a_part_may_hold_is_left_out(
+    server: Server,
+    http: Http,
+    monkeypatch: pytest.MonkeyPatch,
+    room: int,
+    *,
+    left_out: bool,
+) -> None:
+    blank = bytes(LONG)
+    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", LONG + room)
+    server.content = zip_sdist("demo", "1.0", {"PKG-INFO": CORE, "blank.bin": blank})
+    found = await read_zip_members(http, ZIP_URL, everything)
+    expected = {PKG_INFO: CORE, "demo-1.0/blank.bin": blank}
+    if left_out:
+        del expected["demo-1.0/blank.bin"]
+    assert found == expected
 
 
 async def test_a_zip_file_without_a_wanted_member_gives_no_members(
@@ -481,6 +639,45 @@ async def test_a_file_that_is_not_a_zip_file_cannot_be_read(
 ) -> None:
     server.content = content
     assert await read_zip_members(http, WHEEL_URL, everything) is None
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {NEEDED_VERSION: b"\x40"},
+        {FLAGS: b"\x01"},
+        {METHOD: b"\x63"},
+        {FLAGS + 1: b"\x08", NAME: b"\xff"},
+    ],
+    ids=["format 6.4", "encrypted", "compression 99", "name not UTF-8 as stated"],
+)
+async def test_a_zip_file_with_an_entry_that_python_does_not_read_cannot_be_read(
+    server: Server, http: Http, damage: Mapping[int, bytes]
+) -> None:
+    content = bytearray(demo_wheel())
+    entry_at = content.rindex(METADATA.encode()) - NAME
+    for field_at, value in damage.items():
+        content[entry_at + field_at : entry_at + field_at + len(value)] = value
+    server.content = bytes(content)
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
+
+
+@pytest.mark.parametrize(
+    "packing", [zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2], ids=["deflate", "bz2"]
+)
+async def test_a_zip_file_with_damaged_data_in_a_wanted_member_cannot_be_read(
+    server: Server, http: Http, packing: int
+) -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", packing) as archive:
+        archive.writestr(METADATA, CORE)
+        archive.writestr(MODULE, b"")
+    content = bytearray(buffer.getvalue())
+    data_at = MEMBER_HEADER + len(METADATA)
+    content[data_at : data_at + 4] = b"\xff\xff\xff\xff"
+    server.content = bytes(content)
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
+    assert await read_zip_members(http, WHEEL_URL, lambda _: False) == {}
 
 
 @pytest.mark.parametrize("length", [20, 65_535])
@@ -511,23 +708,89 @@ async def test_a_directory_longer_than_the_end_asked_for_takes_one_more_request(
     ]
 
 
-async def test_as_many_members_are_read_as_there_are_requests_left_for(
+async def test_members_are_found_by_where_they_are_and_not_by_where_they_are_listed(
     server: Server, http: Http
 ) -> None:
-    server.content = scattered(5)
-    found = await read_zip_members(http, ZIP_URL, is_note)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(PKG_INFO, CORE)
+        archive.writestr("demo-1.0/src/demo.py", noise(LONG))
+        archive.writestr(PYPROJECT_NAME, PYPROJECT)
+        archive.writestr("demo-1.0/tests/data.bin", noise(LONG))
+        archive.filelist.reverse()
+    server.content = content = buffer.getvalue()
+    found = await read_zip_members(http, ZIP_URL, describes)
+    assert found == {PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT}
+    at = starts(content)
+    assert list(at) == [
+        "demo-1.0/tests/data.bin",
+        PYPROJECT_NAME,
+        "demo-1.0/src/demo.py",
+        PKG_INFO,
+    ]
+    assert server.asked == [
+        TAIL,
+        f"bytes=0-{at['demo-1.0/src/demo.py'] - 1}",
+        f"bytes={at[PYPROJECT_NAME]}-{at['demo-1.0/tests/data.bin'] - 1}",
+    ]
+
+
+@pytest.mark.parametrize("size_known", [False, True])
+async def test_a_zip_file_with_the_long_form_of_its_end_is_read(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch, *, size_known: bool
+) -> None:
+    with monkeypatch.context() as writing:
+        # zipfile then writes the form that a file with very many members needs.
+        writing.setattr("zipfile.ZIP_FILECOUNT_LIMIT", 1)
+        server.content = content = demo_wheel(payload=LONG)
+    assert b"PK\x06\x06" in content
+    size = len(content) if size_known else 0
+    assert await read_zip_members(http, WHEEL_URL, is_metadata, size) == {
+        METADATA: CORE
+    }
+    assert len(server.requests) == 1
+
+
+async def test_a_zip_file_with_other_bytes_in_front_of_it_is_read(
+    server: Server, http: Http
+) -> None:
+    front = b"#!/usr/bin/env python\n" + noise(5_000)
+    wheel_alone = demo_wheel(payload=3 * LONG, metadata_first=True)
+    server.content = front + wheel_alone
+    found = await read_zip_members(http, WHEEL_URL, is_metadata)
+    assert found == {METADATA: CORE}
+    module_at = len(front) + starts(wheel_alone)[MODULE]
+    assert server.asked == [TAIL, f"bytes={len(front)}-{module_at - 1}"]
+
+
+@pytest.mark.parametrize("size_known", [False, True])
+async def test_as_many_members_are_read_as_there_are_requests_left_for(
+    server: Server, http: Http, *, size_known: bool
+) -> None:
+    server.content = content = scattered(5)
+    size = len(content) if size_known else 0
+    found = await read_zip_members(http, ZIP_URL, is_note, size)
     assert found == {
         f"demo-1.0/notes/{number}.txt": f"note {number}".encode() for number in range(5)
     }
     assert len(server.requests) == 6
 
 
-async def test_a_zip_file_that_takes_too_many_requests_is_given_up_on(
-    server: Server, http: Http
+@pytest.mark.parametrize("size_known", [False, True])
+@pytest.mark.parametrize("count", [6, 12])
+async def test_a_zip_file_that_takes_more_than_six_requests_is_given_up_on_after_six(
+    server: Server, http: Http, count: int, *, size_known: bool
 ) -> None:
-    server.content = scattered(12)
-    assert await read_zip_members(http, ZIP_URL, is_note) is None
-    assert len(server.requests) <= 7
+    server.content = content = scattered(count)
+    size = len(content) if size_known else 0
+    assert await read_zip_members(http, ZIP_URL, is_note, size) is None
+    assert len(server.requests) == 6
+
+
+def test_the_limits_are_those_that_were_chosen_for_real_files() -> None:
+    assert ZIP_TAIL == 64 * 1024
+    assert PART_LIMIT == 8 * 1024 * 1024
+    assert WHOLE_FILE_LIMIT == 32 * 1024 * 1024
 
 
 # -- tar files ------------------------------------------------------------------
@@ -538,19 +801,69 @@ async def test_the_wanted_members_of_an_sdist_are_read_from_one_download(
 ) -> None:
     server.content = large_sdist()
     found = await read_tar_members(http, SDIST_URL, describes, never)
-    assert found == {
-        PKG_INFO: CORE,
-        "demo-1.0/pyproject.toml": PYPROJECT,
-        "demo-1.0/setup.cfg": b"[metadata]\n",
-    }
+    assert found == whole(
+        {PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT, SETUP_CFG: b"[metadata]\n"}
+    )
     assert server.asked == [None]
     assert server.requests[0].headers["Accept-Encoding"] == "identity"
 
 
-async def test_members_written_relative_to_here_are_named_plainly(
+@pytest.mark.parametrize("how", ["tar", "gz", "bz2", "xz"])
+async def test_a_tar_file_is_read_however_it_is_compressed(
+    server: Server, http: Http, how: str
+) -> None:
+    server.content = large_sdist(how=how)
+    found = await read_tar_members(http, SDIST_URL, describes, never)
+    assert found == whole(
+        {PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT, SETUP_CFG: b"[metadata]\n"}
+    )
+
+
+@pytest.mark.parametrize("how", ["tar", "gz", "bz2", "xz"])
+async def test_a_tar_file_that_is_cut_off_gives_the_members_that_are_whole(
+    server: Server, http: Http, how: str
+) -> None:
+    content = large_sdist(6 * LONG, how)
+    server.content = content[: len(content) // 2]
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    assert found == whole({PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT})
+
+
+async def test_of_a_tar_file_compressed_in_two_runs_the_first_is_read(
     server: Server, http: Http
 ) -> None:
-    server.content = packed((entry("./demo-1.0/PKG-INFO"), CORE))
+    plain = large_sdist(how="tar")
+    server.content = bz2.compress(plain[:LONG]) + bz2.compress(plain[LONG:])
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    assert found == whole({PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT})
+
+
+async def test_an_sdist_that_the_server_calls_encoded_is_read_as_it_is_stored(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 8 * KIB)
+    content = packed(
+        (entry(PKG_INFO), CORE),
+        (entry("demo-1.0/src/demo/blank.bin"), bytes(LONG)),
+        (entry(PYPROJECT_NAME), PYPROJECT),
+    )
+    assert len(content) < 8 * KIB
+    # Some servers say of a .tar.gz file that the response is compressed. Were
+    # it unpacked on arrival, more would come than a whole file may have.
+    headers = {"Content-Encoding": "gzip"}
+    server.first.append(httpx.Response(200, headers=headers, stream=Pieces(content)))
+    found = await read_tar_members(http, SDIST_URL, describes, never)
+    assert found == whole({PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT})
+
+
+@pytest.mark.parametrize(
+    ("name", "known_as"),
+    [("./demo-1.0/PKG-INFO", PKG_INFO), ("./.hidden/PKG-INFO", ".hidden/PKG-INFO")],
+)
+async def test_members_written_relative_to_here_are_named_plainly(
+    server: Server, http: Http, name: str, known_as: str
+) -> None:
+    server.content = packed((entry(name), CORE))
     seen: list[str] = []
 
     def select(name: str) -> bool:
@@ -558,8 +871,20 @@ async def test_members_written_relative_to_here_are_named_plainly(
         return True
 
     found = await read_tar_members(http, SDIST_URL, select, never)
-    assert found == {PKG_INFO: CORE}
-    assert seen == ["./demo-1.0/PKG-INFO"]
+    assert found == whole({known_as: CORE})
+    assert seen == [name]
+
+
+@pytest.mark.parametrize("layout", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT])
+async def test_a_member_with_a_name_too_long_for_a_plain_header_is_read(
+    server: Server, http: Http, layout: int
+) -> None:
+    long_name = f"demo-1.0/{'deep/' * 40}PKG-INFO"
+    server.content = packed(
+        (entry(long_name), CORE), (entry(SETUP_CFG), b"[metadata]\n"), layout=layout
+    )
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    assert found == whole({long_name: CORE, SETUP_CFG: b"[metadata]\n"})
 
 
 async def test_the_download_of_an_sdist_stops_once_enough_was_found(
@@ -572,7 +897,7 @@ async def test_the_download_of_an_sdist_stops_once_enough_was_found(
     found = await read_tar_members(
         http, SDIST_URL, describes, lambda members: len(members) == 2
     )
-    assert found == {PKG_INFO: CORE, "demo-1.0/pyproject.toml": PYPROJECT}
+    assert found == whole({PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT})
     assert body.sent == 4 * KIB
     assert len(content) > 2 * LONG
 
@@ -583,7 +908,7 @@ async def test_an_sdist_is_first_looked_into_after_a_quarter_of_a_mebibyte(
     body = Pieces(large_sdist(6 * LONG))
     server.first.append(httpx.Response(200, stream=body))
     found = await read_tar_members(http, SDIST_URL, describes, lambda _: True)
-    assert found == {PKG_INFO: CORE, "demo-1.0/pyproject.toml": PYPROJECT}
+    assert found == whole({PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT})
     assert body.sent == 256 * KIB
 
 
@@ -596,7 +921,8 @@ async def test_an_sdist_is_read_to_its_end_when_nothing_is_enough(
     server.first.append(httpx.Response(200, stream=body))
     found = await read_tar_members(http, SDIST_URL, describes, never)
     assert found is not None
-    assert found["demo-1.0/setup.cfg"] == b"[metadata]\n"
+    assert found.found[SETUP_CFG] == b"[metadata]\n"
+    assert not found.cut_off
     assert body.sent == len(content)
 
 
@@ -616,16 +942,57 @@ async def test_an_sdist_is_looked_into_after_ever_longer_stretches(
     assert looks == [KIB, 4 * KIB, 16 * KIB, 64 * KIB]
 
 
-async def test_the_download_of_an_sdist_stops_at_the_limit_for_a_whole_file(
+async def test_the_download_of_an_sdist_is_cut_off_at_the_limit_for_a_whole_file(
     server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("artiwarm.archive._TAR_FIRST_LOOK", KIB)
-    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 4 * KIB)
+    # Not a length at which the sdist would be looked into anyway.
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 8 * KIB)
     body = Pieces(large_sdist())
     server.first.append(httpx.Response(200, stream=body))
-    found = await read_tar_members(http, SDIST_URL, describes, never)
-    assert found == {PKG_INFO: CORE, "demo-1.0/pyproject.toml": PYPROJECT}
-    assert body.sent == 4 * KIB
+    looks: list[int] = []
+
+    def look(_: Mapping[str, bytes]) -> bool:
+        looks.append(body.sent)
+        return False
+
+    found = await read_tar_members(http, SDIST_URL, describes, look)
+    assert found == TarMembers(
+        {PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT}, cut_off=True
+    )
+    assert body.sent == 8 * KIB
+    assert looks == [KIB, 4 * KIB, 8 * KIB]
+
+
+async def test_an_sdist_with_enough_in_it_at_the_limit_is_not_cut_off(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 8 * KIB)
+    body = Pieces(large_sdist())
+    server.first.append(httpx.Response(200, stream=body))
+    found = await read_tar_members(http, SDIST_URL, describes, lambda _: True)
+    assert found == whole({PKG_INFO: CORE, PYPROJECT_NAME: PYPROJECT})
+    assert body.sent == 8 * KIB
+
+
+async def test_what_is_no_tar_file_up_to_the_limit_is_not_taken_for_one(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 8 * KIB)
+    body = Pieces(noise(LONG))
+    server.first.append(httpx.Response(200, stream=body))
+    assert await read_tar_members(http, SDIST_URL, everything, never) is None
+    assert body.sent == 8 * KIB
+
+
+@pytest.mark.parametrize(("read_timeout", "waited"), [(None, READ_TIMEOUT), (7.5, 7.5)])
+async def test_the_request_for_an_sdist_waits_as_long_as_the_caller_says(
+    server: Server, http: Http, read_timeout: float | None, waited: float
+) -> None:
+    server.content = large_sdist()
+    await read_tar_members(http, SDIST_URL, describes, never, read_timeout=read_timeout)
+    [request] = server.requests
+    assert request.extensions["timeout"]["read"] == waited
 
 
 @pytest.mark.parametrize("status", [206, 403, 404, 500])
@@ -639,23 +1006,40 @@ async def test_an_sdist_that_the_server_does_not_send_cannot_be_read(
 
 @pytest.mark.parametrize(
     "content",
-    [b"", noise(1_000), gzip.compress(noise(1_000)), demo_wheel()],
-    ids=["empty", "noise", "compressed noise", "wheel"],
+    [
+        b"",
+        noise(1_000),
+        gzip.compress(noise(1_000)),
+        demo_wheel(),
+        b"<!DOCTYPE html><html><body>Sign in to go on.</body></html>",
+        b"\x1f\x8b\x08",
+        b"LZIP\x01\x0c" + noise(1_000),
+        packed(),
+    ],
+    ids=[
+        "empty",
+        "noise",
+        "compressed noise",
+        "wheel",
+        "page",
+        "start of a gzip header",
+        "lzip",
+        "tar file without members",
+    ],
 )
-async def test_a_file_that_is_not_a_tar_file_has_no_members(
+async def test_what_holds_no_member_of_a_tar_file_is_not_taken_for_one(
     server: Server, http: Http, content: bytes
 ) -> None:
     server.content = content
-    assert await read_tar_members(http, SDIST_URL, everything, never) == {}
+    assert await read_tar_members(http, SDIST_URL, everything, never) is None
 
 
-async def test_an_sdist_that_is_cut_off_gives_the_members_that_are_whole(
+async def test_a_tar_file_without_a_wanted_member_gives_no_members(
     server: Server, http: Http
 ) -> None:
-    content = large_sdist()
-    server.content = content[: len(content) // 2]
-    found = await read_tar_members(http, SDIST_URL, everything, never)
-    assert found == {PKG_INFO: CORE, "demo-1.0/pyproject.toml": PYPROJECT}
+    server.content = large_sdist()
+    found = await read_tar_members(http, SDIST_URL, lambda _: False, never)
+    assert found == whole({})
 
 
 async def test_members_of_an_sdist_larger_than_a_part_may_be_are_left_out(
@@ -665,7 +1049,7 @@ async def test_members_of_an_sdist_larger_than_a_part_may_be_are_left_out(
     members = {"fits": noise(1_000), "large": noise(1_001), "PKG-INFO": CORE}
     server.content = sdist("demo", "1.0", members)
     found = await read_tar_members(http, SDIST_URL, everything, never)
-    assert found == {"demo-1.0/fits": noise(1_000), PKG_INFO: CORE}
+    assert found == whole({"demo-1.0/fits": noise(1_000), PKG_INFO: CORE})
 
 
 async def test_folders_and_links_in_an_sdist_are_not_members_to_read(
@@ -673,12 +1057,13 @@ async def test_folders_and_links_in_an_sdist_are_not_members_to_read(
 ) -> None:
     server.content = packed(
         (entry("demo-1.0", tarfile.DIRTYPE), b""),
-        (entry(PKG_INFO), CORE),
         (entry("demo-1.0/soft", tarfile.SYMTYPE, "PKG-INFO"), b""),
         (entry("demo-1.0/hard", tarfile.LNKTYPE, PKG_INFO), b""),
+        (entry(PKG_INFO), CORE),
+        (entry(SETUP_CFG), b"[metadata]\n"),
     )
     found = await read_tar_members(http, SDIST_URL, everything, never)
-    assert found == {PKG_INFO: CORE}
+    assert found == whole({PKG_INFO: CORE, SETUP_CFG: b"[metadata]\n"})
 
 
 async def test_a_server_that_cannot_be_reached_for_an_sdist_is_an_error(

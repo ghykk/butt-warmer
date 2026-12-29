@@ -5,8 +5,8 @@
 
 A wheel is a zip file whose directory sits at its end, so its metadata can be
 had with HTTP Range requests for a few kilobytes of a file of any size. An
-sdist is a compressed tar stream that can only be read from the start, so a
-bounded part of it is downloaded.
+sdist is mostly a tar file, compressed as a whole or not at all, that can only
+be read from its start, so a bounded part of it is downloaded.
 """
 
 import asyncio
@@ -16,7 +16,7 @@ import tarfile
 import zipfile
 import zlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, Self
 
 import httpx
@@ -33,7 +33,8 @@ ZIP_TAIL: Final = 64 * KIB
 WHOLE_FILE_LIMIT: Final = 32 * MIB
 # No metadata file or zip directory is larger than this.
 PART_LIMIT: Final = 8 * MIB
-# The directory, then one request per wanted member, and some slack.
+# For one zip file: the directory, then one request per wanted member, and
+# some slack.
 _MAX_REQUESTS: Final = 6
 # A stream is unpacked from its start at every look, so looks are spaced out.
 _TAR_FIRST_LOOK: Final = 256 * KIB
@@ -41,8 +42,42 @@ _TAR_LOOK_GROWTH: Final = 4
 _CONTENT_RANGE: Final = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 _UNSATISFIED_RANGE: Final = re.compile(r"bytes \*/(\d+)")
 _IDENTITY: Final = {"Accept-Encoding": "identity"}
+# What zipfile raises for a file it cannot read. Damaged data is a zlib.error,
+# or an OSError in a member packed with bz2. A member that claims more data
+# than the file has was an EOFError before zipfile looked for members that
+# overlap. A compression or a format version that Python does not know is a
+# NotImplementedError, which is a RuntimeError like the one for an encrypted
+# member. A name that is not in the encoding its flag states is a
+# UnicodeDecodeError, which is a ValueError.
+_UNREADABLE_ZIP: Final = (
+    zipfile.BadZipFile,
+    zlib.error,
+    EOFError,
+    RuntimeError,
+    ValueError,
+    OSError,
+)
+# tarfile makes a TarError of most failures, but not of all: a stream that ends
+# inside its gzip header is a TypeError, and data after the end of a bz2 or xz
+# stream is an EOFError.
+_UNREADABLE_TAR: Final = (tarfile.TarError, EOFError, OSError, TypeError, zlib.error)
 
 Select = Callable[[str], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class TarMembers:
+    """What the downloaded start of a remote tar file holds.
+
+    Attributes:
+        found: The content of each selected member that was found, by name.
+        cut_off: Whether the download was stopped at ``WHOLE_FILE_LIMIT``
+            before enough was found. What is missing may then still be in
+            the file.
+    """
+
+    found: Mapping[str, bytes]
+    cut_off: bool
 
 
 class _NotDownloadedError(Exception):
@@ -109,45 +144,120 @@ class _SparseFile:
         raise _NotDownloadedError(start, end)
 
 
+class _Remote:
+    """A file on a server, of which a few parts may be asked for.
+
+    Attributes:
+        requests_left: How many more requests may be made for the file.
+    """
+
+    def __init__(self, http: Http, url: str, read_timeout: float | None) -> None:
+        self._http = http
+        self._url = url
+        self._read_timeout = read_timeout
+        self.requests_left = _MAX_REQUESTS
+
+    async def part(self, spec: str) -> _Part | None:
+        """Fetch a byte range, or the whole file when the server ignores Range.
+
+        Returns:
+            The bytes that came, which need not be the ones asked for. Without
+            any bytes the part still tells the size of the file. None when the
+            server gave neither.
+        """
+        self.requests_left -= 1
+        headers = {**_IDENTITY, "Range": spec}
+        async with self._http.stream(
+            "GET", self._url, headers=headers, read_timeout=self._read_timeout
+        ) as response:
+            content_range = response.headers.get("Content-Range", "")
+            if response.status_code == httpx.codes.PARTIAL_CONTENT:
+                match = _CONTENT_RANGE.fullmatch(content_range)
+                if match is None:
+                    return None
+                start, end, total = (int(number) for number in match.groups())
+                length = end - start + 1
+                if not 0 < length <= PART_LIMIT or end >= total:
+                    return _Part.size_only(total)
+                data = await _body(response, length + 1)
+                # Otherwise Artifactory has sent more or fewer bytes than it
+                # announced. One byte more is enough to see that.
+                return _Part(start, total, data) if len(data) == length else None
+            if response.status_code == httpx.codes.REQUESTED_RANGE_NOT_SATISFIABLE:
+                # PyPI's answer when the file is shorter than the end asked for.
+                match = _UNSATISFIED_RANGE.fullmatch(content_range)
+                return None if match is None else _Part.size_only(int(match[1]))
+            if response.status_code == httpx.codes.OK:
+                announced = response.headers.get("Content-Length", "")
+                if announced.isdecimal() and int(announced) <= WHOLE_FILE_LIMIT:
+                    # The file ends where the server said it would.
+                    data = (await _body(response, int(announced)))[: int(announced)]
+                    return _Part(0, len(data), data)
+            return None
+
+
+async def _body(response: httpx.Response, stop_at: int) -> bytes:
+    """Read a body until it ends or this many bytes of it have come.
+
+    So a server that sends more than it announced is not read to its end. The
+    body is taken as it was sent, which is how the headers count its length.
+    """
+    data = bytearray()
+    async for piece in response.aiter_raw():
+        data += piece
+        if len(data) >= stop_at:
+            break
+    return bytes(data)
+
+
 async def read_zip_members(
-    http: Http, url: str, select: Select, size: int = 0
+    http: Http,
+    url: str,
+    select: Select,
+    size: int = 0,
+    *,
+    read_timeout: float | None = None,
 ) -> Mapping[str, bytes] | None:
     """Read the selected members of a remote zip file with Range requests.
 
     Args:
         http: The client for the server that has the file.
         url: The file's URL.
-        select: Says for a member name whether its content is wanted.
+        select: Says for a member name whether its content is wanted. A member
+            that unpacks to more than ``PART_LIMIT`` is left out all the same.
         size: The size of the file, if the index told it.
+        read_timeout: Seconds to wait for more data, if not the default.
 
     Returns:
         The content of each selected member by name, or None when the file
         cannot be read this way: the server neither honours Range nor offers
-        a file small enough to take whole, or it is not a zip file.
+        a file small enough to take whole, the members take more requests
+        than are made for one file, or it is not a zip file that Python reads.
 
     Raises:
         httpx.HTTPError: The transport failed.
     """
-    sparse = await _open(http, url, size)
+    remote = _Remote(http, url, read_timeout)
+    sparse = await _open(remote, size)
     if sparse is None:
         return None
-    for _ in range(_MAX_REQUESTS):
+    # Every round but the last spends a request, of which there are only a few.
+    while True:
         try:
             return _zip_members(sparse, select)
         except _NotDownloadedError as gap:
-            if not await _fill(http, url, sparse, gap):
-                break
-        except zipfile.BadZipFile:
-            break
-    return None
+            if not remote.requests_left or not await _fill(remote, sparse, gap):
+                return None
+        except _UNREADABLE_ZIP:
+            return None
 
 
-async def _open(http: Http, url: str, size: int) -> _SparseFile | None:
+async def _open(remote: _Remote, size: int) -> _SparseFile | None:
     """Start on a remote file, with its last bytes if the size is not known."""
     if size:
         return _SparseFile(size)
     # Some servers get this form of Range wrong, but every answer tells the size.
-    first = await _get_range(http, url, f"bytes=-{ZIP_TAIL}")
+    first = await remote.part(f"bytes=-{ZIP_TAIL}")
     if first is None:
         return None
     sparse = _SparseFile(first.total)
@@ -155,9 +265,7 @@ async def _open(http: Http, url: str, size: int) -> _SparseFile | None:
     return sparse
 
 
-async def _fill(
-    http: Http, url: str, sparse: _SparseFile, gap: _NotDownloadedError
-) -> bool:
+async def _fill(remote: _Remote, sparse: _SparseFile, gap: _NotDownloadedError) -> bool:
     """Download a part that was missed; False when the server does not give it."""
     start, end = gap.start, gap.end
     tail = max(0, sparse.size - ZIP_TAIL)
@@ -165,7 +273,7 @@ async def _fill(
         start, end = min(start, tail), sparse.size
     if end - start > PART_LIMIT:
         return False
-    part = await _get_range(http, url, f"bytes={start}-{end - 1}")
+    part = await remote.part(f"bytes={start}-{end - 1}")
     if part is None or part.total != sparse.size:
         return False
     sparse.add(part.start, part.data)
@@ -178,7 +286,7 @@ def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
         infos = sorted(archive.infolist(), key=lambda info: info.header_offset)
         found: dict[str, bytes] = {}
         for position, info in enumerate(infos):
-            if not select(info.filename):
+            if not select(info.filename) or info.file_size > PART_LIMIT:
                 continue
             # A member lasts until the next one starts, or until the directory.
             end = (
@@ -192,90 +300,81 @@ def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
         return found
 
 
-async def _get_range(http: Http, url: str, spec: str) -> _Part | None:
-    """Fetch a byte range, or the whole file when the server ignores Range.
-
-    Returns:
-        The bytes that came, which need not be the ones asked for. Without
-        any bytes the part still tells the size of the file. None when the
-        server gave neither.
-    """
-    headers = {**_IDENTITY, "Range": spec}
-    async with http.stream("GET", url, headers=headers) as response:
-        content_range = response.headers.get("Content-Range", "")
-        if response.status_code == httpx.codes.PARTIAL_CONTENT:
-            match = _CONTENT_RANGE.fullmatch(content_range)
-            if match is None:
-                return None
-            start, end, total = (int(number) for number in match.groups())
-            length = end - start + 1
-            if not 0 < length <= PART_LIMIT or end >= total:
-                return _Part.size_only(total)
-            data = await response.aread()
-            # Artifactory has sent more or fewer bytes than it announced.
-            return _Part(start, total, data) if len(data) == length else None
-        if response.status_code == httpx.codes.REQUESTED_RANGE_NOT_SATISFIABLE:
-            # PyPI's answer when the file is shorter than the end asked for.
-            match = _UNSATISFIED_RANGE.fullmatch(content_range)
-            return None if match is None else _Part.size_only(int(match[1]))
-        if response.status_code == httpx.codes.OK:
-            length = response.headers.get("Content-Length", "")
-            if length.isdecimal() and int(length) <= WHOLE_FILE_LIMIT:
-                data = await response.aread()
-                return _Part(0, len(data), data)
-        return None
-
-
 async def read_tar_members(
-    http: Http, url: str, select: Select, enough: Callable[[Mapping[str, bytes]], bool]
-) -> Mapping[str, bytes] | None:
-    """Read the selected members of a remote ``.tar.gz`` file from its start.
+    http: Http,
+    url: str,
+    select: Select,
+    enough: Callable[[Mapping[str, bytes]], bool],
+    *,
+    read_timeout: float | None = None,
+) -> TarMembers | None:
+    """Read the selected members of a remote tar file from its start.
 
-    The download stops once what was found is enough, and at
-    ``WHOLE_FILE_LIMIT`` at the latest.
+    How the file is compressed, if it is, is told from its first bytes. The
+    download stops once what was found is enough, and at the latest with the
+    piece of the body that reaches ``WHOLE_FILE_LIMIT``.
 
     Args:
         http: The client for the server that has the file.
         url: The file's URL.
-        select: Says for a member name whether its content is wanted.
+        select: Says for a member name whether its content is wanted. A member
+            larger than ``PART_LIMIT`` is left out all the same.
         enough: Says for the members found so far whether to stop there.
+        read_timeout: Seconds to wait for more data, if not the default.
 
     Returns:
-        The content of each selected member that was found, or None when the
-        server did not send the file.
+        What was found, or None when the server did not send the file or what
+        it sent is not a tar file that Python reads: not one member of any
+        kind could be made out in all that was downloaded.
 
     Raises:
         httpx.HTTPError: The transport failed.
     """
-    async with http.stream("GET", url, headers=_IDENTITY) as response:
+    async with http.stream(
+        "GET", url, headers=_IDENTITY, read_timeout=read_timeout
+    ) as response:
         if response.status_code != httpx.codes.OK:
             return None
         data = bytearray()
-        look_at = _TAR_FIRST_LOOK
-        async for chunk in response.aiter_bytes():
-            data += chunk
-            if len(data) >= look_at:
-                found = await asyncio.to_thread(_tar_members, bytes(data), select)
-                if enough(found) or len(data) >= WHOLE_FILE_LIMIT:
-                    return found
-                look_at *= _TAR_LOOK_GROWTH
+        look_at = min(_TAR_FIRST_LOOK, WHOLE_FILE_LIMIT)
+        # The body as it is stored: some servers name the compression of the
+        # file itself as the encoding of the response.
+        async for piece in response.aiter_raw():
+            data += piece
+            if len(data) < look_at:
+                continue
+            members = await asyncio.to_thread(_tar_members, bytes(data), select)
+            if members is not None and enough(members.found):
+                return members
+            if len(data) >= WHOLE_FILE_LIMIT:
+                return None if members is None else replace(members, cut_off=True)
+            look_at = min(look_at * _TAR_LOOK_GROWTH, WHOLE_FILE_LIMIT)
     return await asyncio.to_thread(_tar_members, bytes(data), select)
 
 
-def _tar_members(data: bytes, select: Select) -> dict[str, bytes]:
-    """Extract what a possibly cut off ``.tar.gz`` stream holds."""
+def _tar_members(data: bytes, select: Select) -> TarMembers | None:
+    """Extract what a tar stream holds that may have been cut off or damaged.
+
+    Returns:
+        The selected members that are whole, or None when the data does not
+        even start as a tar stream does.
+    """
     found: dict[str, bytes] = {}
+    is_tar = False
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r|gz") as archive:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r|*") as archive:
             for member in archive:
-                if not member.isfile() or not select(member.name):
-                    continue
-                if member.size > PART_LIMIT:
-                    continue
-                content = archive.extractfile(member)
+                is_tar = True
+                wanted = (
+                    member.isfile()
+                    and select(member.name)
+                    and member.size <= PART_LIMIT
+                )
+                # A link cannot be read from a stream, so it is not asked for.
+                content = archive.extractfile(member) if wanted else None
                 if content is not None:
                     found[member.name.removeprefix("./")] = content.read()
-    except (tarfile.TarError, EOFError, OSError, zlib.error):
-        # The stream was cut off, or is not a tar file. What was read counts.
+    except _UNREADABLE_TAR:
+        # What was read before the stream ended or went wrong counts.
         pass
-    return found
+    return TarMembers(found, cut_off=False) if is_tar else None

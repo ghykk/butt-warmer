@@ -11,24 +11,28 @@ pyproject.toml, all of which are read from the archive without building it.
 
 Reading from PyPI changes nothing. Reading a wheel or sdist through Artifactory
 makes Artifactory cache that file, so it only happens when the caller allows it.
+
+What was read is kept in the state file. What had to be assumed because a
+source failed is not, so that the next run reads it again.
 """
 
 import hashlib
 import logging
 import tomllib
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Self
+from typing import Final, Self, TypeVar
 from urllib.parse import quote
 
 import httpx
 from packaging.markers import InvalidMarker, Marker
-from packaging.metadata import parse_email
+from packaging.metadata import RawMetadata, parse_email
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from artiwarm.archive import read_tar_members, read_zip_members
 from artiwarm.artifactory import Artifactory
@@ -47,10 +51,17 @@ _STATIC_METADATA: Final = Version("2.2")
 _PKG_INFO: Final = "PKG-INFO"
 _PYPROJECT: Final = "pyproject.toml"
 _REQUIRES_TXT: Final = "requires.txt"
+# The egg-info folder of an sdist is at its top, or one folder below as in src.
+_EGG_INFO_DEPTH: Final = 2
 # Stop asking Artifactory for unadvertised .metadata files after this many
 # misses without a hit, and stop asking PyPI after this many failures in a row.
 _BLIND_TRIES: Final = 3
 _PYPI_FAILURES: Final = 3
+# What a request raises when its server gives no answer: the transport failed,
+# or httpx does not take the URL, which is not an HTTPError.
+_NO_ANSWER: Final = (httpx.HTTPError, httpx.InvalidURL)
+
+_Read = TypeVar("_Read")
 
 UNREADABLE: Final = "files whose dependencies could not be read"
 READ_THROUGH_ARTIFACTORY: Final = (
@@ -64,7 +75,9 @@ BUILD_UNKNOWN: Final = (
 
 
 class _Stored(BaseModel):
-    """The shape of a metadata record in the state file."""
+    """The shape of a metadata record in the state file, and no other."""
+
+    model_config = ConfigDict(extra="forbid")
 
     requires: list[str] = []
     requires_python: str = ""
@@ -127,6 +140,39 @@ class _CoreMetadata:
     static: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _Source:
+    """A server that has a file itself.
+
+    Attributes:
+        http: The client for the server.
+        url: The file's address there.
+        read_timeout: Seconds to wait for more of the file, if not the default.
+    """
+
+    http: Http
+    url: str
+    read_timeout: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Sdist:
+    """What was read of an sdist.
+
+    Attributes:
+        members: PKG-INFO, requires.txt and pyproject.toml by these names, as
+            far as they were found.
+        complete: Whether all that the sdist says was seen. It was not when no
+            source served the sdist, or when its download was cut off.
+    """
+
+    members: Mapping[str, bytes]
+    complete: bool
+
+
+_UNREAD: Final = _Sdist({}, complete=False)
+
+
 def _requirements(texts: Sequence[str]) -> tuple[Requirement, ...]:
     """Parse requirement strings, leaving out what is not a valid requirement."""
     found: list[Requirement] = []
@@ -149,7 +195,10 @@ def _specifier(text: str) -> SpecifierSet | None:
 
 def parse_core_metadata(data: bytes) -> _CoreMetadata:
     """Read the dependency fields of a METADATA or PKG-INFO file."""
-    raw, _ = parse_email(data)
+    return _dependency_fields(parse_email(data)[0])
+
+
+def _dependency_fields(raw: RawMetadata) -> _CoreMetadata:
     dynamic = {field.lower() for field in raw.get("dynamic", [])}
     try:
         version = Version(raw.get("metadata_version", "1.0"))
@@ -168,7 +217,9 @@ def parse_build_requires(pyproject: bytes | None) -> tuple[Requirement, ...]:
         return DEFAULT_BUILD_REQUIRES
     try:
         document = _Pyproject.model_validate(tomllib.loads(pyproject.decode()))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValidationError):
+    except (ValueError, RecursionError):
+        # Not UTF-8, not TOML or not of this shape, each a ValueError of its
+        # own, or more than tomllib takes: a huge number, or too deep nesting.
         return DEFAULT_BUILD_REQUIRES
     if document.build_system is None:
         return DEFAULT_BUILD_REQUIRES
@@ -234,15 +285,56 @@ def _intact(data: bytes, sha256: str) -> bool:
     return not sha256 or hashlib.sha256(data).hexdigest() == sha256
 
 
+def _describes(raw: RawMetadata, wheel: DistFile) -> bool:
+    """Whether core metadata is that of a wheel, going by name and version."""
+    if "metadata_version" not in raw:
+        return False
+    try:
+        version = Version(raw.get("version", ""))
+    except InvalidVersion:
+        return False
+    project = wheel.filename.partition("-")[0]
+    named = canonicalize_name(raw.get("name", "")) == canonicalize_name(project)
+    return named and version == wheel.version
+
+
+def _metadata_file(response: httpx.Response, wheel: DistFile) -> _CoreMetadata | None:
+    """Read the answer to a request for the ``.metadata`` file of a wheel.
+
+    Returns:
+        The dependency fields, or None when the answer is not believed: it is
+        not the file, it has another digest than the index gave, or it is not
+        the core metadata of this wheel but, say, a page that asks to sign in.
+    """
+    if response.status_code != httpx.codes.OK:
+        return None
+    if not _intact(response.content, wheel.metadata_sha256):
+        return None
+    raw, _ = parse_email(response.content)
+    return _dependency_fields(raw) if _describes(raw, wheel) else None
+
+
 def _is_wheel_metadata(name: str) -> bool:
     directory, _, filename = name.partition("/")
     return filename == "METADATA" and directory.endswith(".dist-info")
 
 
 def _is_sdist_member(name: str) -> bool:
-    _, found, path = name.removeprefix("./").partition("/")
-    at_top = path in {_PKG_INFO, _PYPROJECT}
-    return bool(found) and (at_top or path.endswith(f".egg-info/{_REQUIRES_TXT}"))
+    """Whether a member of an sdist says what the sdist depends on.
+
+    PKG-INFO and pyproject.toml do at the top of the sdist only, and
+    requires.txt does in an egg-info folder there or one folder below. A
+    deeper one belongs to a bundled project or to test data.
+    """
+    _, _, path = name.removeprefix("./").partition("/")
+    *folders, filename = path.split("/")
+    if not folders:
+        return filename in {_PKG_INFO, _PYPROJECT}
+    return (
+        filename == _REQUIRES_TXT
+        and len(folders) <= _EGG_INFO_DEPTH
+        and folders[-1].endswith(".egg-info")
+    )
 
 
 class MetadataReader:
@@ -278,6 +370,7 @@ class MetadataReader:
         self._blind_hits = 0
         self._blind_misses = 0
         self._pypi_failures = 0
+        self._pypi_given_up = False
 
     async def read(
         self, file: DistFile, siblings: Sequence[DistFile] = ()
@@ -285,10 +378,22 @@ class MetadataReader:
         """Return what a file depends on, or None when no source could say.
 
         Args:
-            file: The wheel or sdist.
+            file: The wheel or sdist. Its URL is where Artifactory serves it,
+                and ``has_metadata`` says whether Artifactory offers the
+                metadata file next to it.
             siblings: The other files of the same release. A wheel among them
                 stands in for an sdist whose own metadata is not conclusive.
         """
+        found = await self._read(file, siblings)
+        if found is None:
+            self._stats[UNREADABLE] += 1
+            log.debug("no source for the dependencies of %s", file.filename)
+        return found
+
+    async def _read(
+        self, file: DistFile, siblings: Sequence[DistFile] = ()
+    ) -> Dependencies | None:
+        """Look in the state and then at the sources, and keep what was read."""
         key = (
             f"sha256={file.metadata_sha256}" if file.metadata_sha256 else file.filename
         )
@@ -297,32 +402,28 @@ class MetadataReader:
         if stored is not None:
             return stored
         if file.is_wheel:
-            found = await self._wheel(file)
+            found, assumed = await self._wheel(file), False
         else:
-            found = await self._sdist(file, siblings)
-        if found is None:
-            self._stats[UNREADABLE] += 1
-            log.debug("no source for the dependencies of %s", file.filename)
-        else:
+            found, assumed = await self._sdist(file, siblings)
+        if found is not None and not assumed:
             await self._state.set_metadata(key, found.to_text())
         return found
 
     # -- wheels -----------------------------------------------------------
 
     async def _wheel(self, file: DistFile) -> Dependencies | None:
-        data = (
+        core = (
             await self._metadata_file_from_artifactory(file)
             or await self._metadata_file_from_pypi(file)
             or await self._metadata_from_wheel(file)
         )
-        if data is None:
+        if core is None:
             return None
-        core = parse_core_metadata(data)
         return Dependencies(core.requires, core.requires_python)
 
-    async def _metadata_file_from_artifactory(self, file: DistFile) -> bytes | None:
-        if not file.url.startswith(self._art.cfg.url):
-            return None  # the page came from PyPI, which is asked next
+    async def _metadata_file_from_artifactory(
+        self, file: DistFile
+    ) -> _CoreMetadata | None:
         blind = not file.has_metadata
         if blind and self._blind_misses >= _BLIND_TRIES and not self._blind_hits:
             return None
@@ -330,129 +431,178 @@ class MetadataReader:
             response = await self._art.http.request(
                 "GET", f"{file.url}.metadata", retries=1
             )
-        except httpx.HTTPError:
+        except _NO_ANSWER:
             return None
-        ok = response.status_code == httpx.codes.OK
+        core = _metadata_file(response, file)
         if blind:
-            self._blind_hits += ok
-            self._blind_misses += not ok
-        intact = ok and _intact(response.content, file.metadata_sha256)
-        return response.content if intact else None
+            self._blind_hits += core is not None
+            self._blind_misses += core is None
+        return core
 
-    async def _metadata_file_from_pypi(self, file: DistFile) -> bytes | None:
+    async def _metadata_file_from_pypi(self, file: DistFile) -> _CoreMetadata | None:
         if (pypi := self._usable_pypi()) is None:
             return None
         try:
             response = await pypi.request(
                 "GET", f"{self._pypi_url(file)}.metadata", retries=1
             )
-        except httpx.HTTPError:
-            self._pypi_failed()
+        except _NO_ANSWER:
+            self._failed(pypi)
             return None
-        self._pypi_failures = 0
-        ok = response.status_code == httpx.codes.OK
-        intact = ok and _intact(response.content, file.metadata_sha256)
-        return response.content if intact else None
+        self._answered(pypi)
+        return _metadata_file(response, file)
 
-    async def _metadata_from_wheel(self, file: DistFile) -> bytes | None:
-        for http, url in self._file_sources(file):
-            try:
-                members = await read_zip_members(
-                    http, url, _is_wheel_metadata, file.size
-                )
-            except httpx.HTTPError:
-                self._note_failure(http)
-                continue
-            if members:
-                return next(iter(members.values()))
-        return None
+    async def _metadata_from_wheel(self, file: DistFile) -> _CoreMetadata | None:
+        def read(source: _Source) -> Awaitable[Mapping[str, bytes] | None]:
+            return read_zip_members(
+                source.http,
+                source.url,
+                _is_wheel_metadata,
+                file.size,
+                read_timeout=source.read_timeout,
+            )
+
+        # The first source that serves the wheel has all of it, so a wheel
+        # without METADATA there is not looked for anywhere else.
+        members = await self._from_first_source(file, read)
+        data = next(iter(members.values()), None) if members else None
+        return None if data is None else parse_core_metadata(data)
 
     # -- sdists -----------------------------------------------------------
 
     async def _sdist(
         self, file: DistFile, siblings: Sequence[DistFile]
-    ) -> Dependencies | None:
-        members = await self._sdist_members(file)
-        info = members.get(_PKG_INFO) if members else None
-        core = None if info is None else parse_core_metadata(info)
-        if core is None or not (core.static or core.requires):
-            # PKG-INFO does not settle the dependencies.
-            if members is not None and _REQUIRES_TXT in members:
-                core = _CoreMetadata(
-                    parse_requires_txt(members[_REQUIRES_TXT]),
-                    None if core is None else core.requires_python,
-                    static=False,
-                )
-            elif (sibling := await self._sibling(siblings)) is not None:
-                core = sibling
-            elif core is not None:
-                # Only running its setup.py would tell, which is not done.
-                self._stats[UNSTATED] += 1
+    ) -> tuple[Dependencies | None, bool]:
+        """Work out what an sdist depends on and what building it needs.
+
+        Returns:
+            The dependencies, if anything says them, and whether a part of
+            them had to be assumed because a source failed.
+        """
+        sdist = await self._sdist_members(file)
+        core, assumed = await self._sdist_requires(sdist.members, siblings)
         if core is None:
-            return None
-        if members is None:
+            return None, False
+        pyproject = sdist.members.get(_PYPROJECT)
+        if pyproject is None and not sdist.complete:
+            # It may be in the part of the sdist that was not seen.
             self._stats[BUILD_UNKNOWN] += 1
-        pyproject = None if members is None else members.get(_PYPROJECT)
-        return Dependencies(
+        found = Dependencies(
             core.requires, core.requires_python, parse_build_requires(pyproject)
         )
+        return found, assumed or not sdist.complete
 
-    async def _sibling(self, siblings: Sequence[DistFile]) -> _CoreMetadata | None:
-        """Take the dependencies from a wheel of the same release.
+    async def _sdist_requires(
+        self, members: Mapping[str, bytes], siblings: Sequence[DistFile]
+    ) -> tuple[_CoreMetadata | None, bool]:
+        """Say what an sdist requires, from its own files or a sibling wheel.
 
-        A wheel for whatever platform almost always states the same as the
-        sdist would, markers included.
+        Returns:
+            The requirements, if anything says them, and whether they are
+            assumed to be none only because a sibling wheel could not be read.
         """
+        info = members.get(_PKG_INFO)
+        core = None if info is None else parse_core_metadata(info)
+        if core is not None and (core.static or core.requires):
+            return core, False
+        # PKG-INFO does not settle the dependencies.
+        if _REQUIRES_TXT in members:
+            requires = parse_requires_txt(members[_REQUIRES_TXT])
+            requires_python = None if core is None else core.requires_python
+            return _CoreMetadata(requires, requires_python, static=False), False
+        # A wheel for whatever platform almost always states the same as the
+        # sdist would, markers included.
         wheel = next((other for other in siblings if other.is_wheel), None)
-        found = None if wheel is None else await self.read(wheel)
-        if found is None:
-            return None
-        self._stats[FROM_SIBLING] += 1
-        return _CoreMetadata(found.requires, found.requires_python, static=True)
+        built = None if wheel is None else await self._read(wheel)
+        if built is not None:
+            self._stats[FROM_SIBLING] += 1
+            return _CoreMetadata(
+                built.requires, built.requires_python, static=True
+            ), False
+        if core is not None:
+            # Only running its setup.py would tell, which is not done.
+            self._stats[UNSTATED] += 1
+        return core, wheel is not None
 
-    async def _sdist_members(self, file: DistFile) -> Mapping[str, bytes] | None:
-        """Return PKG-INFO, requires.txt and pyproject.toml of an sdist, by name."""
-        for http, url in self._file_sources(file):
-            try:
-                if file.filename.endswith(".zip"):
-                    members = await read_zip_members(
-                        http, url, _is_sdist_member, file.size
-                    )
-                else:
-                    members = await read_tar_members(
-                        http, url, _is_sdist_member, _settled
-                    )
-            except httpx.HTTPError:
-                self._note_failure(http)
-                continue
-            if members is not None:
-                return _plain_names(members)
-        return None
+    async def _sdist_members(self, file: DistFile) -> _Sdist:
+        """Read PKG-INFO, requires.txt and pyproject.toml from an sdist."""
+
+        async def read(source: _Source) -> _Sdist | None:
+            if file.filename.endswith(".zip"):
+                members = await read_zip_members(
+                    source.http,
+                    source.url,
+                    _is_sdist_member,
+                    file.size,
+                    read_timeout=source.read_timeout,
+                )
+                if members is None:
+                    return None
+                return _Sdist(_plain_names(members), complete=True)
+            start = await read_tar_members(
+                source.http,
+                source.url,
+                _is_sdist_member,
+                _settled,
+                read_timeout=source.read_timeout,
+            )
+            if start is None:
+                return None
+            return _Sdist(_plain_names(start.found), complete=not start.cut_off)
+
+        found = await self._from_first_source(file, read)
+        return _UNREAD if found is None else found
 
     # -- sources ----------------------------------------------------------
 
-    def _file_sources(self, file: DistFile) -> Iterator[tuple[Http, str]]:
+    async def _from_first_source(
+        self, file: DistFile, read: Callable[[_Source], Awaitable[_Read | None]]
+    ) -> _Read | None:
+        """Read a file itself from the first source that serves it.
+
+        Args:
+            file: The wheel or sdist.
+            read: Reads what is wanted from one source, or returns None when
+                that source does not serve the file in a way that can be read.
+        """
+        for source in self._file_sources(file):
+            try:
+                found = await read(source)
+            except _NO_ANSWER:
+                self._failed(source.http)
+                continue
+            self._answered(source.http)
+            if found is not None:
+                return found
+        return None
+
+    def _file_sources(self, file: DistFile) -> Iterator[_Source]:
         """Yield where the file itself can be read, harmless sources first."""
         if (pypi := self._usable_pypi()) is not None:
-            yield pypi, self._pypi_url(file)
+            yield _Source(pypi, self._pypi_url(file))
         if self._read_files:
             self._stats[READ_THROUGH_ARTIFACTORY] += 1
-            own = file.url.startswith(self._art.cfg.url)
-            yield self._art.http, file.url if own else self._art.file_url(file.key)
+            # Artifactory fetches all of a file before it answers a request
+            # for a part of it, which can take as long as warming the file.
+            patience = self._art.cfg.warm_timeout_seconds
+            yield _Source(self._art.http, file.url, patience)
 
     def _pypi_url(self, file: DistFile) -> str:
         return f"{self._pypi_files_url}/{quote(file.key)}"
 
     def _usable_pypi(self) -> Http | None:
-        return self._pypi if self._pypi_failures < _PYPI_FAILURES else None
+        return None if self._pypi_given_up else self._pypi
 
-    def _note_failure(self, http: Http) -> None:
+    def _answered(self, http: Http) -> None:
         if http is self._pypi:
-            self._pypi_failed()
+            self._pypi_failures = 0
 
-    def _pypi_failed(self) -> None:
+    def _failed(self, http: Http) -> None:
+        if http is not self._pypi:
+            return
         self._pypi_failures += 1
-        if self._pypi_failures == _PYPI_FAILURES:
+        if self._pypi_failures >= _PYPI_FAILURES and not self._pypi_given_up:
+            self._pypi_given_up = True
             log.warning(
                 "PyPI cannot be reached from here. For the rest of this run "
                 "dependencies are read through Artifactory only."
