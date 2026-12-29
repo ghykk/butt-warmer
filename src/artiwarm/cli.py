@@ -6,7 +6,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Final, NoReturn
 
@@ -17,7 +17,7 @@ from rich.text import Text
 from artiwarm import __version__, commands
 from artiwarm.artifactory import ArtifactoryError
 from artiwarm.config import ConfigError, Draft, read
-from artiwarm.console import err, out, setup_logging
+from artiwarm.console import Terminal, open_terminal, setup_logging
 from artiwarm.session import Session, open_session
 from artiwarm.state import StateLockedError
 
@@ -40,6 +40,7 @@ app = typer.Typer(
 @dataclass(frozen=True, slots=True)
 class _Options:
     config: Path = DEFAULT_CONFIG
+    terminal: Terminal = field(default_factory=open_terminal)
 
 
 @app.callback()
@@ -58,46 +59,44 @@ def main(
 ) -> None:
     """Set up what every command needs."""
     if version:
-        out.print(f"artiwarm {__version__}")
+        typer.echo(f"artiwarm {__version__}")
         raise typer.Exit
     if ctx.invoked_subcommand is None:
         ctx.fail("Missing command.")
-    setup_logging(verbose=verbose)
-    ctx.obj = _Options(config)
+    options = _Options(config)
+    setup_logging(options.terminal.err, verbose=verbose)
+    ctx.obj = options
 
 
-def _draft(ctx: typer.Context) -> Draft:
-    """Read the configuration file named on the command line."""
-    return read(ctx.ensure_object(_Options).config)
-
-
-def _fail(problem: str) -> NoReturn:
-    err.print(Text.assemble(("Error: ", "bold red"), problem))
+def _fail(terminal: Terminal, problem: str) -> NoReturn:
+    terminal.err.print(Text.assemble(("Error: ", "bold red"), problem))
     raise typer.Exit(EXIT_USAGE)
 
 
 def _launch(
     ctx: typer.Context,
-    command: Callable[[Session], Awaitable[int]],
+    command: Callable[[Session, Terminal], Awaitable[int]],
     *,
     exclusive: bool,
 ) -> None:
     """Read the configuration, open a session and run a command in it."""
+    options = ctx.ensure_object(_Options)
+    terminal = options.terminal
 
     async def launch(draft: Draft) -> int:
         async with open_session(draft, exclusive=exclusive) as session:
             for warning in session.cfg.warnings:
                 log.warning("%s", warning)
-            return await command(session)
+            return await command(session, terminal)
 
     try:
-        status = asyncio.run(launch(_draft(ctx)))
+        status = asyncio.run(launch(read(options.config)))
     except (ConfigError, ArtifactoryError, StateLockedError) as error:
-        _fail(str(error))
+        _fail(terminal, str(error))
     except httpx.HTTPError as error:
-        _fail(f"cannot talk to Artifactory: {error!r}")
+        _fail(terminal, f"cannot talk to Artifactory: {error!r}")
     except KeyboardInterrupt:
-        err.print("Interrupted. Everything cached so far is recorded.")
+        terminal.err.print("Interrupted. Everything cached so far is recorded.")
         raise typer.Exit(EXIT_INTERRUPTED) from None
     raise typer.Exit(status)
 
@@ -117,8 +116,8 @@ def probe(
     checks in the cache what it did. Caches a handful of files.
     """
 
-    async def command(session: Session) -> int:
-        return await commands.test_methods(session, every=every)
+    async def command(session: Session, terminal: Terminal) -> int:
+        return await commands.test_methods(session, terminal, every=every)
 
     _launch(ctx, command, exclusive=True)
 
@@ -136,9 +135,9 @@ def plan(
 ) -> None:
     """Show what the next runs would cache, without changing anything."""
 
-    async def command(session: Session) -> int:
+    async def command(session: Session, terminal: Terminal) -> int:
         tiers = session.cfg.select(tier)
-        return await commands.plan(session, tiers, list_files=list_files)
+        return await commands.plan(session, tiers, terminal, list_files=list_files)
 
     _launch(ctx, command, exclusive=False)
 
@@ -156,8 +155,9 @@ def run(
 ) -> None:
     """Cache what is missing, within the limits."""
 
-    async def command(session: Session) -> int:
-        return await commands.run(session, session.cfg.select(tier), strict=strict)
+    async def command(session: Session, terminal: Terminal) -> int:
+        tiers = session.cfg.select(tier)
+        return await commands.run(session, tiers, terminal, strict=strict)
 
     _launch(ctx, command, exclusive=True)
 
@@ -165,11 +165,13 @@ def run(
 @app.command(epilog=EPILOG)
 def status(ctx: typer.Context) -> None:
     """Summarise what has been cached and what failed."""
+    options = ctx.ensure_object(_Options)
+    terminal = options.terminal
     try:
-        draft = _draft(ctx)
+        draft = read(options.config)
     except ConfigError as error:
-        _fail(str(error))
+        _fail(terminal, str(error))
     if not draft.state.exists():
-        out.print(f"No state file at {draft.state} yet: nothing has been run.")
+        terminal.out.print(f"No state file at {draft.state} yet: nothing has been run.")
         raise typer.Exit
-    raise typer.Exit(asyncio.run(commands.status(draft.state)))
+    raise typer.Exit(asyncio.run(commands.status(draft.state, terminal)))

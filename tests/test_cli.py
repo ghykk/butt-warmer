@@ -40,6 +40,15 @@ name = "base"
 pythons = ["3.12"]
 platforms = ["manylinux_2_28_x86_64", "win_amd64"]
 """
+# What tells rich and typer how to draw. The tests give it one fixed value,
+# whatever the terminal or the CI system they run in says.
+ENVIRONMENT = {
+    "COLUMNS": "200",
+    "FORCE_COLOR": None,
+    "NO_COLOR": None,
+    "TTY_COMPATIBLE": None,
+    "TTY_INTERACTIVE": None,
+}
 SECOND_TIER = """
 [[tier]]
 name = "wide"
@@ -89,6 +98,11 @@ def logging_as_it_was() -> Iterator[None]:
     root.setLevel(level)
 
 
+def invoke(*arguments: str) -> Result:
+    """Run the command in this process and return what it wrote."""
+    return CliRunner(env=ENVIRONMENT).invoke(app, list(arguments))
+
+
 class Cli:
     """The command with a configuration file in a folder of its own."""
 
@@ -133,9 +147,7 @@ class Cli:
         (self.folder / "artiwarm.toml").write_text(text, encoding="utf-8")
 
     def __call__(self, *arguments: str) -> Result:
-        config = str(self.folder / "artiwarm.toml")
-        runner = CliRunner(env={"COLUMNS": "200"})
-        return runner.invoke(app, ["--config", config, *arguments])
+        return invoke("--config", str(self.folder / "artiwarm.toml"), *arguments)
 
 
 @pytest.fixture
@@ -178,20 +190,20 @@ def big_files(fake: FakeArtifactory, count: int) -> list[str]:
 
 @pytest.mark.parametrize("command", [(), ("probe",), ("plan",), ("run",), ("status",)])
 def test_help_says_who_powers_it(command: tuple[str, ...]) -> None:
-    result = CliRunner().invoke(app, [*command, "--help"])
+    result = invoke(*command, "--help")
     assert result.exit_code == 0
     assert "Powered by warm butts." in result.stdout
 
 
 def test_help_lists_the_commands_and_nothing_about_exporting() -> None:
-    result = CliRunner().invoke(app, ["--help"])
+    result = invoke("--help")
     for command in ("probe", "plan", "run", "status"):
         assert command in result.stdout
     assert "manifest" not in result.stdout
 
 
 def test_the_version_is_the_installed_one() -> None:
-    result = CliRunner().invoke(app, ["--version"])
+    result = invoke("--version")
     assert result.exit_code == 0
     assert result.stdout == f"artiwarm {__version__}\n"
 
@@ -207,20 +219,19 @@ def test_the_package_can_be_run_as_a_module(
 
 
 def test_no_arguments_shows_the_help() -> None:
-    result = CliRunner().invoke(app, [])
+    result = invoke()
     assert "Powered by warm butts." in result.output
 
 
 def test_options_without_a_command_are_an_error() -> None:
-    result = CliRunner().invoke(app, ["--verbose"])
+    result = invoke("--verbose")
     assert result.exit_code == 2
     assert "Missing command" in result.stderr
 
 
 @pytest.mark.parametrize("command", ["probe", "plan", "run", "status"])
 def test_a_missing_configuration_file_is_an_error(tmp_path: Path, command: str) -> None:
-    config = str(tmp_path / "nowhere.toml")
-    result = CliRunner().invoke(app, ["--config", config, command])
+    result = invoke("--config", str(tmp_path / "nowhere.toml"), command)
     assert result.exit_code == 2
     assert "Error: config file not found" in result.stderr
     assert not list(tmp_path.iterdir())

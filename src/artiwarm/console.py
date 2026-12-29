@@ -4,6 +4,7 @@
 """Terminal output: rich consoles, logging and number formatting."""
 
 import logging
+from dataclasses import dataclass
 from typing import Final
 
 from rich.console import Console
@@ -12,19 +13,37 @@ from rich.logging import RichHandler
 KIB: Final = 1024
 UNITS: Final = ("KiB", "MiB", "GiB", "TiB")
 
-# Markup is off because much of what is printed comes from elsewhere: a
-# requirement such as "requests[socks]" would lose its extra to it.
-out: Final = Console(markup=False, highlight=False)
-err: Final = Console(stderr=True, markup=False, highlight=False)
+
+@dataclass(frozen=True, slots=True)
+class Terminal:
+    """Where a command writes: its results to ``out``, the rest to ``err``."""
+
+    out: Console
+    err: Console
 
 
-def setup_logging(*, verbose: bool) -> None:
+def open_terminal() -> Terminal:
+    """Return consoles for standard output and standard error.
+
+    They are made when a command starts, not when this module is imported, so
+    that they go by the streams and the environment of that moment.
+    """
+    # Markup is off because much of what is printed comes from elsewhere: a
+    # requirement such as "requests[socks]" would lose its extra to it.
+    return Terminal(
+        out=Console(markup=False, highlight=False),
+        err=Console(stderr=True, markup=False, highlight=False),
+    )
+
+
+def setup_logging(console: Console, *, verbose: bool) -> None:
     """Send log records to the terminal through rich.
 
     Args:
+        console: Where the records go.
         verbose: Show debug records too, which means every file.
     """
-    handler = RichHandler(console=err, show_path=False, rich_tracebacks=True)
+    handler = RichHandler(console=console, show_path=False, rich_tracebacks=True)
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(message)s",

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from artiwarm.console import human, setup_logging
+from artiwarm.console import human, open_terminal, setup_logging
 
 
 @pytest.mark.parametrize(
@@ -41,7 +41,7 @@ def root() -> Iterator[logging.Logger]:
 def test_logging_is_as_detailed_as_asked_for(
     root: logging.Logger, *, verbose: bool, level: int
 ) -> None:
-    setup_logging(verbose=verbose)
+    setup_logging(open_terminal().err, verbose=verbose)
     assert root.level == level
     assert len(root.handlers) == 1
     # Libraries that log every request stay quiet either way.

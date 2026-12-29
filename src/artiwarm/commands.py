@@ -19,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from artiwarm.config import GIB, Tier
-from artiwarm.console import err, human, out
+from artiwarm.console import Terminal, human
 from artiwarm.plan import Item, Planner
 from artiwarm.session import Session
 from artiwarm.state import Skip, open_state
@@ -75,12 +75,15 @@ class _TierPlan:
         return human(self.size) + (" +" if self.unsized else "")
 
 
-async def plan(session: Session, tiers: Sequence[Tier], *, list_files: bool) -> int:
+async def plan(
+    session: Session, tiers: Sequence[Tier], terminal: Terminal, *, list_files: bool
+) -> int:
     """Show what the next runs would cache; changes nothing.
 
     Args:
         session: The open configuration, clients and state.
         tiers: The tiers to plan.
+        terminal: Where to write.
         list_files: Print every file that is still to be cached.
 
     Returns:
@@ -110,7 +113,7 @@ async def plan(session: Session, tiers: Sequence[Tier], *, list_files: bool) -> 
         await planner.aclose()
 
     # With --list, standard output carries the files and nothing else.
-    report = err if list_files else out
+    report = terminal.err if list_files else terminal.out
     table = Table("Tier", "To cache", "Size", "Cached", "Failed, waiting")
     for column in table.columns[1:]:
         column.justify = "right"
@@ -141,12 +144,15 @@ async def plan(session: Session, tiers: Sequence[Tier], *, list_files: bool) -> 
     return 0
 
 
-async def run(session: Session, tiers: Sequence[Tier], *, strict: bool) -> int:
+async def run(
+    session: Session, tiers: Sequence[Tier], terminal: Terminal, *, strict: bool
+) -> int:
     """Cache what is missing, within the limits.
 
     Args:
         session: The open configuration, clients and state.
         tiers: The tiers to work on.
+        terminal: Where to write.
         strict: Report failure when a file could not be cached.
 
     Returns:
@@ -160,6 +166,7 @@ async def run(session: Session, tiers: Sequence[Tier], *, strict: bool) -> int:
         TextColumn("{task.description}", markup=False),
         TimeElapsedColumn(),
     )
+    out, err = terminal.out, terminal.err
     with Progress(*columns, console=err, transient=True) as progress:
         task = progress.add_task("Planning")
         logged = time.monotonic()
@@ -199,18 +206,22 @@ async def run(session: Session, tiers: Sequence[Tier], *, strict: bool) -> int:
     return 1 if totals.gave_up or (strict and totals.failed) else 0
 
 
-async def test_methods(session: Session, *, every: bool) -> int:
+async def test_methods(session: Session, terminal: Terminal, *, every: bool) -> int:
     """Test which fetch methods this Artifactory supports, and remember it.
 
     Args:
         session: The open configuration, clients and state.
+        terminal: Where to write.
         every: Go on after the first method that works.
 
     Returns:
         The exit status: 0 if some method works.
     """
     cfg = session.cfg
-    planner = Planner(cfg, session.art, session.state, session.pypi, read_files=True)
+    out = terminal.out
+    # The planner must not read files here: that can make Artifactory cache
+    # one, and the method under test would get the credit.
+    planner = Planner(cfg, session.art, session.state, session.pypi, read_files=False)
     try:
         trials = await probe(session.art, _items(planner, cfg.tiers), every=every)
     finally:
@@ -248,12 +259,13 @@ async def test_methods(session: Session, *, every: bool) -> int:
     return 0
 
 
-async def status(path: Path) -> int:
+async def status(path: Path, terminal: Terminal) -> int:
     """Summarise the state file.
 
     Returns:
         The exit status.
     """
+    out = terminal.out
     async with open_state(path) as state:
         verdicts = await state.method_verdicts()
         tiers = await state.summary()
