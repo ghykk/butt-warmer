@@ -65,6 +65,18 @@ def test_a_minimal_file_gets_the_defaults(tmp_path: Path) -> None:
     assert (tier.latest, tier.sdist) == (1, SdistPolicy.FALLBACK)
 
 
+def test_the_example_file_is_a_valid_configuration() -> None:
+    example = Path(__file__).parent.parent / "artiwarm.example.toml"
+    draft = read(example)
+    cfg = draft.complete([f"project-{number}" for number in range(5000)])
+    assert [tier.name for tier in cfg.tiers] == ["core", "our-services", "wide"]
+    assert [len(tier.seeds) for tier in cfg.tiers] == [1000, 3, 5000]
+    assert cfg.warnings == ()
+    # Every setting that the example shows commented out is at its default.
+    assert draft.document.top_packages == TOP_PACKAGES_URL
+    assert cfg.artifactory.cache_repo == "pypi-remote-cache"
+
+
 def test_every_setting_can_be_given(tmp_path: Path) -> None:
     text = """
 exclude = ["Big_Package", "tensorflow"]
