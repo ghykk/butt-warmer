@@ -105,6 +105,9 @@ class Releases:
 
 
 EMPTY: Final = Releases({}, (), 0)
+# A project whose page could not be read. That is not the same as having no
+# files: what depends on such a project is not planned around its absence.
+UNAVAILABLE: Final = Releases({}, (), 0)
 
 
 class _File(BaseModel):
