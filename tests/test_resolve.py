@@ -5,9 +5,10 @@
 
 import asyncio
 import gc
+import sys
 import threading
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Final
@@ -27,8 +28,12 @@ from artiwarm.resolve import (
     Resolution,
     Selector,
     _AbandonedError,
+    _Expansion,
+    _NotLoadedError,
     _Pick,
+    _Supply,
     _Watch,
+    _Workspace,
     resolve,
     run_all,
 )
@@ -1636,9 +1641,83 @@ async def test_without_a_solution_projects_with_unread_pages_are_left_out_too() 
 # -- loading --------------------------------------------------------------------
 
 
-async def test_every_page_and_file_is_asked_for_once_however_often_the_search_restarts(
-    catalog: MemoryCatalog,
-) -> None:
+class Waiting(MemoryCatalog):
+    """An index that makes whoever asks wait, so that others get their turn first."""
+
+    @override
+    async def releases(self, project: NormalizedName) -> Releases:
+        await asyncio.sleep(0)
+        return await super().releases(project)
+
+    @override
+    async def dependencies(self, candidate: Candidate) -> Dependencies | None:
+        await asyncio.sleep(0)
+        return await super().dependencies(candidate)
+
+
+class Noting(Selector):
+    """A selector that notes what the search does in its thread.
+
+    Attributes:
+        threads: The names of the threads that a search ran on.
+        looked_into: What each file requires that the search looked into, in
+            the order in which it did.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(TARGET, TARGET.interpreters[0], sdists=True)
+        self.threads: set[str] = set()
+        self.looked_into: list[list[str]] = []
+
+    @override
+    def expand(
+        self, dependencies: Dependencies, extras: frozenset[NormalizedName]
+    ) -> _Expansion:
+        thread = threading.current_thread()
+        if thread is not threading.main_thread():
+            self.threads.add(thread.name)
+            self.looked_into.append([str(need) for need in dependencies.requires])
+        return super().expand(dependencies, extras)
+
+
+@pytest.fixture
+def searching(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThreadPoolExecutor]:
+    """Give the searches one thread: it is free once a search has left it."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr("artiwarm.resolve._SEARCHES", pool)
+        yield pool
+
+
+async def left(searching: ThreadPoolExecutor) -> None:
+    """Wait until the thread of the searches is free, and fail if it never is."""
+    async with asyncio.timeout(10):
+        await asyncio.get_running_loop().run_in_executor(searching, lambda: None)
+
+
+async def test_what_two_requirements_need_at_the_same_moment_is_asked_for_once() -> (
+    None
+):
+    catalog = Waiting()
+    release(catalog, "a-1", "c>=1")
+    release(catalog, "b-1", "c<3")
+    release(catalog, "c-2")
+    # Whoever waits for a load that never lets them know waits without end.
+    # The time limit turns that into a failure; it is never reached else.
+    async with asyncio.timeout(10):
+        found = await resolve(needs("a", "b"), selector(), catalog)
+    assert versions(found) == {"a": "1", "b": "1", "c": "2"}
+    assert catalog.asked == {
+        "a": 1,
+        "a-1-py3-none-any.whl": 1,
+        "b": 1,
+        "b-1-py3-none-any.whl": 1,
+        "c": 1,
+        "c-2-py3-none-any.whl": 1,
+    }
+
+
+async def test_every_page_and_file_is_asked_for_once_as_the_search_goes_back() -> None:
+    catalog = Waiting()
     for version in range(2, 5):
         release(catalog, f"a-{version}", "c")
     release(catalog, "a-1", "d")
@@ -1649,8 +1728,8 @@ async def test_every_page_and_file_is_asked_for_once_however_often_the_search_re
     release(catalog, "e-1")
     found = await resolve(needs("a", "b>=2"), selector(), catalog)
     assert versions(found) == {"a": "1", "b": "2", "d": "1", "e": "1"}
-    # The search read the releases of a one after the other, and then what only
-    # the oldest one needs. The walk before it had read the newest alone.
+    # The search had the releases of a loaded one after the other, and then
+    # what only the oldest one needs. The walk before it had read the newest.
     asked = set(catalog.asked)
     assert {f"a-{version}-py3-none-any.whl" for version in range(1, 5)} <= asked
     assert {"d", "d-1-py3-none-any.whl", "e", "e-1-py3-none-any.whl"} <= asked
@@ -1673,6 +1752,80 @@ async def test_only_what_the_search_can_reach_is_asked_for(
     }
 
 
+async def test_the_search_goes_on_where_it_was_once_what_it_lacked_is_loaded(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-3", "b<2")
+    release(catalog, "a-2", "b<1.5")
+    release(catalog, "a-1")
+    release(catalog, "b-2")
+    release(catalog, "b-1")
+    chooser = Noting()
+    found = await resolve(needs("a", "b>=2"), chooser, catalog)
+    assert versions(found) == {"a": "1", "b": "2"}
+    # The search gave up a-3 and then a-2, and each time lacked the release
+    # before. One that starts again from nothing looks into a-3 every time.
+    assert chooser.looked_into.count(["b<2"]) == 1
+    assert chooser.looked_into.count(["b<1.5"]) == 1
+
+
+async def test_what_a_release_needs_is_loaded_with_it_while_the_search_waits() -> None:
+    catalog = Slow("c", "d")
+    release(catalog, "a-2", "b<2")
+    release(catalog, "a-1", "c", "d")
+    release(catalog, "b-2")
+    release(catalog, "b-1")
+    release(catalog, "c-1")
+    release(catalog, "d-1")
+    task = asyncio.ensure_future(resolve(needs("a", "b>=2"), selector(), catalog))
+    try:
+        async with asyncio.timeout(10):
+            await catalog.arrived.wait()
+        # The search lacks what a-1 depends on and waits. Meanwhile the pages
+        # of all that a-1 needs are asked for at once, as the walk does it.
+        assert catalog.wanted == ["c", "d"]
+    finally:
+        catalog.answer.set()
+    assert versions(await task) == {"a": "1", "b": "2", "c": "1", "d": "1"}
+
+
+async def test_a_search_runs_on_a_thread_that_is_kept_for_searches(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1")
+    chooser = Noting()
+    await resolve(needs("a"), chooser, catalog)
+    assert chooser.threads
+    assert all(name.startswith("artiwarm-search") for name in chooser.threads)
+
+
+class Parsing(MemoryCatalog):
+    """An index that works its answers out on the event loop's default executor.
+
+    The catalog of the tool parses its pages there.
+    """
+
+    @override
+    async def dependencies(self, candidate: Candidate) -> Dependencies | None:
+        found = await super().dependencies(candidate)
+        return await asyncio.to_thread(lambda: found)
+
+
+async def test_a_waiting_search_does_not_hold_the_thread_that_its_load_needs() -> None:
+    catalog = Parsing()
+    release(catalog, "a-2", "b<2")
+    release(catalog, "a-1")
+    release(catalog, "b-2")
+    release(catalog, "b-1")
+    with ThreadPoolExecutor(max_workers=1) as only:
+        asyncio.get_running_loop().set_default_executor(only)
+        # A search on that executor would wait, on its one thread, for a load
+        # that waits for the same thread. The time limit is never reached else.
+        async with asyncio.timeout(10):
+            found = await resolve(needs("a", "b>=2"), selector(), catalog)
+    assert versions(found) == {"a": "1", "b": "2"}
+
+
 class Failing(MemoryCatalog):
     """An index that is down for the project called "broken"."""
 
@@ -1692,7 +1845,9 @@ async def test_an_error_from_the_catalog_ends_the_resolution() -> None:
         await resolve(needs("a"), selector(), catalog)
 
 
-async def test_an_error_that_only_the_search_runs_into_ends_the_resolution() -> None:
+async def test_an_error_that_only_the_search_runs_into_ends_the_resolution(
+    searching: ThreadPoolExecutor,
+) -> None:
     catalog = Failing()
     release(catalog, "a-2", "b<2")
     release(catalog, "a-1", "broken")
@@ -1700,31 +1855,147 @@ async def test_an_error_that_only_the_search_runs_into_ends_the_resolution() -> 
     release(catalog, "b-1")
     with pytest.raises(ConnectionError, match="the index is down"):
         await resolve(needs("a", "b>=2"), selector(), catalog)
+    await left(searching)
+
+
+class Dropping(MemoryCatalog):
+    """An index that drops the question of what a-1 depends on, as cancelled."""
+
+    @override
+    async def dependencies(self, candidate: Candidate) -> Dependencies | None:
+        if candidate.file.filename == "a-1-py3-none-any.whl":
+            raise asyncio.CancelledError
+        return await super().dependencies(candidate)
+
+
+async def test_a_load_for_the_search_that_is_cancelled_ends_the_resolution_as_cancelled(
+    searching: ThreadPoolExecutor,
+) -> None:
+    catalog = Dropping()
+    release(catalog, "a-2", "b<2")
+    release(catalog, "a-1")
+    release(catalog, "b-2")
+    release(catalog, "b-1")
+    with pytest.raises(asyncio.CancelledError):
+        await resolve(needs("a", "b>=2"), selector(), catalog)
+    await left(searching)
+
+
+def test_a_search_whose_event_loop_is_closed_stops_when_it_lacks_something(
+    catalog: MemoryCatalog,
+) -> None:
+    async def supply() -> _Supply:
+        return _Supply(_Workspace(catalog), selector(), threading.Event())
+
+    orphaned = asyncio.run(supply())
+    # Nothing can load the page any more. What would have loaded it is not
+    # left behind either: Python warns of a coroutine that was never awaited.
+    with pytest.raises(_AbandonedError):
+        orphaned.releases(A)
+
+
+# -- many resolutions at once ---------------------------------------------------
+
+
+class Shared(Waiting):
+    """An index that hands the same page to everyone, as the tool's catalog does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pages: dict[NormalizedName, Releases] = {}
+
+    @override
+    async def releases(self, project: NormalizedName) -> Releases:
+        if project not in self._pages:
+            self._pages[project] = await super().releases(project)
+        return self._pages[project]
+
+
+LIMITS: Final = ("", ">=2", "<3", "", "!=2", "<2", "", "==1", ">=3")
+PYTHONS: Final = {4: ">=3.8", 10: ">=3.12.1"}
+
+
+def crowd(catalog: MemoryCatalog) -> None:
+    """Write down sixteen projects, in four groups whose members need each other."""
+    for project in range(16):
+        group = project - project % 4
+        for version in (1, 2, 3):
+            others = {
+                group + (project + version) % 4,
+                group + (2 * project + version + 1) % 4,
+                group + (project + 3 * version + 5) % 4,
+            } - {project}
+            catalog.add(
+                f"p{project}-{version}-py3-none-any.whl",
+                requires=[
+                    f"p{other}{LIMITS[(project + 5 * version + other) % len(LIMITS)]}"
+                    for other in sorted(others)
+                ],
+                requires_python=PYTHONS.get((project + version) % 11, ""),
+            )
+
+
+def requirements_in_a_crowd(number: int) -> list[Need]:
+    """Make up one to three requirements on those projects, others each time."""
+    projects = [5 * number, 7 * number + 1, 11 * number + 2][: 1 + number % 3]
+    return needs(
+        *(
+            f"p{project % 16}{LIMITS[(number + 3 * project) % len(LIMITS)]}"
+            for project in projects
+        )
+    )
+
+
+@pytest.fixture
+def restless() -> Iterator[None]:
+    """Make threads take turns as often as they can, which brings out races."""
+    usual = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    yield
+    sys.setswitchinterval(usual)
+
+
+@pytest.mark.usefixtures("restless")
+async def test_resolutions_at_once_on_one_selector_answer_as_each_does_alone() -> None:
+    catalog = Shared()
+    crowd(catalog)
+    installs = [requirements_in_a_crowd(number) for number in range(36)]
+    chooser = selector()
+    async with asyncio.timeout(30):
+        together = await asyncio.gather(
+            *(resolve(roots, chooser, catalog) for roots in installs)
+        )
+    alone = [await resolve(roots, selector(), catalog) for roots in installs]
+    assert together == alone
+    # Some of them have a solution and some have none.
+    assert {found.consistent for found in alone} == {True, False}
 
 
 # -- cancellation ---------------------------------------------------------------
 
 
 class Slow(MemoryCatalog):
-    """An index that answers only once the test says so.
+    """An index that has the pages of some projects only once the test says so.
 
     Attributes:
-        wanted: The projects whose page was asked for, answered or not.
-        arrived: Set once a page was asked for.
-        answer: Set by the test to let every page be answered.
+        wanted: Those of the projects whose page was asked for, had or not.
+        arrived: Set once one of these pages was asked for.
+        answer: Set by the test to let these pages be had.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *projects: str) -> None:
         super().__init__()
+        self._projects = projects
         self.wanted: list[str] = []
         self.arrived = asyncio.Event()
         self.answer = asyncio.Event()
 
     @override
     async def releases(self, project: NormalizedName) -> Releases:
-        self.wanted.append(project)
-        self.arrived.set()
-        await self.answer.wait()
+        if project in self._projects:
+            self.wanted.append(project)
+            self.arrived.set()
+            await self.answer.wait()
         return await super().releases(project)
 
 
@@ -1732,13 +2003,14 @@ class Held(Selector):
     """A selector that holds the search up, in its thread, until the test lets go.
 
     Attributes:
-        reached: Set once the search asked for a file.
+        reached: Set once the search got to the file at which it is held up.
         go: Set by the test to let the search go on.
         picks: How many files the search asked for.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, at: str) -> None:
         super().__init__(TARGET, TARGET.interpreters[0], sdists=True)
+        self._at = at
         self._loop = asyncio.get_running_loop()
         self.reached = asyncio.Event()
         self.go = threading.Event()
@@ -1746,15 +2018,35 @@ class Held(Selector):
 
     @override
     def pick(self, releases: Releases, version: Version) -> _Pick:
+        pick = super().pick(releases, version)
         if threading.current_thread() is not threading.main_thread():
             self.picks += 1
-            self._loop.call_soon_threadsafe(self.reached.set)
-            self.go.wait(timeout=10)
-        return super().pick(releases, version)
+            if pick.file is not None and pick.file.filename == self._at:
+                self._loop.call_soon_threadsafe(self.reached.set)
+                self.go.wait(timeout=10)
+        return pick
+
+
+def going_back(catalog: MemoryCatalog) -> list[Need]:
+    """Write down an index on which the search has two files loaded for it.
+
+    It gives up a-2 and lacks a-1, which needs c. Later it gives up c-2 and
+    lacks c-1.
+
+    Returns:
+        The requirements to resolve.
+    """
+    release(catalog, "a-2", "b<2")
+    release(catalog, "a-1", "c")
+    release(catalog, "c-2", "b<2")
+    release(catalog, "c-1")
+    release(catalog, "b-2")
+    release(catalog, "b-1")
+    return needs("a", "b>=2")
 
 
 async def test_cancelling_a_resolution_cancels_what_it_was_loading() -> None:
-    catalog = Slow()
+    catalog = Slow("a", "b")
     release(catalog, "a-1", "c")
     release(catalog, "b-1")
     release(catalog, "c-1")
@@ -1771,25 +2063,107 @@ async def test_cancelling_a_resolution_cancels_what_it_was_loading() -> None:
 
 
 async def test_cancelling_a_resolution_stops_the_search_in_its_thread(
-    catalog: MemoryCatalog,
+    catalog: MemoryCatalog, searching: ThreadPoolExecutor
 ) -> None:
     release(catalog, "a-1", "b")
     release(catalog, "b-1")
-    chooser = Held()
-    with ThreadPoolExecutor(max_workers=1) as searching:
-        asyncio.get_running_loop().set_default_executor(searching)
-        task = asyncio.ensure_future(resolve(needs("a"), chooser, catalog))
-        try:
-            async with asyncio.timeout(10):
-                await chooser.reached.wait()
+    chooser = Held("a-1-py3-none-any.whl")
+    task = asyncio.ensure_future(resolve(needs("a"), chooser, catalog))
+    try:
+        async with asyncio.timeout(10):
+            await chooser.reached.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        chooser.go.set()
+    await left(searching)
+    # The search was let go with two projects left to pin, and asked for
+    # nothing more.
+    assert chooser.picks == 1
+
+
+async def test_a_search_that_is_about_to_ask_for_a_load_when_nobody_waits_asks_for_none(
+    catalog: MemoryCatalog, searching: ThreadPoolExecutor
+) -> None:
+    roots = going_back(catalog)
+    chooser = Held("a-1-py3-none-any.whl")
+    task = asyncio.ensure_future(resolve(roots, chooser, catalog))
+    try:
+        async with asyncio.timeout(10):
+            await chooser.reached.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        chooser.go.set()
+    # Let go, the search lacks what a-1 depends on. It ends instead of asking:
+    # its thread comes free although the event loop, which is held up here,
+    # answers nothing meanwhile.
+    freed = searching.submit(lambda: None)
+    try:
+        freed.result(timeout=10)
+    finally:
+        # Had the search asked, this lets it go before the threads are joined.
+        await left(searching)
+    assert "a-1-py3-none-any.whl" not in catalog.asked
+
+
+async def test_a_search_that_waits_for_a_load_when_nobody_waits_any_more_is_woken(
+    searching: ThreadPoolExecutor,
+) -> None:
+    # The search lacks what a-1 depends on, which is loaded together with
+    # what a-1 needs: the page of c, which the index does not have yet.
+    catalog = Slow("c")
+    task = asyncio.ensure_future(resolve(going_back(catalog), selector(), catalog))
+    try:
+        async with asyncio.timeout(10):
+            await catalog.arrived.wait()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        finally:
-            chooser.go.set()
-    # Leaving the block waited for the thread, which was let go on a search
-    # that has two projects left to pin. It asked for nothing more.
-    assert chooser.picks == 1
+        # The load has ended with the resolution.
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+    finally:
+        # Whatever was left waiting for the page would be let go by it.
+        catalog.answer.set()
+        await left(searching)
+    assert "c" not in catalog.asked
+
+
+async def test_a_search_that_just_got_its_load_when_nobody_waits_any_more_stops(
+    catalog: MemoryCatalog, searching: ThreadPoolExecutor
+) -> None:
+    roots = going_back(catalog)
+    # The search learns of c from what was loaded for it about a-1.
+    chooser = Held("c-2-py3-none-any.whl")
+    task = asyncio.ensure_future(resolve(roots, chooser, catalog))
+    try:
+        async with asyncio.timeout(10):
+            await chooser.reached.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        chooser.go.set()
+    await left(searching)
+    # Let go, the search had c-2 to give up and c-1 to ask for.
+    assert "a-1-py3-none-any.whl" in catalog.asked
+    assert "c-1-py3-none-any.whl" not in catalog.asked
+
+
+async def test_a_load_that_starts_when_nobody_waits_any_more_asks_for_nothing(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1")
+    abandoned = threading.Event()
+    supply = _Supply(_Workspace(catalog), selector(), abandoned)
+    abandoned.set()
+    # A search can ask for a load just before nobody waits for it any more.
+    # Before Python 3.14 the event loop still starts what was cancelled that
+    # early, and no test can bring that moment about: the start is made here.
+    await supply._serve(_NotLoadedError(A))
+    assert not catalog.asked
 
 
 def test_a_search_that_nobody_waits_for_stops_at_its_next_round() -> None:

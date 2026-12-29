@@ -9,16 +9,18 @@ at once, going back to older releases where the newest ones cannot be combined.
 The search is resolvelib's, the library pip uses, with pip's rules for
 pre-releases, yanked files, extras, ``Requires-Python`` and wheel choice.
 
-The search runs on data in memory. Whatever it needs is first loaded by a walk
-over the newest release of every requirement, which reads many pages at once
-and is also the answer of last resort when no consistent set of versions
-exists.
+The search runs once, in a thread, on data in memory. Most of what it needs is
+loaded before it starts, by a walk over the newest release of every
+requirement, which reads many pages at once and is also the answer of last
+resort when no consistent set of versions exists. What the search needs beyond
+that is loaded while its thread waits, as pip downloads inside its search.
 
 A project whose page could not be read takes no part: requirements on it are
 left out, so that what requires it is still resolved to its newest releases.
 """
 
 import asyncio
+import concurrent.futures
 import math
 import threading
 from collections import Counter, deque
@@ -42,6 +44,14 @@ from artiwarm.targets import Interpreter, Target
 # How many pins and unpins one search may try. Ordinary projects need one per
 # package; a search that needs more than this is treated as having no answer.
 MAX_ROUNDS: Final = 10_000
+# The searches have threads of their own. A search that waits for something to
+# be loaded keeps its thread, and the loading needs the event loop's default
+# executor itself: the catalog parses pages there, and host names are looked
+# up there. On that executor, waiting searches could take every thread from
+# the very loads they wait for.
+_SEARCHES: Final = concurrent.futures.ThreadPoolExecutor(
+    16, thread_name_prefix="artiwarm-search"
+)
 # pip moves a project to the front once it was part of this many conflicts.
 _CONFLICT_PRIORITY_THRESHOLD: Final = 5
 _ANY: Final = SpecifierSet()
@@ -207,7 +217,7 @@ class Catalog(Protocol):
 
 
 class _NotLoadedError(Exception):
-    """The search touched a page or a metadata record that is not in memory."""
+    """A page or a metadata record was read that is not in memory yet."""
 
     def __init__(self, wanted: NormalizedName | Candidate) -> None:
         super().__init__(wanted)
@@ -215,12 +225,17 @@ class _NotLoadedError(Exception):
 
 
 class _Workspace:
-    """What one resolution has loaded, kept for as long as it runs."""
+    """What one resolution has loaded, kept for as long as it runs.
+
+    The catalog is asked once for each page and each metadata record: who
+    needs what is being loaded waits for that load.
+    """
 
     def __init__(self, catalog: Catalog) -> None:
         self._catalog = catalog
         self._releases: dict[NormalizedName, Releases] = {}
         self._dependencies: dict[str, Dependencies | None] = {}
+        self._loading: dict[str, asyncio.Event] = {}
 
     def releases(self, project: NormalizedName) -> Releases:
         try:
@@ -235,12 +250,25 @@ class _Workspace:
             raise _NotLoadedError(candidate) from None
 
     async def load(self, missing: _NotLoadedError) -> None:
+        """Ask the catalog for what is missing, or wait for who already does.
+
+        Whoever waited has to look again: the other load may have failed.
+        """
         wanted = missing.wanted
-        if isinstance(wanted, Candidate):
-            found = await self._catalog.dependencies(wanted)
-            self._dependencies[wanted.file.filename] = found
-        else:
-            self._releases[wanted] = await self._catalog.releases(wanted)
+        # A file name is never a project name as well: it has a dot in it.
+        key = wanted.file.filename if isinstance(wanted, Candidate) else wanted
+        loading = self._loading.get(key)
+        if loading is not None:
+            await loading.wait()
+            return
+        loading = self._loading[key] = asyncio.Event()
+        try:
+            if isinstance(wanted, Candidate):
+                self._dependencies[key] = await self._catalog.dependencies(wanted)
+            else:
+                self._releases[wanted] = await self._catalog.releases(wanted)
+        finally:
+            self._loading.pop(key).set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,11 +435,111 @@ class Selector:
         return _Expansion(tuple(needs), python, sensitive)
 
 
+class _Supply:
+    """The workspace of a resolution, as the search reads it from its thread.
+
+    What is not in memory is loaded on the event loop while the thread waits,
+    and the search then goes on where it was.
+
+    The thread and the event loop share the workspace and the selector, and
+    that is safe. Only the event loop asks the catalog and writes to the
+    workspace, and once the search has started it does so only when the
+    thread asks, which then reads nothing until the load has ended. The
+    selector's memos are filled from both sides, and by the searches of other
+    resolutions: an entry follows from its key alone and never changes, so
+    that at worst two threads work the same one out.
+
+    A search is abandoned under the lock that its thread asks under. A request
+    is therefore either never made, or it is known and cancelled: whenever the
+    resolution ends, no thread is left waiting for the event loop.
+    """
+
+    def __init__(
+        self, workspace: _Workspace, selector: Selector, abandoned: threading.Event
+    ) -> None:
+        self._workspace = workspace
+        self._selector = selector
+        self._abandoned = abandoned
+        self._loop = asyncio.get_running_loop()
+        self._lock = threading.Lock()
+        self._asked: concurrent.futures.Future[None] | None = None
+        # Clear while the event loop loads something for the search.
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    def releases(self, project: NormalizedName) -> Releases:
+        try:
+            return self._workspace.releases(project)
+        except _NotLoadedError as missing:
+            self._fetch(missing)
+        return self._workspace.releases(project)
+
+    def dependencies(self, candidate: Candidate) -> Dependencies | None:
+        try:
+            return self._workspace.dependencies(candidate)
+        except _NotLoadedError as missing:
+            self._fetch(missing)
+        return self._workspace.dependencies(candidate)
+
+    def _fetch(self, missing: _NotLoadedError) -> None:
+        """Have the event loop load what is missing, and wait until it has.
+
+        What the load raises is raised here, and so ends the search.
+
+        Raises:
+            _AbandonedError: Nobody waits for the search any more.
+            concurrent.futures.CancelledError: The load was cancelled, as it
+                is when the search is abandoned while it waits. This ends the
+                search, and a resolution that still waits for it ends as
+                cancelled.
+        """
+        with self._lock:
+            if self._abandoned.is_set():
+                raise _AbandonedError
+            loading = self._serve(missing)
+            try:
+                asked = asyncio.run_coroutine_threadsafe(loading, self._loop)
+            except RuntimeError:
+                # The event loop is closed: nothing will ever run the load.
+                loading.close()
+                raise _AbandonedError from None
+            self._asked = asked
+        asked.result()
+
+    async def _serve(self, missing: _NotLoadedError) -> None:
+        if self._abandoned.is_set():
+            # Asked for just before the search was abandoned, and cancelled
+            # since. Before Python 3.14 such a request is still started.
+            return
+        self._idle.clear()
+        try:
+            await _load(missing, self._workspace, self._selector)
+        finally:
+            self._idle.set()
+
+    async def abandon(self) -> None:
+        """End the search for which nobody waits any more.
+
+        Its thread stops at its next round, or at once if it waits for a load
+        or asks for one. A load that the event loop has begun is cancelled,
+        and has ended when this returns. None begins after that.
+        """
+        with self._lock:
+            self._abandoned.set()
+            asked = self._asked
+        if asked is not None:
+            asked.cancel()
+        await self._idle.wait()
+
+
 class _Provider(AbstractProvider[Need, _Pinned, str]):
     """Tells resolvelib about Python packages, the way pip's provider does."""
 
     def __init__(
-        self, workspace: _Workspace, selector: Selector, roots: Sequence[Need] = ()
+        self,
+        workspace: _Workspace | _Supply,
+        selector: Selector,
+        roots: Sequence[Need] = (),
     ) -> None:
         self._workspace = workspace
         self._selector = selector
@@ -686,30 +814,29 @@ async def resolve(
     workspace = _Workspace(catalog)
     walked = await _walk(parts, workspace, selector)
     watch = _Watch()
+    supply = _Supply(workspace, selector, watch.abandoned)
+    provider = _Provider(supply, selector, roots)
+    # In a thread, because a hard search takes seconds and the event loop has
+    # downloads to look after. Where the search leaves the path the walk
+    # took, its thread waits for the event loop to load what it lacks.
+    searching = asyncio.get_running_loop().run_in_executor(
+        _SEARCHES, _solve, parts, provider, watch
+    )
     try:
-        while True:
-            provider = _Provider(workspace, selector, roots)
-            try:
-                # In a thread, because a hard search takes seconds and the
-                # event loop has downloads to look after.
-                pins = await asyncio.to_thread(_solve, parts, provider, watch)
-            except _NotLoadedError as missing:
-                # The search left the path the walk took.
-                await _load(missing, workspace, selector)
-                continue
-            # The search looks into releases that the walk never sees, so
-            # what it noticed counts whether or not it found a solution.
-            sensitive = provider.patch_sensitive or walked.patch_sensitive
-            if pins is None:
-                return replace(walked, patch_sensitive=sensitive)
-            return Resolution(
-                pins,
-                consistent=True,
-                unreadable=_unreadable(pins, workspace),
-                patch_sensitive=sensitive,
-            )
+        pins = await searching
     finally:
-        watch.abandoned.set()
+        await supply.abandon()
+    # The search looks into releases that the walk never sees, so what it
+    # noticed counts whether or not it found a solution.
+    sensitive = provider.patch_sensitive or walked.patch_sensitive
+    if pins is None:
+        return replace(walked, patch_sensitive=sensitive)
+    return Resolution(
+        pins,
+        consistent=True,
+        unreadable=_unreadable(pins, workspace),
+        patch_sensitive=sensitive,
+    )
 
 
 class _AbandonedError(Exception):
