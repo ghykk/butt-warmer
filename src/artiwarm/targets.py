@@ -11,7 +11,7 @@ from functools import lru_cache
 from typing import Final
 
 from packaging import tags
-from packaging.markers import Marker, UndefinedEnvironmentName
+from packaging.markers import InvalidMarker, Marker, UndefinedEnvironmentName
 from packaging.specifiers import SpecifierSet
 from packaging.utils import NormalizedName
 from packaging.version import Version
@@ -151,9 +151,10 @@ class Interpreter:
             return _decidable(marker).evaluate_prepared(environment)
         except (ValueError, UndefinedEnvironmentName):
             # A ValueError is packaging's for a comparison it does not define
-            # and for a marker it cannot parse, and Python's for a number with
-            # thousands of digits. The other is for a name that only means
-            # something elsewhere, such as in a lock file.
+            # and for a marker it cannot write or does not read back as
+            # written, and Python's for a number with thousands of digits. The
+            # other is for a name that only means something elsewhere, such as
+            # in a lock file.
             return True
 
 
@@ -246,13 +247,26 @@ def _decidable(marker: Marker) -> Marker:
     a marker, so this is done in the marker's text, which packaging writes in
     one fixed form. A marker without such a comparison is returned as it is.
 
+    packaging writes a quoted text as it stands, and reads a backslash in one
+    as the start of an escape, so what it wrote may be read back as another
+    marker or as none. The rewritten marker is therefore only used when it is
+    written as the text that it was read from.
+
     Raises:
-        InvalidMarker: The text is no marker after the replacement, which
-            takes a form that packaging does not write today.
+        InvalidMarker: packaging does not read the rewritten text back as it
+            was written: a quoted text in it has a backslash or a line break.
+        ValueError: packaging cannot write the marker: a quoted text in it has
+            both quotation marks.
     """
     written = str(marker)
     settled = _COMPARISON.sub(_settle, written)
-    return marker if settled == written else Marker(settled)
+    if settled == written:
+        return marker
+    decided = Marker(settled)
+    if str(decided) != settled:
+        msg = f"{settled!r} is read back as {str(decided)!r}"
+        raise InvalidMarker(msg)
+    return decided
 
 
 def _settle(comparison: re.Match[str]) -> str:

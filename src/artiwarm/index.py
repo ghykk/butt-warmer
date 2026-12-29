@@ -3,12 +3,14 @@
 
 """A project's page in the Simple Repository API (PEP 503 HTML, PEP 691 JSON)."""
 
-import re
+import string
 import threading
 import warnings
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
+from html.parser import HTMLParser
 from typing import Final
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -23,6 +25,7 @@ from packaging.utils import (
 )
 from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, Field, OnErrorOmit
+from typing_extensions import override
 
 ACCEPT: Final = simple.ACCEPT_SUPPORTED
 
@@ -47,7 +50,9 @@ _WITH_BUILD_TAG: Final = 6
 # What a path is made of when urljoin has nothing to do but append it: letters,
 # digits and the punctuation of file names. Where its dots and slashes stand is
 # looked at separately.
-_PLAIN_PATH: Final = re.compile(r"[\w.~%+!/-]+", re.ASCII)
+_PLAIN: Final = (string.ascii_letters + string.digits + "_.~%+!/-").encode()
+# Any version will do to make a specifier read its own.
+_SOME_VERSION: Final = Version("0")
 # warnings.catch_warnings() swaps the filters of the whole process. Two threads
 # that are inside it at once can leave their filter behind for good or lose it
 # too early, and the catalog parses several pages at a time in threads.
@@ -166,6 +171,23 @@ class _Page(BaseModel):
     files: list[OnErrorOmit[_File]]
 
 
+class _StartTags(HTMLParser):
+    """The start tags that a project page is read from, each as it is written.
+
+    Attributes:
+        found: The name and the text of every ``<a>`` and ``<meta>`` start tag.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[tuple[str, str]] = []
+
+    @override
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"a", "meta"}:
+            self.found.append((tag, self.get_starttag_text() or ""))
+
+
 @lru_cache(maxsize=50_000)
 def _wheel_name(filename: str) -> tuple[BuildTag, frozenset[Tag]]:
     """Return a wheel's build tag and tags; no tags for a name that is not valid."""
@@ -197,15 +219,16 @@ def parse(
     A file is left out when it is named for another project, when it is neither
     a wheel nor an sdist in an archive format that pip installs (eggs and
     Windows installers are retired), when its version or build tag cannot be
-    read, or when its URL has a character that cannot be printed (httpx refuses
-    to request a URL with a control character).
+    read, when its URL is none to Python (a host with half a bracket), or when
+    its URL has a character that cannot be printed (httpx refuses to request a
+    URL with a control character).
 
     An entry of a JSON page is left out as well when it has no file name or no
-    URL, a field of the wrong type, or a URL that Python cannot parse; a field
-    that is null counts as not stated. The links of an HTML page are read by
-    mousebender, for which one link that cannot be read makes the page
-    unreadable. A ``<base href>`` element is not honoured there: links are
-    always resolved against ``base_url``, and no known index writes one.
+    URL or a field of the wrong type; a field that is null counts as not
+    stated. A link of an HTML page is left out as well when its fragment is not
+    of the form name=value. A ``<base href>`` element is not honoured there:
+    links are always resolved against ``base_url``, and no known index writes
+    one.
 
     Args:
         body: The response body.
@@ -215,19 +238,16 @@ def parse(
 
     Raises:
         IndexFormatError: The page is in no format this tool reads: JSON that
-            cannot be read or has no list of files, HTML with a link that
-            cannot be read, or a version of the API other than 1.x.
+            cannot be read or has no list of files, HTML with a character
+            reference that Python refuses to read, or a version of the API
+            other than 1.x.
     """
     mime = content_type.partition(";")[0].strip().lower()
     try:
         if mime == _JSON:
             page = _Page.model_validate_json(body)
         else:
-            with _WARNING_FILTERS, warnings.catch_warnings():
-                # A newer minor version only adds fields (PEP 629).
-                warnings.simplefilter("ignore", simple.APIVersionWarning)
-                details = simple.from_project_details_html(body, project)
-            page = _Page.model_validate(details)
+            page = _Page.model_validate({"files": _html_files(body, project)})
     except (ValueError, simple.UnsupportedAPIVersion) as error:
         msg = f"unreadable index page for {project}: {error}"
         raise IndexFormatError(msg) from error
@@ -235,6 +255,37 @@ def parse(
         msg = f"index page for {project} has API version {page.meta.api_version}"
         raise IndexFormatError(msg)
     return _group(_dist_files(page.files, base_url, project))
+
+
+def _html_files(
+    body: str, project: NormalizedName
+) -> list[simple.ProjectFileDetails_1_0]:
+    """Read the links of an HTML page as the file entries of a JSON page.
+
+    mousebender gives up on a page at the first link that it cannot read. Such
+    a page is read once more, one start tag at a time, and the links that
+    cannot be read are left out.
+
+    Raises:
+        ValueError: The page states a version of the API that is no version,
+            or has a character reference that Python refuses to read.
+        simple.UnsupportedAPIVersion: The page states a version other than 1.x.
+    """
+    with _WARNING_FILTERS, warnings.catch_warnings():
+        # A newer minor version only adds fields (PEP 629).
+        warnings.simplefilter("ignore", simple.APIVersionWarning)
+        with suppress(ValueError):
+            return simple.from_project_details_html(body, project)["files"]
+        tags = _StartTags()
+        tags.feed(body)
+        files: list[simple.ProjectFileDetails_1_0] = []
+        for tag, written in tags.found:
+            try:
+                files += simple.from_project_details_html(written, project)["files"]
+            except ValueError:
+                if tag != "a":
+                    raise  # the version of the API, which is stated for the page
+        return files
 
 
 def _group(files: Iterator[DistFile]) -> Releases:
@@ -283,7 +334,8 @@ def _dist_files(
             sha256=_sha256(entry.hashes, fragment),
             size=entry.size or 0,
             yanked=bool(entry.yanked),
-            has_metadata=bool(metadata),
+            # A set of digests says that the file exists, also when it is empty.
+            has_metadata=metadata is True or isinstance(metadata, dict),
             metadata_sha256=(
                 metadata.get("sha256", "") if isinstance(metadata, dict) else ""
             ),
@@ -342,10 +394,11 @@ def _requires_python(text: str) -> SpecifierSet | None:
         return None
     try:
         stated = SpecifierSet(text)
-        # packaging reads the versions when they are first needed. Needing them
-        # here keeps a number with thousands of digits, which Python refuses to
-        # read, from raising when the file is compared or hashed later.
-        hash(stated)
+        for specifier in stated:
+            # packaging reads the version of a specifier when it is first
+            # needed. Needing each of them here keeps a number with thousands
+            # of digits, which Python refuses to read, from raising later.
+            specifier.contains(_SOME_VERSION)
     except ValueError:
         return None  # pip ignores a value it cannot read as well
     return stated
@@ -374,9 +427,12 @@ def _url_joiner(base_url: str) -> Callable[[str], str]:
             while href.startswith(("../", "./"), cut):
                 cut = href.index("/", cut) + 1
         rest = href[cut:]
+        # Deleting the plain characters and looking at what is left costs a
+        # third of matching a pattern, and a page has thousands of links.
+        plain = rest.isascii() and not rest.encode().translate(None, _PLAIN)
         dots = rest.startswith(".") or "/." in rest
         empty_name = rest.startswith("/") or "//" in rest
-        if dots or empty_name or _PLAIN_PATH.fullmatch(rest) is None:
+        if not rest or not plain or dots or empty_name:
             return urljoin(base_url, href)  # anything unusual takes the general route
         prefix = href[:cut]
         if prefix not in prefixes:

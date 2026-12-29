@@ -9,9 +9,8 @@ import sys
 import threading
 import warnings
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from urllib.parse import urljoin
 
 import httpx
@@ -28,7 +27,6 @@ from artiwarm.index import (
     DistFile,
     IndexFormatError,
     Releases,
-    _url_joiner,
     file_key,
     parse,
 )
@@ -53,6 +51,8 @@ SDIST = "demo-1.0.tar.gz"
 NEWER_SDIST = "demo-2.0.tar.gz"
 # More digits than Python turns into a number.
 ABSURD = "9" * 5000
+# A link that is no URL to Python: its host has half a bracket.
+UNREADABLE = f'<a href="//[/{NEWER_SDIST}">{NEWER_SDIST}</a>'
 
 
 def link(filename: str, attributes: str = "", fragment: str = "") -> str:
@@ -120,12 +120,17 @@ def made_up_links(count: int) -> list[str]:
     ]
 
 
-def joined(join: Callable[[str], str], href: str) -> str | None:
-    """Resolve a link, or return None for one that is no URL to Python."""
+def requested(page_url: str, href: str) -> str | None:
+    """Return the URL that a link on a page stands for, as urljoin resolves it.
+
+    The fragment of a link is no part of the URL. There is no URL for a link
+    that Python does not take for one or that httpx would not request.
+    """
     try:
-        return join(href)
+        url = urljoin(page_url, href.partition("#")[0])
     except ValueError:
         return None
+    return url if url.isprintable() else None
 
 
 def served(transport: httpx.MockTransport, url: str) -> Releases:
@@ -306,15 +311,47 @@ def test_json_that_is_not_called_a_simple_index_page_is_not_read_as_json(
     [
         '<meta name="pypi:repository-version" content="2.0">' + link(SDIST),
         '<meta name="pypi:repository-version" content="one">' + link(SDIST),
-        # A fragment that is not a digest of the form name=value.
-        link(SDIST, fragment="#sha256"),
-        # A link that is no URL to Python.
-        link(SDIST) + f'<a href="//[/{NEWER_SDIST}">{NEWER_SDIST}</a>',
+        # The version is stated for the page, wherever a link cannot be read.
+        UNREADABLE + '<meta name="pypi:repository-version" content="2.0">',
+        '<meta name="pypi:repository-version" content="one">' + UNREADABLE,
+        # A character reference that Python refuses to read.
+        link(SDIST) + f'<a href="{NEWER_SDIST}&#{ABSURD};">{NEWER_SDIST}</a>',
     ],
+    ids=["2.0", "one", "link and 2.0", "one and link", "character reference"],
 )
 def test_html_that_cannot_be_read_as_an_index_page_is_an_error(page: str) -> None:
     with pytest.raises(IndexFormatError, match="unreadable index page for demo"):
         parse(page, "text/html", PAGE_URL, DEMO)
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        # No URL to Python: a host with half a bracket, or with a character
+        # that stands for others, as U+2100 stands for "a/c".
+        f"//[/{NEWER_SDIST}",
+        f"https://[::1/{FOLDER}/{NEWER_SDIST}",
+        f"http://files.test]/{FOLDER}/{NEWER_SDIST}",
+        f"https://files\u2100.test/{FOLDER}/{NEWER_SDIST}",
+        # A fragment that is not of the form name=value.
+        f"../../packages/packages/{FOLDER}/{NEWER_SDIST}#sha256",
+    ],
+)
+def test_an_html_link_that_cannot_be_read_is_passed_over_and_the_others_kept(
+    href: str,
+) -> None:
+    head = '<meta name="pypi:repository-version" content="1.4">'
+    first = link(
+        WHEEL,
+        f'data-requires-python="&gt;=3.8" data-core-metadata="sha256={DIGEST}"',
+        fragment=f"#sha256={OTHER_DIGEST}",
+    )
+    last = link(SDIST, 'data-yanked="it was broken"', fragment=f"#sha256={DIGEST}")
+    odd = f'<a href="{href}" data-yanked>{NEWER_SDIST}</a>'
+    releases = read_html(first, odd, last, odd, head=head)
+    assert names(releases) == [WHEEL, SDIST]
+    # Every other link says what it says on a page that is read in one go.
+    assert releases.files == read_html(first, last, head=head).files
 
 
 # -- JSON -----------------------------------------------------------------------
@@ -442,6 +479,12 @@ def test_a_json_entry_is_not_withdrawn_by_a_value_that_is_false_or_empty(
         ),
         ({"dist_info_metadata": {"sha256": DIGEST}, "core_metadata": True}, ""),
         ({"dist_info_metadata": {"sha256": DIGEST}, "core_metadata": None}, DIGEST),
+        # As pip reads it, digests say that the file exists, even when none is
+        # named.
+        ({"core_metadata": {}}, ""),
+        ({"dist_info_metadata": {}}, ""),
+        ({"dist_info_metadata": {"sha256": DIGEST}, "core_metadata": {}}, ""),
+        ({"dist_info_metadata": False, "core_metadata": {}}, ""),
     ],
 )
 def test_a_json_entry_may_offer_the_metadata_as_a_file_of_its_own(
@@ -544,7 +587,13 @@ def test_a_json_entry_of_the_wrong_shape_is_passed_over_and_the_others_kept(
         "python 3",
         ">=3.x",
         "3.8+",
-        pytest.param(f">={ABSURD}", id="a version that Python refuses to read"),
+        # A version that Python refuses to read, wherever it stands.
+        pytest.param(f">={ABSURD}", id=">=absurd"),
+        pytest.param(f"=={ABSURD}.*", id="==absurd.*"),
+        pytest.param(f"!={ABSURD}.*", id="!=absurd.*"),
+        pytest.param(f"==={ABSURD}", id="===absurd"),
+        pytest.param(f">=3.8,=={ABSURD}.*", id=">=3.8,==absurd.*"),
+        pytest.param(f"=={ABSURD}.*,<3", id="==absurd.*,<3"),
     ],
 )
 def test_an_invalid_requires_python_is_ignored_and_the_file_kept(stated: str) -> None:
@@ -553,6 +602,17 @@ def test_an_invalid_requires_python_is_ignored_and_the_file_kept(stated: str) ->
     assert in_html.filename == in_json.filename == SDIST
     assert in_html.requires_python is None
     assert in_json.requires_python is None
+
+
+@pytest.mark.parametrize(
+    "stated", ["==3.*", "!=3.0.*,>=2.7", "~=3.8", "===3.12.4", ">=3.8,===3.x"]
+)
+def test_a_requires_python_with_a_wildcard_or_an_arbitrary_version_is_kept(
+    stated: str,
+) -> None:
+    in_html = only(read_html(link(SDIST, f'data-requires-python="{stated}"')))
+    in_json = only(read_json(entry(SDIST, requires_python=stated)))
+    assert in_html.requires_python == in_json.requires_python == SpecifierSet(stated)
 
 
 @pytest.mark.parametrize(
@@ -600,6 +660,12 @@ def test_the_fragment_of_a_json_url_is_left_off_and_read_if_it_is_a_digest(
     file = only(read_json(entry(SDIST, url=url + fragment, hashes=hashes)))
     assert file.url == url
     assert file.sha256 == digest
+
+
+def test_a_url_that_is_only_a_fragment_is_the_url_of_the_page() -> None:
+    file = only(read_json(entry(SDIST, url=f"#sha256={DIGEST}")))
+    assert file.url == PAGE_URL
+    assert file.sha256 == DIGEST
 
 
 def test_a_relative_url_is_resolved_against_the_url_of_the_page() -> None:
@@ -686,11 +752,22 @@ def test_a_url_is_resolved_as_urljoin_resolves_it(page_url: str, href: str) -> N
     ],
 )
 def test_any_link_is_resolved_as_urljoin_resolves_it(page_url: str) -> None:
-    hrefs = made_up_links(4000)
-    absolute = _url_joiner(page_url)
-    assert {href: joined(absolute, href) for href in hrefs} == {
-        href: joined(partial(urljoin, page_url), href) for href in hrefs
+    links = {
+        f"demo-{number}.tar.gz": href for number, href in enumerate(made_up_links(4000))
     }
+    releases = read_json(
+        *(entry(filename, url=href) for filename, href in links.items()),
+        page_url=page_url,
+    )
+    listed = {
+        file.filename: file.url for files in releases.files.values() for file in files
+    }
+    assert listed == {
+        filename: url
+        for filename, href in links.items()
+        if (url := requested(page_url, href)) is not None
+    }
+    assert 0 < len(listed) < len(links)
 
 
 def test_every_file_that_a_page_of_made_up_links_lists_can_be_used() -> None:
@@ -841,10 +918,15 @@ def test_what_is_known_about_a_page_is_kept_for_that_page_alone() -> None:
         "demo-1.0-py3.12.egg",
         "demo-1.0.win-amd64.exe",
         "demo-1.0.win-amd64.msi",
+        "demo-1.0.egg",
+        "demo-1.0.exe",
+        "demo-1.0.msi",
         "demo-1.0.tar.Z",
         "demo-1.0.tar.zst",
         "demo-1.0.TAR.GZ",
         "demo-1.0.gz",
+        "demo-1.0.bz2",
+        "demo-1.0.xz",
         "demo-1.0.rpm",
         "demo-1.0.tar.gz.asc",
         "demo-1.0-py3-none-any.whl.metadata",

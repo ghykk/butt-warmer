@@ -516,6 +516,18 @@ def test_requires_python_is_decided_by_the_complete_version(
         ] == supported
 
 
+def test_one_interpreter_answers_each_question_for_its_own_requires_python() -> None:
+    [interpreter] = Target("3.12.4", LINUX).interpreters
+    asked = [">=3.13", ">=3.8", ">=3.13", "<3.12", ">=3.8"]
+    assert [interpreter.supports(SpecifierSet(stated)) for stated in asked] == [
+        False,
+        True,
+        False,
+        False,
+        True,
+    ]
+
+
 @pytest.mark.parametrize(
     "requires_python",
     [f">={ABSURD}", f"=={ABSURD}.*", f">=3.8,!={ABSURD}"],
@@ -602,6 +614,10 @@ def test_markers_see_cpython_of_the_version_of_the_target(platform: str) -> None
         ("3.12", MAC, 'platform_machine in "arm64 aarch64"', [True, True]),
         ("3.12", WINDOWS, 'os_name == "nt" and python_version < "3.13"', [True, True]),
         ("3.12", LINUX, 'platform_python_implementation == "PyPy"', [False, False]),
+        # A backslash in a text stands for itself: this is not "darwin".
+        ("3.12", MAC, r'sys_platform == "dar\\x77in"', [False, False]),
+        ("3.12", MAC, r'sys_platform != "dar\\x77in"', [True, True]),
+        ("3.12", WINDOWS, r'os_name == "nt\\"', [False, False]),
     ],
 )
 def test_a_marker_is_decided_for_each_patch_release_of_the_target(
@@ -721,6 +737,28 @@ def test_a_requirement_that_the_rest_of_its_marker_rules_out_is_not_needed(
     assert answers(Target("3.12", MAC), marker) == [False, False]
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        # Written without its backslash doubled, the text would be read back as
+        # another one: as "darwin" and as "arm64".
+        r'platform_release >= "20.0" and sys_platform != "dar\\x77in"',
+        r'platform_release >= "20.0" and platform_machine not in "arm\\x364"',
+        r'"dar\\x77in" != sys_platform and platform_version != "x"',
+        # Or as no text at all, because the backslash takes the quotation mark.
+        r'platform_release >= "20.0" and os_name != "posix\\"',
+        r'os_name == "nt" and platform_release >= "20.0" and os_name == "nt\\"',
+        # A text that ends in a line break is written as one that is never closed.
+        r'platform_release >= "20.0" and os_name != "posix\n"',
+    ],
+)
+def test_a_marker_about_the_release_that_is_not_read_back_as_written_counts_as_needed(
+    marker: str,
+) -> None:
+    assert answers(Target("3.12", MAC), marker) == [True, True]
+    assert answers(Target("3.12", MAC), marker, "a", "b") == [True, True]
+
+
 def test_extras_still_decide_a_marker_about_the_release_of_the_system() -> None:
     [interpreter] = Target("3.12.4", MAC).interpreters
     marker = Marker('extra == "a" and platform_release >= "20.0"')
@@ -739,6 +777,9 @@ def test_extras_still_decide_a_marker_about_the_release_of_the_system() -> None:
         # Names that only mean something in a lock file.
         '"docs" in extras',
         '"dev" in dependency_groups',
+        # A text with both quotation marks in it, which packaging cannot write.
+        r'os_name == "\x27\x22"',
+        r"os_name == 'nt' and '\x27\x22' in sys_platform",
         # A number that Python refuses to read.
         pytest.param(f'python_version == "{ABSURD}"', id="python_version == absurd"),
         pytest.param(f'python_full_version > "{ABSURD}"', id="full version > absurd"),
