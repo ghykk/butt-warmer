@@ -57,6 +57,7 @@ READ_THROUGH_ARTIFACTORY: Final = (
     "files partly downloaded through Artifactory to read their dependencies"
 )
 FROM_SIBLING: Final = "sdists whose dependencies were taken from a wheel of the release"
+UNSTATED: Final = "sdists that do not state their dependencies (none assumed)"
 BUILD_UNKNOWN: Final = (
     "sdists whose build requirements could not be read (setuptools assumed)"
 )
@@ -384,6 +385,9 @@ class MetadataReader:
                 )
             elif (sibling := await self._sibling(siblings)) is not None:
                 core = sibling
+            elif core is not None:
+                # Only running its setup.py would tell, which is not done.
+                self._stats[UNSTATED] += 1
         if core is None:
             return None
         if members is None:
