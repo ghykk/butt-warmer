@@ -18,7 +18,7 @@ from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE
 from artiwarm.config import ArtifactoryConfig, SdistPolicy, Tier
 from artiwarm.http import Http, new_client
-from artiwarm.metadata import READ_THROUGH_ARTIFACTORY, UNREADABLE
+from artiwarm.metadata import BUILD_UNKNOWN, READ_THROUGH_ARTIFACTORY, UNREADABLE
 from artiwarm.plan import NO_SOLUTION, NOT_INSTALLABLE, Item, Planner
 from artiwarm.resolve import Catalog, Need, Resolution, Selector, resolve
 from artiwarm.state import State
@@ -31,6 +31,9 @@ from tests.fake_pypi import (
     core_metadata,
     make_config,
     make_tier,
+    sdist,
+    wheel,
+    zip_sdist,
 )
 
 WINDOWS: Final = "windows-amd64"
@@ -1590,3 +1593,53 @@ async def test_closing_the_planner_stops_the_build_environments_it_still_works_o
     assert len(asyncio.all_tasks() - before) == 1
     await planner.aclose()
     assert asyncio.all_tasks() == before
+
+
+# -- what is kept of an sdist, and what is not ---------------------------------
+
+
+async def test_what_building_an_sdist_needs_is_not_read_from_the_record_of_a_wheel(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.json_index = True
+    pypi.sidecars = True
+    members = source("demo", "1.0", build=["builder"])
+    # The wheel and the sdist have the same core metadata, byte for byte, and
+    # the page states one digest for both. That says nothing of pyproject.toml.
+    info = members["PKG-INFO"]
+    built = pypi.add(
+        "demo-1.0-py3-none-any.whl", wheel("demo", "1.0", info), metadata=info
+    )
+    from_source = pypi.add(
+        "demo-1.0.tar.gz", sdist("demo", "1.0", members), metadata=info
+    )
+    builder = pypi.add_wheel("builder", "1")
+    tier = make_tier("demo", sdist=SdistPolicy.ALWAYS)
+    assert await files(planner, tier) == [
+        built.filename,
+        from_source.filename,
+        builder.filename,
+    ]
+    assert not planner.stats
+
+
+async def test_a_pyproject_toml_left_out_for_its_size_is_planned_for_as_unknown(
+    pypi: FakePyPI, planner: Planner, state: State, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A limit so low that an ordinary file goes over it.
+    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", 4096)
+    pypi.json_index = True
+    members = source("demo", "1.0", build=["flit-core"])
+    members["pyproject.toml"] += b"#" + b"x" * 4096
+    demo = pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", members))
+    setuptools = pypi.add_wheel("setuptools", "80")
+    pypi.add_wheel("flit_core", "3")
+    # The member is skipped, so flit-core is not found. What pip builds a
+    # project with that names nothing is planned in its place and counted as
+    # an assumption, and nothing is kept, so that the sdist is read again.
+    assert await files(planner, make_tier("demo")) == [
+        demo.filename,
+        setuptools.filename,
+    ]
+    assert planner.stats == {BUILD_UNKNOWN: 1}
+    assert await state.get_metadata(demo.filename) is None

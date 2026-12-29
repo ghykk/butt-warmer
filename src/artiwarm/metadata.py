@@ -12,8 +12,9 @@ pyproject.toml, all of which are read from the archive without building it.
 Reading from PyPI changes nothing. Reading a wheel or sdist through Artifactory
 makes Artifactory cache that file, so it only happens when the caller allows it.
 
-What was read is kept in the state file. What had to be assumed because a
-source failed is not, so that the next run reads it again.
+What was read is kept in the state file. What had to be assumed is not, so
+that the next run reads it again: a source failed, or an sdist may say it in
+a file that was not read.
 """
 
 import hashlib
@@ -34,7 +35,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from artiwarm.archive import Patience, read_tar_members, read_zip_members
+from artiwarm.archive import Members, Patience, read_tar_members, read_zip_members
 from artiwarm.artifactory import Artifactory
 from artiwarm.http import Http
 from artiwarm.index import DistFile
@@ -85,12 +86,18 @@ class _Stored(BaseModel):
     """The shape of a metadata record in the state file, and no other.
 
     A record of the first format, which named no format, could hold what its
-    reader had only assumed, so none of those is believed any more.
+    reader had only assumed, so none of those is believed any more. Nor is
+    one of the second format. Under the digest of a metadata file, a wheel
+    and an sdist with the same core metadata had one such record between
+    them, that of whichever was read first, and nothing in it tells which:
+    it may lack what building the sdist needs, or give the wheel what was
+    worked out for the sdist. And the record of an sdist could say
+    setuptools where a pyproject.toml was only left out for its size.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    format: Literal[2]
+    format: Literal[3]
     requires: list[str] = []
     requires_python: str = ""
     build_requires: list[str] = []
@@ -126,7 +133,7 @@ class Dependencies:
     def to_text(self) -> str:
         """Serialize for the state file."""
         return _Stored(
-            format=2,
+            format=3,
             requires=[str(requirement) for requirement in self.requires],
             requires_python=str(self.requires_python or ""),
             build_requires=[str(requirement) for requirement in self.build_requires],
@@ -191,16 +198,44 @@ class _Sdist:
 
     Attributes:
         members: PKG-INFO, requires.txt and pyproject.toml by these names, as
-            far as they were found.
-        complete: Whether all that the sdist says was seen. It was not when no
-            source served the sdist, or when its download was cut off.
+            far as they were read.
+        left_out: Those of these names under which the sdist has a file that
+            was not read because of a size limit. None of them is among the
+            members.
+        complete: Whether the sdist was seen to its end, or as far as it had
+            to be. It was not when no source served the sdist, or when the
+            reading of it was cut off.
     """
 
     members: Mapping[str, bytes]
+    left_out: frozenset[str]
     complete: bool
 
+    @classmethod
+    def of(cls, read: Members) -> Self:
+        """Name by file name what an archive reader gave of an sdist.
 
-_UNREAD: Final = _Sdist({}, complete=False)
+        A name under which any member was left out counts as left out, and no
+        other member of that name is taken in its place: it is not looked
+        into which of them is the sdist's own.
+        """
+        left_out = frozenset(name.rpartition("/")[2] for name in read.left_out)
+        members = {
+            name: content
+            for name, content in _plain_names(read.found).items()
+            if name not in left_out
+        }
+        return cls(members, left_out, complete=not read.cut_off)
+
+    def may_hold(self, name: str) -> bool:
+        """Whether the sdist may have a file of this name that was not read.
+
+        What is taken in the place of such a file is assumed, not known.
+        """
+        return name not in self.members and (name in self.left_out or not self.complete)
+
+
+_UNREAD: Final = _Sdist({}, frozenset(), complete=False)
 
 
 def _requirements(texts: Sequence[str]) -> tuple[Requirement, ...]:
@@ -452,10 +487,19 @@ class MetadataReader:
     async def _read(
         self, file: DistFile, siblings: Sequence[DistFile] = ()
     ) -> Dependencies | None:
-        """Look in the state and then at the sources, and keep what was read."""
-        key = (
-            f"sha256={file.metadata_sha256}" if file.metadata_sha256 else file.filename
-        )
+        """Look in the state and then at the sources, and keep what was read.
+
+        The record of a wheel is its core metadata. It is kept under the
+        digest of the wheel's metadata file where the page states one, so
+        that wheels with the same core metadata share it. The record of an
+        sdist also says what building the sdist needs, which no such digest
+        covers, and its requirements may come from another file than
+        PKG-INFO. So it is kept under the name of the sdist, whatever digest
+        the page states, and no record under a digest is taken for it.
+        """
+        key = file.filename
+        if file.is_wheel and file.metadata_sha256:
+            key = f"sha256={file.metadata_sha256}"
         text = await self._state.get_metadata(key)
         stored = None if text is None else Dependencies.from_text(text)
         if stored is not None:
@@ -518,7 +562,7 @@ class MetadataReader:
         return _metadata_file(response, file)
 
     async def _metadata_from_wheel(self, file: DistFile) -> _CoreMetadata | None:
-        def read(source: _Source) -> Awaitable[Mapping[str, bytes] | None]:
+        def read(source: _Source) -> Awaitable[Members | None]:
             return read_zip_members(
                 source.http,
                 source.url,
@@ -528,9 +572,12 @@ class MetadataReader:
             )
 
         # The first source that serves the wheel has all of it, so a wheel
-        # without METADATA there is not looked for anywhere else.
+        # without METADATA there is not looked for anywhere else, and neither
+        # is one whose METADATA was left out for its size.
         members = await self._from_first_source(file, read)
-        data = next(iter(members.values()), None) if members else None
+        if members is None:
+            return None
+        data = next(iter(members.found.values()), None)
         return None if data is None else parse_core_metadata(data)
 
     # -- sdists -----------------------------------------------------------
@@ -542,39 +589,45 @@ class MetadataReader:
 
         Returns:
             The dependencies, if anything says them, and whether a part of
-            them had to be assumed because a source failed.
+            them had to be assumed: the sdist may say it in a file that was
+            not read, or a sibling wheel could not be read.
         """
         sdist = await self._sdist_members(file)
-        core, assumed = await self._sdist_requires(sdist.members, siblings)
+        core, assumed = await self._sdist_requires(sdist, siblings)
         if core is None:
             return None, False
         pyproject = sdist.members.get(_PYPROJECT)
-        if pyproject is None and not sdist.complete:
-            # It may be in the part of the sdist that was not seen.
+        if sdist.may_hold(_PYPROJECT):
+            # An sdist that is known to have none is built with setuptools.
+            # Of this one that is only assumed.
             self._stats[BUILD_UNKNOWN] += 1
+            assumed = True
         found = Dependencies(
             core.requires, core.requires_python, parse_build_requires(pyproject)
         )
-        return found, assumed or not sdist.complete
+        return found, assumed
 
     async def _sdist_requires(
-        self, members: Mapping[str, bytes], siblings: Sequence[DistFile]
+        self, sdist: _Sdist, siblings: Sequence[DistFile]
     ) -> tuple[_CoreMetadata | None, bool]:
         """Say what an sdist requires, from its own files or a sibling wheel.
 
         Returns:
             The requirements, if anything says them, and whether they are
-            assumed to be none only because a sibling wheel could not be read.
+            assumed: the sdist may have a PKG-INFO or a requires.txt that was
+            not read and something else said them in its place, or they are
+            taken to be none only because a sibling wheel could not be read.
         """
-        info = members.get(_PKG_INFO)
+        info = sdist.members.get(_PKG_INFO)
         core = None if info is None else parse_core_metadata(info)
         if core is not None and (core.static or core.requires):
             return core, False
         # PKG-INFO does not settle the dependencies.
-        if _REQUIRES_TXT in members:
-            requires = parse_requires_txt(members[_REQUIRES_TXT])
+        unread = sdist.may_hold(_PKG_INFO) or sdist.may_hold(_REQUIRES_TXT)
+        if _REQUIRES_TXT in sdist.members:
+            requires = parse_requires_txt(sdist.members[_REQUIRES_TXT])
             requires_python = None if core is None else core.requires_python
-            return _CoreMetadata(requires, requires_python, static=False), False
+            return _CoreMetadata(requires, requires_python, static=False), unread
         # A wheel for whatever platform almost always states the same as the
         # sdist would, markers included.
         wheel = next((other for other in siblings if other.is_wheel), None)
@@ -583,11 +636,11 @@ class MetadataReader:
             self._stats[FROM_SIBLING] += 1
             return _CoreMetadata(
                 built.requires, built.requires_python, static=True
-            ), False
+            ), unread
         if core is not None:
             # Only running its setup.py would tell, which is not done.
             self._stats[UNSTATED] += 1
-        return core, wheel is not None
+        return core, unread or wheel is not None
 
     async def _sdist_members(self, file: DistFile) -> _Sdist:
         """Read PKG-INFO, requires.txt and pyproject.toml from an sdist."""
@@ -601,19 +654,15 @@ class MetadataReader:
                     file.size,
                     patience=source.patience,
                 )
-                if members is None:
-                    return None
-                return _Sdist(_plain_names(members), complete=True)
-            start = await read_tar_members(
-                source.http,
-                source.url,
-                _is_sdist_member,
-                _settled,
-                patience=source.patience,
-            )
-            if start is None:
-                return None
-            return _Sdist(_plain_names(start.found), complete=not start.cut_off)
+            else:
+                members = await read_tar_members(
+                    source.http,
+                    source.url,
+                    _is_sdist_member,
+                    _settled,
+                    patience=source.patience,
+                )
+            return None if members is None else _Sdist.of(members)
 
         found = await self._from_first_source(file, read)
         return _UNREAD if found is None else found
