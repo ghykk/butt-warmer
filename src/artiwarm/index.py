@@ -32,20 +32,10 @@ ACCEPT: Final = simple.ACCEPT_SUPPORTED
 
 _JSON: Final = "application/vnd.pypi.simple.v1+json"
 _HTML: Final = frozenset({"application/vnd.pypi.simple.v1+html", "text/html"})
-# Every archive format that pip installs an sdist from.
-_SDIST_EXTENSIONS: Final = (
-    ".tar.gz",
-    ".tgz",
-    ".tar",
-    ".zip",
-    ".tar.bz2",
-    ".tbz",
-    ".tar.xz",
-    ".txz",
-    ".tlz",
-    ".tar.lz",
-    ".tar.lzma",
-)
+# The archive formats that an sdist's dependencies are read from. pip installs
+# from more. An sdist in another format is not listed: its dependencies could
+# not be read, and it would stand in for one of the same release that can be.
+_SDIST_EXTENSIONS: Final = (".tar.gz", ".zip")
 # name-version-python-abi-platform, with an optional build tag after the version.
 _WHEEL_PARTS: Final = (5, 6)
 _WITH_BUILD_TAG: Final = 6
@@ -221,13 +211,13 @@ def parse(
     """Read a project page into releases.
 
     A file is left out when it is named for another project, when it is neither
-    a wheel nor an sdist in an archive format that pip installs (eggs and
-    Windows installers are retired), when its version or build tag cannot be
-    read, when its URL is none to Python (a host with half a bracket), when
-    httpx refuses to request its URL (a port that is no number, a host that is
-    no valid name or number, more characters than httpx allows), or when its
-    URL has a character that cannot be printed (httpx refuses a control
-    character as well).
+    a wheel nor an sdist in an archive format that is read (``.tar.gz`` and
+    ``.zip``; eggs and Windows installers are retired), when its version or
+    build tag cannot be read, when its URL is none to Python (a host with half
+    a bracket), when httpx refuses to request its URL (a port that is no
+    number, a host that is no valid name or number, more characters than httpx
+    allows), or when its URL has a character that cannot be printed (httpx
+    refuses a control character as well).
 
     An entry of a JSON page is left out as well when it has no file name or no
     URL or a field of the wrong type; a field that is null counts as not
