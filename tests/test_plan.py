@@ -1590,3 +1590,52 @@ async def test_closing_the_planner_stops_the_build_environments_it_still_works_o
     assert len(asyncio.all_tasks() - before) == 1
     await planner.aclose()
     assert asyncio.all_tasks() == before
+
+
+# -- every module together ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "written",
+    [f"https://{HOST.upper()}/artifactory", f"https://{HOST}:443/artifactory"],
+)
+async def test_dependencies_are_read_from_artifactory_however_its_url_was_configured(
+    pypi: FakePyPI, art: Artifactory, state: State, tmp_path: Path, written: str
+) -> None:
+    pypi.sidecars = True
+    app = pypi.add_wheel("app", "1.0", requires=["lib"])
+    lib = pypi.add_wheel("lib", "1.0")
+    configured = ArtifactoryConfig.model_validate({"url": written, "repo": REPO})
+    cfg = replace(make_config(tmp_path), artifactory=configured)
+    # Neither PyPI nor the files themselves may be read: only the metadata
+    # files that Artifactory offers say what a file depends on.
+    planner = Planner(cfg, Artifactory(configured, art.http), state)
+    try:
+        planned = await plan(planner, make_tier("app"))
+    finally:
+        await planner.aclose()
+    assert [(item.filename, item.metadata_url) for item in planned] == [
+        (app.filename, f"{app.artifactory_url}.metadata"),
+        (lib.filename, f"{lib.artifactory_url}.metadata"),
+    ]
+    assert not planner.stats
+
+
+async def test_a_page_that_could_not_be_read_does_not_get_older_releases_planned(
+    pypi: FakePyPI, planners: Planners
+) -> None:
+    pypi.sidecars = True
+    first = pypi.add_wheel("first", "1.0")
+    pypi.add_wheel("app", "0.1")
+    pypi.add_wheel("app", "1.0", requires=["lib"])
+    newest = pypi.add_wheel("app", "2.0", requires=["lib"])
+    pypi.add_wheel("lib", "1.0")
+    pypi.index_status["lib"] = 500
+    planner = planners(pypi=False)
+    # The release from before app needed lib would install without it. It is
+    # not what pip installs once Artifactory serves the page of lib again.
+    assert await files(planner, make_tier("first", "app")) == [
+        first.filename,
+        newest.filename,
+    ]
+    assert planner.stats == {INDEX_UNAVAILABLE: 1}
