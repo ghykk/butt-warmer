@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from packaging import tags
-from packaging.markers import Marker, UndefinedComparison, UndefinedEnvironmentName
+from packaging.markers import Marker, UndefinedEnvironmentName
 from packaging.specifiers import SpecifierSet
 from packaging.utils import NormalizedName
 from packaging.version import Version
@@ -46,8 +46,38 @@ _LEGACY_MANYLINUX: Final = {17: "manylinux2014", 12: "manylinux2010", 5: "manyli
 _OLDEST_GLIBC_X86: Final = 5
 _OLDEST_GLIBC: Final = 17
 _X86: Final = frozenset({"x86_64", "i686"})
+# The architectures that manylinux is defined for, as packaging knows them. On
+# any other one a wheel has the tag of the machine itself or a musllinux tag.
+_MANYLINUX_ARCHS: Final = frozenset(
+    {
+        "x86_64",
+        "i686",
+        "aarch64",
+        "armv7l",
+        "ppc64",
+        "ppc64le",
+        "s390x",
+        "riscv64",
+        "loongarch64",
+    }
+)
+# A 32-bit Python on a 64-bit ARM kernel calls its machine armv8l. Wheels are
+# built for armv7l, and packaging lists the tags of both there, those of
+# armv8l first.
+_ALSO_INSTALLS: Final = {"armv8l": ("armv8l", "armv7l")}
+# What Docker, macOS and Windows call three architectures, in lower case. No
+# Linux machine calls itself so and no Linux wheel is tagged with these names,
+# so a target under one would only get pure wheels.
+_LINUX_ARCH_ELSEWHERE: Final = {
+    "arm64": "aarch64",
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "x86": "i686",
+}
 # CPython dropped the "m" ABI flag in 3.8.
 _FIRST_WITHOUT_M: Final = 8
+# The first CPython that has a free-threaded build.
+_FIRST_FREE_THREADED: Final = 13
 # A patch number above any real one: "3.12" then stands for the newest 3.12.
 _NEWEST_PATCH: Final = 99
 
@@ -76,13 +106,21 @@ class Interpreter:
     )
 
     def supports(self, requires_python: SpecifierSet | None) -> bool:
-        """Say whether a ``Requires-Python`` value admits this interpreter."""
+        """Say whether a ``Requires-Python`` value admits this interpreter.
+
+        A value that cannot be read limits nothing, as when none is stated.
+        """
         if requires_python is None:
             return True
-        known = self._supported.get(requires_python)
-        if known is None:
-            known = requires_python.contains(self.version, prereleases=True)
-            self._supported[requires_python] = known
+        try:
+            known = self._supported.get(requires_python)
+            if known is None:
+                known = requires_python.contains(self.version, prereleases=True)
+                self._supported[requires_python] = known
+        except ValueError:
+            # packaging reads the versions of a specifier when it first needs
+            # them, and Python refuses a number with thousands of digits.
+            return True
         return known
 
     def applies(
@@ -93,7 +131,12 @@ class Interpreter:
         """Say whether a requirement with this marker is needed here.
 
         As in pip, the marker is tried with each extra in turn, and without
-        any when none is asked for.
+        any when none is asked for. ``platform_release`` and
+        ``platform_version`` are empty, because a machine that is only
+        described has neither: a comparison with them is decided as pip
+        decides it on a machine that does not tell them. A marker that cannot
+        be decided at all counts as needed: one file too many in the cache is
+        the cheaper mistake.
 
         Args:
             marker: The requirement's environment marker, if it has one.
@@ -109,10 +152,11 @@ class Interpreter:
             environment = self._prepared[extra] = {**self._environment, "extra": extra}
         try:
             return marker.evaluate_prepared(environment)
-        except (UndefinedComparison, UndefinedEnvironmentName):
-            # The marker asks about something that is only known on the real
-            # machine, such as the kernel release. One file too many in the
-            # cache is the cheaper mistake.
+        except (ValueError, UndefinedEnvironmentName):
+            # A ValueError is packaging's for a comparison it does not define,
+            # and Python's for a number with thousands of digits. The other is
+            # for a name that only means something elsewhere, such as in a
+            # lock file.
             return True
 
 
@@ -122,10 +166,18 @@ class Target:
 
     Attributes:
         python: "3.12", "3.12.4" for one exact patch release, or "3.13t" for
-            a free-threaded build.
+            a free-threaded build, which Python has from 3.13 on.
         platform: For example "linux-x86_64-glibc2.28", "linux-aarch64-musl1.2",
             "windows-amd64" or "macos-14-arm64". The platform tag of a wheel
-            means the same machine: "manylinux_2_28_x86_64", "win_amd64".
+            means the same machine: "manylinux_2_28_x86_64", "win_amd64". The
+            architecture of a Linux platform is written as Linux wheels write
+            it, in lower case: "aarch64" and "x86_64", not "arm64", "amd64" or
+            "X86_64". On one that manylinux is not defined for, such as
+            "armv6l", the wheels that install are those with the tag of the
+            machine itself ("linux_armv6l"), those with a musllinux tag on a
+            musl platform, and pure ones. On "armv8l", a 32-bit Python on a
+            64-bit ARM kernel, the wheels of "armv7l" install as well, as
+            they do with pip.
         interpreters: The patch releases to plan for, the preferred one first.
             A target without a patch number covers its newest and its first
             release, because a marker may tell them apart.
@@ -150,6 +202,12 @@ class Target:
             )
             raise TargetError(msg)
         minor = int(match["minor"])
+        if match["free"] and minor < _FIRST_FREE_THREADED:
+            msg = (
+                f"unknown Python version {self.python!r}; "
+                f"free-threaded builds start with 3.{_FIRST_FREE_THREADED}"
+            )
+            raise TargetError(msg)
         platforms, environment = _platform(self.platform)
         interpreter = f"cp3{minor}"
         abi = interpreter + (match["free"] or ("m" if minor < _FIRST_WITHOUT_M else ""))
@@ -203,17 +261,19 @@ def _platform(name: str) -> tuple[list[str], dict[str, str]]:
             name = tag_form.sub(platform_form, name)
             break
     if match := _GLIBC.fullmatch(name):
-        arch = match["arch"]
+        arch = _linux_arch(match["arch"], written)
         return _manylinux(arch, int(match["minor"])), _environment(
             "posix", "linux", "Linux", arch
         )
     if match := _MUSL.fullmatch(name):
-        arch = match["arch"]
+        arch = _linux_arch(match["arch"], written)
+        archs = _ALSO_INSTALLS.get(arch, (arch,))
         musllinux = [
-            f"musllinux_1_{minor}_{arch}"
+            f"musllinux_1_{minor}_{each}"
+            for each in archs
             for minor in range(int(match["minor"]), -1, -1)
         ]
-        return [f"linux_{arch}", *musllinux], _environment(
+        return [*(f"linux_{each}" for each in archs), *musllinux], _environment(
             "posix", "linux", "Linux", arch
         )
     if match := _MACOS.fullmatch(name):
@@ -232,14 +292,49 @@ def _platform(name: str) -> tuple[list[str], dict[str, str]]:
     raise TargetError(msg)
 
 
+def _linux_arch(arch: str, written: str) -> str:
+    """Return the architecture of a Linux platform as Linux wheels write it.
+
+    Any architecture is taken, also one that only wheels with the tag of the
+    machine itself are built for, such as armv6l.
+
+    Raises:
+        TargetError: The architecture is written as another system calls it,
+            or not in lower case. No Linux machine reports such a name and no
+            manylinux tag is listed for it, so the target would miss wheels
+            of the machine that is meant, and the requirements whose marker
+            asks for the ``platform_machine`` of that machine.
+    """
+    lower = arch.lower()
+    known = _LINUX_ARCH_ELSEWHERE.get(lower, lower)
+    if known != arch:
+        msg = (
+            f"unknown platform {written!r}; "
+            f"Linux wheels call the architecture {known}, not {arch}"
+        )
+        raise TargetError(msg)
+    return arch
+
+
 def _manylinux(arch: str, glibc_minor: int) -> list[str]:
-    """List the manylinux tags of a glibc 2.x machine, as packaging orders them."""
-    oldest = _OLDEST_GLIBC_X86 if arch in _X86 else _OLDEST_GLIBC
-    platforms = [f"linux_{arch}"]
-    for minor in range(glibc_minor, oldest - 1, -1):
-        platforms.append(f"manylinux_2_{minor}_{arch}")
-        if legacy := _LEGACY_MANYLINUX.get(minor):
-            platforms.append(f"{legacy}_{arch}")
+    """List the tags of a glibc 2.x machine, as packaging orders them.
+
+    The tag of the machine itself comes first. The manylinux tags follow on
+    the architectures that manylinux is defined for. Where the wheels of a
+    second architecture install as well, each list holds those of the
+    machine's own first, and manylinux counts for both if it is defined for
+    either.
+    """
+    archs = _ALSO_INSTALLS.get(arch, (arch,))
+    platforms = [f"linux_{each}" for each in archs]
+    if _MANYLINUX_ARCHS.isdisjoint(archs):
+        return platforms
+    oldest = _OLDEST_GLIBC if _X86.isdisjoint(archs) else _OLDEST_GLIBC_X86
+    for each in archs:
+        for minor in range(glibc_minor, oldest - 1, -1):
+            platforms.append(f"manylinux_2_{minor}_{each}")
+            if legacy := _LEGACY_MANYLINUX.get(minor):
+                platforms.append(f"{legacy}_{each}")
     return platforms
 
 
