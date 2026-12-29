@@ -104,20 +104,38 @@ _DEFAULT_PATIENCE: Final = Patience()
 
 
 @dataclass(frozen=True, slots=True)
-class TarMembers:
-    """What the downloaded start of a remote tar file holds.
+class Members:
+    """What was read of the selected members of a remote archive.
+
+    A selected member that is named in neither set is not in the archive,
+    unless the reading ended early: the archive was cut off, or enough was
+    found. Of a tar file only the files are members in this sense: a folder
+    or a link is never read and never named.
 
     Attributes:
-        found: The content of each selected member that was found, by name.
-        cut_off: Whether the download was stopped at ``WHOLE_FILE_LIMIT``
-            before enough was found and before the end of the file. What is
-            missing may then still be in the file. A file that ends just
-            where the download stopped counts as cut off too, unless its
-            server had said how long it is.
+        found: The content of each selected member that was read, by name.
+        left_out: The names of the selected members that are in the archive
+            and were not read because of a limit: each one larger than
+            ``PART_LIMIT``, the first one for which what was kept before it
+            left no room under ``WHOLE_FILE_LIMIT``, and in a zip file every
+            one that comes after that one. An archive can hold a name more
+            than once, so a name can be here and in ``found``.
+        cut_off: Whether the archive was not seen to its end, other than
+            because enough was found. That happens to a tar file only: its
+            download was stopped at ``WHOLE_FILE_LIMIT`` before its end, a
+            selected member came for which no room was left, Python could
+            not read on, or the data that Python unpacks ran out before the
+            archive ended. That last is so where the file is cut short,
+            where it was written without the block that ends a tar file,
+            and where it is compressed in more than one run, of which only
+            the first is unpacked. Nothing is known then of what follows. A
+            file that ends just where the download stopped counts as cut
+            off too, unless its server had said how long it is.
     """
 
     found: Mapping[str, bytes]
-    cut_off: bool
+    left_out: frozenset[str] = frozenset()
+    cut_off: bool = False
 
 
 class _NotDownloadedError(Exception):
@@ -190,11 +208,14 @@ class _Downloaded(io.BytesIO):
     tarfile skips a member by reading as many blocks as its header claims,
     and not every version of it stops when no more come. A header that claims
     2**60 bytes would keep such a version busy for years.
+
+    Attributes:
+        ended: Whether a read has found nothing left.
     """
 
     def __init__(self, data: bytes) -> None:
         super().__init__(data)
-        self._ended = False
+        self.ended = False
 
     @override
     def read(self, size: int | None = -1, /) -> bytes:
@@ -205,9 +226,9 @@ class _Downloaded(io.BytesIO):
         """
         data = super().read(size)
         if not data:
-            if self._ended:
+            if self.ended:
                 raise EOFError
-            self._ended = True
+            self.ended = True
         return data
 
 
@@ -288,7 +309,7 @@ async def read_zip_members(
     size: int = 0,
     *,
     patience: Patience = _DEFAULT_PATIENCE,
-) -> Mapping[str, bytes] | None:
+) -> Members | None:
     """Read the selected members of a remote zip file with Range requests.
 
     Args:
@@ -297,16 +318,19 @@ async def read_zip_members(
         select: Says for a member name whether its content is wanted. A member
             that unpacks to more than ``PART_LIMIT`` is left out all the same,
             and so are all from the one on that would make more than
-            ``WHOLE_FILE_LIMIT`` of what is kept.
+            ``WHOLE_FILE_LIMIT`` of what is kept. Each of them is named as
+            left out.
         size: The size of the file, if the index told it.
         patience: How long to ask, if not as long as the client does.
 
     Returns:
-        The content of each selected member by name, or None when the file
-        cannot be read this way: the server neither honours Range nor offers
-        a file small enough to take whole, the members take more requests
-        than are made for one file, it is not a zip file that Python reads,
-        or a selected member is neither stored nor deflated.
+        What was read and what was left out of the selected members, never
+        cut off, since the directory of a zip file lists them all. None when
+        the file cannot be read this way: the server neither honours Range
+        nor offers a file small enough to take whole, the members take more
+        requests than are made for one file, it is not a zip file that
+        Python reads, or a selected member that would be read is neither
+        stored nor deflated.
 
     Raises:
         httpx.HTTPError: The transport failed.
@@ -354,25 +378,32 @@ async def _fill(remote: _Remote, sparse: _SparseFile, gap: _NotDownloadedError) 
     return sparse.has(gap.start, gap.end)
 
 
-def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
+def _zip_members(sparse: _SparseFile, select: Select) -> Members:
     """Extract from what is downloaded.
 
     Raises:
         _NotDownloadedError: The first gap that is in the way.
-        NotImplementedError: A wanted member is neither stored nor deflated.
-            zipfile says the same of a member that it cannot unpack, and
-            what else it raises for a file that it cannot read is in
-            ``_UNREADABLE_ZIP``.
+        NotImplementedError: A wanted member that is not left out is neither
+            stored nor deflated. zipfile says the same of a member that it
+            cannot unpack, and what else it raises for a file that it cannot
+            read is in ``_UNREADABLE_ZIP``.
     """
     with zipfile.ZipFile(sparse) as archive:
         infos = sorted(archive.infolist(), key=lambda info: info.header_offset)
         found: dict[str, bytes] = {}
+        left_out: set[str] = set()
         room = WHOLE_FILE_LIMIT
+        full = False
         for position, info in enumerate(infos):
-            if not select(info.filename) or info.file_size > PART_LIMIT:
+            if not select(info.filename):
                 continue
-            if info.file_size > room:
-                break
+            large = info.file_size > PART_LIMIT
+            # The first member that finds no room ends the keeping for all
+            # that follow. One that is too large by itself does not.
+            full = full or (not large and info.file_size > room)
+            if large or full:
+                left_out.add(info.filename)
+                continue
             if info.compress_type not in _PACKINGS:
                 msg = f"{info.filename} is neither stored nor deflated"
                 raise NotImplementedError(msg)
@@ -390,7 +421,7 @@ def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
                 # further than that either.
                 found[info.filename] = content.read(PART_LIMIT)
             room -= info.file_size
-        return found
+        return Members(found, frozenset(left_out))
 
 
 async def read_tar_members(
@@ -400,27 +431,31 @@ async def read_tar_members(
     enough: Callable[[Mapping[str, bytes]], bool],
     *,
     patience: Patience = _DEFAULT_PATIENCE,
-) -> TarMembers | None:
+) -> Members | None:
     """Read the selected members of a remote tar file from its start.
 
-    How the file is compressed, if it is, is told from its first bytes. The
-    download stops once what was found is enough, and at the latest with the
-    piece of the body that reaches ``WHOLE_FILE_LIMIT``.
+    How the file is compressed, if it is, is told from its first bytes. Of a
+    file compressed in more than one run only the first is unpacked, and the
+    file then counts as cut off. The download stops once what was found is
+    enough, and at the latest with the piece of the body that reaches
+    ``WHOLE_FILE_LIMIT``.
 
     Args:
         http: The client for the server that has the file.
         url: The file's URL.
         select: Says for a member name whether its content is wanted. A member
-            larger than ``PART_LIMIT`` is left out all the same, and so are
-            all from the one on that would make more than
-            ``WHOLE_FILE_LIMIT`` of what is kept.
+            larger than ``PART_LIMIT`` is left out all the same and named as
+            left out. So is the one that would make more than
+            ``WHOLE_FILE_LIMIT`` of what is kept, and nothing that follows
+            that one is read or named.
         enough: Says for the members found so far whether to stop there.
         patience: How long to ask, if not as long as the client does.
 
     Returns:
-        What was found, or None when the server did not send the file or what
-        it sent is not a tar file that Python reads: not one member of any
-        kind could be made out in all that was downloaded.
+        What was read, what was left out and whether the file was cut off, or
+        None when the server did not send the file or what it sent is not a
+        tar file that Python reads: not one member of any kind could be made
+        out in all that was downloaded.
 
     Raises:
         httpx.HTTPError: The transport failed.
@@ -444,11 +479,15 @@ async def read_tar_members(
                 continue
             members = await asyncio.to_thread(_tar_members, bytes(data), select)
             if members is not None and enough(members.found):
-                return members
+                # What follows is not wanted, so it is not missed either.
+                return replace(members, cut_off=False)
             if len(data) >= WHOLE_FILE_LIMIT:
                 if members is None:
                     return None
-                return replace(members, cut_off=not _is_whole(response, len(data)))
+                # All of the file may have come and still not all of it have
+                # been read.
+                whole = _is_whole(response, len(data))
+                return replace(members, cut_off=members.cut_off or not whole)
             look_at = min(look_at * _TAR_LOOK_GROWTH, WHOLE_FILE_LIMIT)
     return await asyncio.to_thread(_tar_members, bytes(data), select)
 
@@ -459,33 +498,57 @@ def _is_whole(response: httpx.Response, received: int) -> bool:
     return announced.isdecimal() and received >= int(announced)
 
 
-def _tar_members(data: bytes, select: Select) -> TarMembers | None:
+def _tar_members(data: bytes, select: Select) -> Members | None:
     """Extract what a tar stream holds that may have been cut off or damaged.
 
     Returns:
-        The selected members that are whole, or None when the data does not
-        even start as a tar stream does.
+        The selected members that are whole and the names of those left out,
+        or None when the data does not even start as a tar stream does. It is
+        cut off unless tarfile came to the end of the archive while it still
+        had data: at the empty block that ends a tar file, or at a block
+        that is no header, where pip stops reading as well.
+
+        Where the data runs out instead, at the place of a header or inside
+        one, tarfile takes that for the end of the archive too and raises
+        nothing. Here it counts as cut off. tarfile unpacks only the first
+        run of a file that is compressed in several, and pip unpacks them
+        all, so members may follow that were not seen. A file in one run
+        that was written without the block that ends it cannot be told from
+        that without unpacking it again, so it counts as cut off as well.
     """
     found: dict[str, bytes] = {}
+    left_out: set[str] = set()
     room = WHOLE_FILE_LIMIT
     is_tar = False
+    ended = False
+    downloaded = _Downloaded(data)
     try:
-        with tarfile.open(fileobj=_Downloaded(data), mode="r|*") as archive:
+        with tarfile.open(fileobj=downloaded, mode="r|*") as archive:
             for member in archive:
                 is_tar = True
-                wanted = (
-                    member.isfile()
-                    and select(member.name)
-                    and member.size <= PART_LIMIT
-                )
-                if wanted and member.size > room:
-                    break
                 # A link cannot be read from a stream, so it is not asked for.
-                content = archive.extractfile(member) if wanted else None
-                if content is not None:
-                    found[member.name.removeprefix("./")] = content.read()
+                if not member.isfile() or not select(member.name):
+                    continue
+                name = member.name.removeprefix("./")
+                large = member.size > PART_LIMIT
+                if not large and member.size > room:
+                    # No more is kept, so what follows is not looked at.
+                    left_out.add(name)
+                    break
+                content = None if large else archive.extractfile(member)
+                if content is None:
+                    left_out.add(name)
+                else:
+                    found[name] = content.read()
                     room -= member.size
+            else:
+                # tarfile asks for more of the file only while it lacks
+                # data for what it reads. So it has found nothing left only
+                # if the data ran out before the archive ended.
+                ended = not downloaded.ended
     except _UNREADABLE_TAR:
         # What was read before the stream ended or went wrong counts.
         pass
-    return TarMembers(found, cut_off=False) if is_tar else None
+    if not is_tar:
+        return None
+    return Members(found, frozenset(left_out), cut_off=not ended)
