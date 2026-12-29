@@ -20,8 +20,9 @@ url = "https://artifactory.example.com/artifactory"
 repo = "pypi-remote"
 # Where Artifactory keeps what that repository fetched.
 # cache_repo = "pypi-remote-cache"
-# How to make Artifactory fetch a file: "auto" uses the cheapest way that was
-# seen to work on this server. To use one way and nothing else, name it:
+# How to make Artifactory fetch a file. "auto" asks with a HEAD request, which
+# transfers nothing, and goes on to costlier requests only on a server where
+# that turns out not to be enough. To use one way and nothing else, name it:
 # "head", "sync", "range", "abort" or "stream".
 # method = "auto"
 # Certificates to trust on top of the operating system's trust store.
@@ -46,6 +47,8 @@ repo = "pypi-remote"
 # files_per_run = 5000   # fetched files
 # minutes_per_run = 0    # 0 is no limit
 # Leave larger files out, such as GPU wheels of several GiB. 0 is no limit.
+# This needs an index that gives file sizes, which Artifactory's HTML pages do
+# not: see "Limits worth knowing" in the README.
 # max_file_gib = 0
 # Files that Artifactory fetches at the same time.
 # downloads = 4

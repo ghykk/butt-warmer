@@ -4,8 +4,9 @@
 """An Artifactory with one PyPI remote repository, kept in memory.
 
 It answers the requests that the tool sends, and caches a file only for the
-kinds of request named in ``caching``, so that a test can stand in for a
-server that needs a full download as well as for one where a HEAD is enough.
+kinds of request named in ``caching``. As it comes, that is a HEAD request and
+a full download, which is what a real Artifactory was seen to do. A test can
+change it to stand in for a server that needs more than a HEAD request.
 """
 
 import hashlib
@@ -140,8 +141,10 @@ class _Body(httpx.AsyncByteStream):
 class FakeArtifactory:
     """The server. Change the fields to change how it behaves."""
 
-    caching: set[Method] = field(default_factory=lambda: {Method.STREAM})
+    caching: set[Method] = field(default_factory=lambda: {Method.HEAD, Method.STREAM})
     """The kinds of request after which the file is in the cache."""
+    head_status: int = 200
+    """What a HEAD request for a file answers, if not the file's headers."""
     layout: str = "packages/"
     """Where a file sits in the repository, in front of its key."""
     storage_status: int = 200
@@ -158,6 +161,8 @@ class FakeArtifactory:
     """A part of the URLs for which the connection fails, if any."""
     ranges: bool = True
     """Whether a range request is answered with part of the file."""
+    tells_sizes: bool = True
+    """Whether an answer to a request for a file states how big the file is."""
     token: str = ""
     """The token that every request has to carry, if any."""
     settle_lookups: int = 0
@@ -313,19 +318,29 @@ class FakeArtifactory:
         refusal = self._refusal(file)
         if refusal:
             return httpx.Response(refusal)
-        length = {"Content-Length": str(file.size)}
         if request.method == "HEAD":
-            self._fetched(file, Method.HEAD)
-            return httpx.Response(200, headers=length)
+            return self._head(file)
         if "Range" in request.headers and self.ranges:
             self._fetched(file, Method.RANGE)
-            headers = {"Content-Range": f"bytes 0-0/{file.size}"}
+            total = str(file.size) if self.tells_sizes else "*"
+            headers = {"Content-Range": f"bytes 0-0/{total}"}
             return httpx.Response(206, headers=headers, content=file.content[:1])
 
         def closed(taken: Method) -> None:
             self._fetched(file, taken)
 
-        return httpx.Response(200, headers=length, stream=_Body(file.content, closed))
+        body = _Body(file.content, closed)
+        return httpx.Response(200, headers=self._length(file), stream=body)
+
+    def _head(self, file: Upstream) -> httpx.Response:
+        if self.head_status != httpx.codes.OK:
+            # A refusal has a text of its own, and states how long that is.
+            return httpx.Response(self.head_status, headers={"Content-Length": "9"})
+        self._fetched(file, Method.HEAD)
+        return httpx.Response(200, headers=self._length(file))
+
+    def _length(self, file: Upstream) -> dict[str, str]:
+        return {"Content-Length": str(file.size)} if self.tells_sizes else {}
 
     def _refusal(self, file: Upstream) -> int:
         """Return the status that refuses a file, or 0 if it may be had."""

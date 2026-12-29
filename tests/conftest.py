@@ -18,7 +18,7 @@ from tests.helpers import Clock
 
 @pytest.fixture
 def fake() -> FakeArtifactory:
-    """Return an Artifactory that caches a file only when it is downloaded."""
+    """Return an Artifactory that caches a file after a HEAD request for it."""
     return FakeArtifactory()
 
 

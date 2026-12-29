@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel
 
 from artiwarm.config import MIB, ArtifactoryConfig, Method
-from artiwarm.http import Http
+from artiwarm.http import RETRY_STATUS, Http
 from artiwarm.index import ACCEPT
 
 log = logging.getLogger(__name__)
@@ -62,6 +62,15 @@ class Attempt:
         """Whether Artifactory answered with success."""
         return httpx.codes.is_success(self.status)
 
+    @property
+    def definite(self) -> bool:
+        """Whether asking the same again would bring the same answer.
+
+        A lost connection does not, and neither does a status with which a
+        busy server or a proxy in front of it turns a request away for now.
+        """
+        return bool(self.status) and self.status not in RETRY_STATUS
+
     def __str__(self) -> str:
         """Describe the answer in a few words."""
         return f"HTTP {self.status}" if self.status else self.error
@@ -78,8 +87,17 @@ class _FileInfo(BaseModel):
 
 
 def _stated_size(response: httpx.Response) -> int:
-    """Return the file size that a response states, or 0 if it states none."""
-    length = response.headers.get("Content-Length", "")
+    """Return the file size that an answer states, or 0 if it states none.
+
+    Only a success states one: the length of a refusal is that of its text.
+    """
+    if not response.is_success:
+        return 0
+    if response.status_code == httpx.codes.PARTIAL_CONTENT:
+        # "bytes 0-0/52301": the length of the whole file follows the slash.
+        length = response.headers.get("Content-Range", "").rpartition("/")[2]
+    else:
+        length = response.headers.get("Content-Length", "")
     return int(length) if length.isdecimal() else 0
 
 
@@ -247,9 +265,16 @@ class Artifactory:
                 return await self._get(url)
 
     async def _head(self, url: str) -> Attempt:
-        patience = self.cfg.warm_timeout_seconds
+        """Ask for a file's headers, which Artifactory may answer by fetching it.
+
+        The answer may then take as long as the fetch does.
+        """
         response = await self.http.request(
-            "HEAD", url, retries=FETCH_RETRIES, read_timeout=patience
+            "HEAD",
+            url,
+            headers=IDENTITY,
+            retries=FETCH_RETRIES,
+            read_timeout=self.cfg.warm_timeout_seconds,
         )
         return Attempt(response.status_code, size=_stated_size(response))
 
@@ -278,7 +303,7 @@ class Artifactory:
             if response.is_success and read and (partial or not first_byte_only):
                 async for chunk in response.aiter_bytes():
                     received += len(chunk)
-            return Attempt(response.status_code, received)
+            return Attempt(response.status_code, received, _stated_size(response))
 
     async def _sync(self, key: str) -> Attempt:
         """Use the Artifact Sync Download API, which returns no file content.
