@@ -5,10 +5,11 @@
 
 import asyncio
 import gc
+import html
 import logging
 import threading
 from collections import Counter
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Generator
 from dataclasses import replace
 from pathlib import Path
 from typing import Final
@@ -18,16 +19,20 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.utils import NormalizedName, canonicalize_name
 from packaging.version import Version
+from typing_extensions import override
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE, Catalog, Memo, note
-from artiwarm.http import Http, new_client
+from artiwarm.config import ArtifactoryConfig
+from artiwarm.http import Credentials, Http, new_client
 from artiwarm.index import ACCEPT, EMPTY, UNAVAILABLE, DistFile, Releases, parse
 from artiwarm.metadata import FROM_SIBLING, READ_THROUGH_ARTIFACTORY, UNREADABLE
 from artiwarm.resolve import Candidate
 from artiwarm.state import State
 from tests.fake_artifactory import HOST, REPO, URL
 from tests.fake_pypi import (
+    ARTIFACTORY_FILES,
+    FILES_HOST,
     JSON_TYPE,
     PYPI_HOST,
     PYPI_SIMPLE,
@@ -40,6 +45,10 @@ from tests.fake_pypi import (
 DEMO: Final = canonicalize_name("demo")
 OTHER: Final = canonicalize_name("other")
 PAGES: Final = f"{URL}/api/pypi/{REPO}/simple/"
+# Where the repository serves the file of a key, which follows.
+FILES: Final = f"{URL}/api/pypi/{REPO}/packages/packages/"
+# A file name for a page that a test writes by hand.
+NAME: Final = "demo-1.0-py3-none-any.whl"
 # The ways in which Artifactory does not give a page, and what the log calls each
 # for the project whose name stands in the braces.
 TROUBLES: Final = {
@@ -53,6 +62,11 @@ PASSING: Final = ["HTTP 500", "a garbled page", "no connection"]
 # What a proxy in front of Artifactory answers, with status 200, to whoever has
 # not signed in.
 SIGN_IN: Final = "<html><body><form action='/login'>Sign in</form></body></html>"
+# Where a page of Artifactory links a file as it comes: relative to the page.
+RELATIVE: Final = "../../packages/packages/"
+# What the client for Artifactory sends with every request in these tests,
+# whichever host the request is for.
+CREDENTIALS: Final = "Bearer secret"
 
 
 async def no_sleep(_: float) -> None:
@@ -63,6 +77,56 @@ async def settle() -> None:
     """Let every task run until it waits for an answer that the test holds back."""
     for _ in range(20):
         await asyncio.sleep(0)
+
+
+class Signing(Credentials):
+    """Credentials that go out with every request, whichever server it is for.
+
+    The real ones go to the configured server alone. These mark every request
+    that the client for Artifactory makes, so that a test can tell that none
+    of them is for another server.
+    """
+
+    def __init__(self) -> None:
+        """Take the credentials of these tests."""
+        super().__init__(URL, CREDENTIALS)
+
+    @override
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response]:
+        """Put the header on the request, wherever it goes."""
+        request.headers["Authorization"] = CREDENTIALS
+        yield request
+
+
+class Linking(FakePyPI):
+    """A fake PyPI whose Artifactory links each file where a test says.
+
+    Attributes:
+        link: Says where the pages of Artifactory link a file. Without it
+            they link it where Artifactory serves it, relative to the page.
+        pypi_link: Says where the pages of PyPI link a file. Without it they
+            link it where PyPI serves it.
+    """
+
+    link: Callable[[Hosted], str] | None = None
+    pypi_link: Callable[[Hosted], str] | None = None
+
+    @override
+    def _link(self, file: Hosted) -> str:
+        written = super()._link(file)
+        if self.link is None:
+            return written
+        return written.replace(f"{RELATIVE}{file.key}", html.escape(self.link(file)))
+
+    @override
+    def _entry(self, file: Hosted, url: str, sidecars: bool) -> dict[str, object]:
+        if self.link is not None and url == f"{RELATIVE}{file.key}":
+            return super()._entry(file, self.link(file), sidecars)
+        if self.pypi_link is not None and url == file.pypi_url:
+            return super()._entry(file, self.pypi_link(file), sidecars)
+        return super()._entry(file, url, sidecars)
 
 
 class Door:
@@ -127,11 +191,25 @@ class Catalogs:
         self.stats: Counter[str] = Counter()
 
     def __call__(
-        self, pypi: Http | None, *, lookups: int = 4, read_files: bool = False
+        self,
+        pypi: Http | None,
+        *,
+        lookups: int = 4,
+        read_files: bool = False,
+        art: Artifactory | None = None,
     ) -> Catalog:
+        """Return a catalog.
+
+        Args:
+            pypi: A client for PyPI itself, if the catalog may read from it.
+            lookups: How many requests it may have under way at once.
+            read_files: Whether it may read files through Artifactory.
+            art: Another view of the fake Artifactory than the usual one,
+                such as one with a URL that is configured in another way.
+        """
         catalog = Catalog(
             make_config(self._folder, lookups=lookups),
-            self._art,
+            art or self._art,
             self._state,
             pypi,
             read_files=read_files,
@@ -146,8 +224,8 @@ class Catalogs:
 
 
 @pytest.fixture
-def pypi() -> FakePyPI:
-    return FakePyPI()
+def pypi() -> Linking:
+    return Linking()
 
 
 @pytest.fixture
@@ -157,7 +235,9 @@ def door(pypi: FakePyPI) -> Door:
 
 @pytest.fixture
 async def art(door: Door, tmp_path: Path) -> AsyncGenerator[Artifactory]:
-    http = Http(new_client(transport=httpx.MockTransport(door.handle)), retries=0)
+    """Return the fake Artifactory, asked by a client that sends credentials."""
+    transport = httpx.MockTransport(door.handle)
+    http = Http(new_client(auth=Signing(), transport=transport), retries=0)
     yield Artifactory(make_config(tmp_path).artifactory, http)
     await http.aclose()
 
@@ -216,6 +296,26 @@ def without_sizes(releases: Releases) -> list[DistFile]:
         for version in releases.versions
         for file in releases.files[version]
     ]
+
+
+def configured(art: Artifactory, url: str) -> Artifactory:
+    """Return the same Artifactory with its URL configured in another way."""
+    cfg = ArtifactoryConfig.model_validate({"url": url, "repo": REPO})
+    return Artifactory(cfg, art.http)
+
+
+def at(place: str) -> Callable[[Hosted], str]:
+    """Return a link for any file: a place, then the path that PyPI gives the file."""
+    return lambda file: f"{place}/packages/{file.key}"
+
+
+def hosts_given_the_credentials(pypi: FakePyPI) -> set[str]:
+    """Name the hosts that a request with the credentials for Artifactory went to."""
+    return {
+        request.url.host
+        for request in pypi.requests
+        if request.headers.get("Authorization") == CREDENTIALS
+    }
 
 
 async def candidate(catalog: Catalog, hosted: Hosted) -> Candidate:
@@ -480,6 +580,551 @@ async def test_a_page_that_could_not_be_loaded_is_asked_for_again(
     del pypi.index_status["demo"]
     assert (await catalog.releases(DEMO)).versions == (Version("1.0"),)
     assert pages_asked(pypi) == ["demo", "demo"]
+
+
+# -- where the files of a page are addressed -----------------------------------
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["HTML", "JSON"])
+async def test_a_file_that_a_page_links_on_another_host_is_addressed_on_artifactory(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory, *, as_json: bool
+) -> None:
+    pypi.json_index = as_json
+    pypi.sidecars = True
+    pypi.link = lambda file: file.pypi_url
+    wheel = pypi.add_wheel("demo", "1.0")
+    source = pypi.add_sdist("demo", "1.0", {})
+    releases = await catalogs(None).releases(DEMO)
+    assert releases.count == 2
+    listed = releases.files[Version("1.0")]
+    assert [file.url for file in listed] == [
+        art.file_url(wheel.key),
+        art.file_url(source.key),
+    ]
+    assert listed[0].url == wheel.artifactory_url
+    assert [file.key for file in listed] == [wheel.key, source.key]
+    assert [file.sha256 for file in listed] == [wheel.sha256, source.sha256]
+    # The page offers the metadata of the wheel beside its link to the other
+    # host, which says nothing about this address. The digest holds for both.
+    assert [file.has_metadata for file in listed] == [False, False]
+    assert [file.metadata_sha256 for file in listed] == [wheel.metadata_sha256, ""]
+    assert not catalogs.stats
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["HTML", "JSON"])
+@pytest.mark.parametrize(
+    "server", [HOST.upper(), f"{HOST}:443", f"{HOST.capitalize()}:0443"]
+)
+async def test_a_link_to_artifactory_keeps_its_path_however_it_writes_the_server(
+    pypi: Linking, catalogs: Catalogs, server: str, *, as_json: bool
+) -> None:
+    pypi.json_index = as_json
+    pypi.sidecars = True
+    # A virtual repository need not serve a file where a remote one does.
+    folder, query = "api/pypi/Virtual/My files", f"?Repo={REPO}&As=Served"
+    pypi.link = lambda file: (
+        f"https://{server}/artifactory/{folder}/{file.filename}{query}"
+    )
+    hosted = pypi.add_wheel("demo", "1.0")
+    [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
+    # The path and the query are the link's, to the letter and to the case
+    # of each letter. The server is written as it was configured.
+    assert file.url == f"{URL}/{folder}/{hosted.filename}{query}"
+    assert file.url.startswith(f"{URL}/")
+    assert file.has_metadata
+    assert file.metadata_sha256 == hosted.metadata_sha256
+    assert file.sha256 == hosted.sha256
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(f"http://{HOST}/artifactory", id="another scheme"),
+        pytest.param(f"https://{HOST}:8443/artifactory", id="another port"),
+        pytest.param(f"https://{HOST}:80/artifactory", id="the port of http"),
+        pytest.param(f"https://user@{HOST}/artifactory", id="a user"),
+        pytest.param(f"https://user:word@{HOST}/artifactory", id="a password"),
+        pytest.param(f"https://{HOST}", id="no path"),
+        pytest.param(f"https://{HOST}/other", id="another path"),
+        pytest.param(f"https://{HOST}/artifactoryX", id="a longer path"),
+        pytest.param(f"https://{HOST}/Artifactory", id="a path in another case"),
+        pytest.param(f"https://{HOST}//artifactory", id="a path with a slash more"),
+        pytest.param(f"https://{HOST}.example/artifactory", id="a longer host"),
+        pytest.param(f"https://{HOST}@other.example/artifactory", id="a host as user"),
+        pytest.param(f"https://other.example/{HOST}/artifactory", id="a host as path"),
+        pytest.param(f"https://{HOST}./artifactory", id="a host with a dot after it"),
+        pytest.param("file:", id="no server"),
+    ],
+)
+async def test_a_link_that_is_not_under_the_configured_url_is_addressed_on_artifactory(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory, place: str
+) -> None:
+    pypi.sidecars = True
+    pypi.link = at(place)
+    hosted = pypi.add_wheel("demo", "1.0")
+    [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
+    assert file.url == art.file_url(hosted.key) == hosted.artifactory_url
+    assert not file.has_metadata
+    assert file.metadata_sha256 == hosted.metadata_sha256
+
+
+@pytest.mark.parametrize("path", ["/../packages/{}", "/api/./packages/{}"])
+@pytest.mark.parametrize("server", [HOST, HOST.upper()])
+async def test_a_link_with_a_part_that_httpx_would_resolve_is_not_taken_as_it_is(
+    pypi: Linking, catalogs: Catalogs, server: str, path: str
+) -> None:
+    # A page in HTML names a file by the last part of its link.
+    pypi.json_index = True
+    pypi.sidecars = True
+    pypi.link = lambda file: f"https://{server}/artifactory" + path.format(file.key)
+    hosted = pypi.add_wheel("demo", "1.0")
+    [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
+    # httpx would ask for another path than the link shows, the first of
+    # them outside the configured URL.
+    assert file.url == FILES + hosted.key
+    assert not file.has_metadata
+
+
+# Links whose key, the decoded path after the last "/packages/", has a part
+# that httpx would resolve or is empty. The address of such a key is not
+# among the files of the repository: "packages/packages/x/../../../../../api"
+# is the path "api" of the server.
+OUTSIDE: Final = [
+    "https://files.pythonhosted.org/packages/{}/..",
+    "https://files.pythonhosted.org/packages/{}/.",
+    "https://files.pythonhosted.org/packages/../../../../api/system/{}",
+    "https://files.pythonhosted.org/packages/%2e%2e/%2E%2e/%2e%2E/{}",
+    "https://files.pythonhosted.org/packages/./{}",
+    "https://files.pythonhosted.org/packages/",
+    f"{URL}/packages/{{}}/..",
+    f"{URL}/packages/{{}}/..?as=served",
+    f"{URL}/api/pypi/{REPO}/packages/packages/%2e%2e/%2e%2e/{{}}",
+    f"https://{HOST.upper()}/artifactory/packages/%2e/{{}}",
+    f"{URL}/packages/",
+]
+
+
+def links_outside(pypi: Linking, link: str) -> Callable[[Hosted], str]:
+    """Put three releases on PyPI, and return how a page links their files.
+
+    The only file of the newest release and one of the two of the release
+    before it are linked as a test says. Every other file is linked where
+    Artifactory serves it.
+    """
+    pypi.add_wheel("demo", "1.0")
+    outside = {
+        pypi.add_wheel("demo", "2.0").filename,
+        pypi.add_wheel("demo", "3.0").filename,
+    }
+    pypi.add_sdist("demo", "2.0", {})
+    return lambda file: (
+        link.format(file.key) if file.filename in outside else RELATIVE + file.key
+    )
+
+
+def kept(releases: Releases) -> dict[str, list[str]]:
+    """Name the files of every release, by version in the order of the page."""
+    return {
+        str(version): [file.filename for file in files]
+        for version, files in releases.files.items()
+    }
+
+
+# What is left of the three releases. A release whose only file is left out
+# is none.
+LEFT: Final = {"1.0": ["demo-1.0-py3-none-any.whl"], "2.0": ["demo-2.0.tar.gz"]}
+LEFT_OUT: Final = (
+    "demo: 2 files are left out, because their links lead out of the files of "
+    "a repository."
+)
+
+
+@pytest.mark.parametrize("link", OUTSIDE)
+async def test_a_file_whose_key_leads_out_of_the_files_of_a_repository_is_left_out(
+    pypi: Linking, catalogs: Catalogs, caplog: pytest.LogCaptureFixture, link: str
+) -> None:
+    # A page in JSON names a file apart from its link.
+    pypi.json_index = True
+    pypi.sidecars = True
+    pypi.link = links_outside(pypi, link)
+    releases = await catalogs(None).releases(DEMO)
+    assert kept(releases) == LEFT
+    assert releases.versions == (Version("2.0"), Version("1.0"))
+    assert releases.count == 2
+    assert LEFT_OUT in caplog.messages
+
+
+@pytest.mark.parametrize("link", OUTSIDE)
+async def test_such_a_file_is_left_out_of_a_page_from_pypi_as_well(
+    pypi: Linking,
+    catalogs: Catalogs,
+    direct: Http,
+    caplog: pytest.LogCaptureFixture,
+    link: str,
+) -> None:
+    pypi.index_status["demo"] = 500
+    pypi.pypi_link = links_outside(pypi, link)
+    releases = await catalogs(direct).releases(DEMO)
+    assert kept(releases) == LEFT
+    assert releases.versions == (Version("2.0"), Version("1.0"))
+    assert releases.count == 2
+    assert LEFT_OUT in caplog.messages
+    # Every file that is left is addressed where the repository serves it.
+    assert all(
+        file.url.startswith(FILES)
+        for files in releases.files.values()
+        for file in files
+    )
+
+
+async def test_no_file_is_left_out_of_a_page_whose_keys_are_plain(
+    pypi: Linking, catalogs: Catalogs, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Dots that are no part of their own, and slashes that follow each other.
+    pypi.json_index = True
+    pypi.link = at(f"https://{FILES_HOST}/a/..b/.c./...//d")
+    hosted = pypi.add_wheel("demo", "1.0")
+    releases = await catalogs(None).releases(DEMO)
+    [file] = releases.files[Version("1.0")]
+    assert file.url == FILES + hosted.key
+    assert releases.count == 1
+    assert "left out" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/pypi/virtual/.hidden/{}",
+        "/api/pypi/virtual/..hidden/{}",
+        "/api/pypi/virtual/.../{}",
+        "/api/pypi/virtual/{}?from=/../elsewhere",
+        "/api/pypi/virtual/{}?from=/.",
+    ],
+)
+@pytest.mark.parametrize("server", [HOST, HOST.upper()])
+async def test_a_dot_that_httpx_leaves_alone_does_not_tell_against_a_link(
+    pypi: Linking, catalogs: Catalogs, server: str, path: str
+) -> None:
+    pypi.sidecars = True
+    pypi.link = lambda file: (
+        f"https://{server}/artifactory" + path.format(file.filename)
+    )
+    hosted = pypi.add_wheel("demo", "1.0")
+    [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
+    assert file.url == URL + path.format(hosted.filename)
+    assert file.has_metadata
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        f"https://{HOST.upper()}/artifactory",
+        f"https://{HOST}:443/artifactory",
+        f"http://{HOST}:80/artifactory",
+        # httpx asks a host in another alphabet by its encoded name.
+        "https://ärtifactory.test/artifactory",
+    ],
+)
+async def test_the_files_of_a_page_are_addressed_under_the_url_as_it_was_configured(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory, written: str
+) -> None:
+    pypi.sidecars = True
+    old = pypi.add_wheel("demo", "1.0")
+    new = pypi.add_wheel("demo", "2.0")
+    catalog = catalogs(None, art=configured(art, written))
+    releases = await catalog.releases(DEMO)
+    [first] = releases.files[Version("1.0")]
+    [second] = releases.files[Version("2.0")]
+    # The links are relative to the page, which httpx asks for in its own
+    # writing of the configured URL.
+    assert first.url == f"{written}/api/pypi/{REPO}/packages/packages/{old.key}"
+    assert second.url == f"{written}/api/pypi/{REPO}/packages/packages/{new.key}"
+    assert first.has_metadata
+    assert second.has_metadata
+    found = await catalog.dependencies(await candidate(catalog, old))
+    assert found is not None
+    # The metadata file is asked for beside the file, on the configured server.
+    [request] = pypi.sent("GET", ".metadata")
+    assert request.url == f"{first.url}.metadata"
+    assert request.url.path == f"{ARTIFACTORY_FILES}{old.key}.metadata"
+
+
+@pytest.mark.parametrize("written", [f"https://{HOST.upper()}/artifactory", URL])
+async def test_a_link_to_another_host_is_addressed_under_the_url_as_it_was_configured(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory, written: str
+) -> None:
+    pypi.sidecars = True
+    pypi.link = lambda file: file.pypi_url
+    hosted = pypi.add_wheel("demo", "1.0")
+    releases = await catalogs(None, art=configured(art, written)).releases(DEMO)
+    [file] = releases.files[Version("1.0")]
+    assert file.url == f"{written}/api/pypi/{REPO}/packages/packages/{hosted.key}"
+    assert not file.has_metadata
+
+
+async def test_a_configured_path_that_httpx_writes_otherwise_is_known_in_both_writings(
+    door: Door, catalogs: Catalogs, art: Artifactory
+) -> None:
+    written = f"https://{HOST}/my artifactory"
+    newer = "demo-2.0-py3-none-any.whl"
+    # The first link is relative to the page, which httpx asks for with %20
+    # in the place of the blank. The second is written as the configuration.
+    page = (
+        f'<a href="{RELATIVE}aa/{NAME}" data-core-metadata="true">{NAME}</a>'
+        f'<a href="{written}/files/{newer}" data-core-metadata="true">{newer}</a>'
+    )
+    door.inside = httpx.MockTransport(lambda _: httpx.Response(200, html=page))
+    releases = await catalogs(None, art=configured(art, written)).releases(DEMO)
+    [first] = releases.files[Version("1.0")]
+    [second] = releases.files[Version("2.0")]
+    assert first.url == f"{written}/api/pypi/{REPO}/packages/packages/aa/{NAME}"
+    assert second.url == f"{written}/files/{newer}"
+    assert first.has_metadata
+    assert second.has_metadata
+
+
+@pytest.mark.parametrize("path", ["//artifactory", "/artifactory//deeper"])
+async def test_a_configured_path_with_a_doubled_slash_keeps_the_links_of_its_page(
+    door: Door, catalogs: Catalogs, art: Artifactory, path: str
+) -> None:
+    written = f"https://{HOST}{path}"
+    wheels = [f"demo-{version}-py3-none-any.whl" for version in ("1.0", "2.0", "3.0")]
+    # The first link is relative to the page, as every link of Artifactory
+    # is. Read against the address of the page it has one slash where the
+    # configuration has two. The second is written so by the page itself,
+    # and the third with both slashes; with the host in another case,
+    # neither of the two starts as the configuration does.
+    links = [
+        f"{RELATIVE}aa/{wheels[0]}",
+        f"https://{HOST.upper()}{path.replace('//', '/')}/files/{wheels[1]}",
+        f"https://{HOST.upper()}{path}/files/{wheels[2]}",
+    ]
+    page = "".join(
+        f'<a href="{link}" data-core-metadata="true">{name}</a>'
+        for link, name in zip(links, wheels, strict=True)
+    )
+    door.inside = httpx.MockTransport(lambda _: httpx.Response(200, html=page))
+    releases = await catalogs(None, art=configured(art, written)).releases(DEMO)
+    [first], [second], [third] = (
+        releases.files[Version(version)] for version in ("1.0", "2.0", "3.0")
+    )
+    assert first.url == f"{written}/api/pypi/{REPO}/packages/packages/aa/{wheels[0]}"
+    assert second.url == f"{written}/files/{wheels[1]}"
+    assert third.url == f"{written}/files/{wheels[2]}"
+    # None of them gave way to the address of its key, so each keeps the
+    # metadata file that the page offers beside it.
+    assert [file.has_metadata for file in (first, second, third)] == [True] * 3
+
+
+async def test_a_configured_url_without_a_path_has_every_path_of_its_server_under_it(
+    door: Door, catalogs: Catalogs, art: Artifactory
+) -> None:
+    written = f"https://{HOST.upper()}"
+    newer = "demo-2.0-py3-none-any.whl"
+    page = (
+        f'<a href="{RELATIVE}aa/{NAME}" data-core-metadata="true">{NAME}</a>'
+        f'<a href="https://{HOST}:443/{newer}" data-core-metadata="true">{newer}</a>'
+    )
+    door.inside = httpx.MockTransport(lambda _: httpx.Response(200, html=page))
+    releases = await catalogs(None, art=configured(art, written)).releases(DEMO)
+    [first] = releases.files[Version("1.0")]
+    [second] = releases.files[Version("2.0")]
+    assert first.url == f"{written}/api/pypi/{REPO}/packages/packages/aa/{NAME}"
+    assert second.url == f"{written}/{newer}"
+    assert first.has_metadata
+    assert second.has_metadata
+
+
+@pytest.mark.parametrize(
+    ("address", "key"),
+    [
+        # httpx refuses a port that is no number.
+        (f"https://{HOST}:port/artifactory/packages/aa/{NAME}", f"aa/{NAME}"),
+        # No address on a server.
+        (f"packages/aa/{NAME}", f"packages/aa/{NAME}"),
+        (f"://{HOST}/artifactory/packages/aa/{NAME}", f"aa/{NAME}"),
+        (f"1https://{HOST}/artifactory/packages/aa/{NAME}", f"aa/{NAME}"),
+    ],
+)
+async def test_an_address_that_reading_a_page_cannot_give_is_addressed_on_artifactory(
+    pypi: Linking,
+    catalogs: Catalogs,
+    monkeypatch: pytest.MonkeyPatch,
+    address: str,
+    key: str,
+) -> None:
+    def odd(
+        body: str, content_type: str, base_url: str, project: NormalizedName
+    ) -> Releases:
+        read = parse(body, content_type, base_url, project)
+        [(version, [file])] = read.files.items()
+        return Releases({version: (replace(file, url=address),)}, read.versions, 1)
+
+    monkeypatch.setattr("artiwarm.catalog.parse", odd)
+    pypi.sidecars = True
+    pypi.add_wheel("demo", "1.0")
+    [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
+    assert file.url == FILES + key
+    assert not file.has_metadata
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        # What follows a number sign is not asked for at all, and what
+        # follows a question mark is no path: the key is empty.
+        f"https://{HOST.upper()}#/artifactory/packages/aa/{NAME}",
+        f"https://{HOST.upper()}?/artifactory/packages/aa/{NAME}",
+        f"https://{HOST.upper()}/artifactory/packages/{NAME}/..#x",
+    ],
+)
+async def test_an_address_that_reading_a_page_cannot_give_is_left_out_for_its_key(
+    pypi: Linking, catalogs: Catalogs, monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    def odd(
+        body: str, content_type: str, base_url: str, project: NormalizedName
+    ) -> Releases:
+        read = parse(body, content_type, base_url, project)
+        [(version, [file])] = read.files.items()
+        return Releases({version: (replace(file, url=address),)}, read.versions, 1)
+
+    monkeypatch.setattr("artiwarm.catalog.parse", odd)
+    pypi.sidecars = True
+    pypi.add_wheel("demo", "1.0")
+    releases = await catalogs(None).releases(DEMO)
+    assert not releases
+    assert releases.versions == ()
+    assert releases.count == 0
+
+
+async def test_a_configured_url_that_is_none_to_httpx_fails_when_a_page_is_asked_for(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory
+) -> None:
+    pypi.add_wheel("demo", "1.0")
+    catalog = catalogs(None, art=configured(art, f"https://{HOST}:port/artifactory"))
+    with pytest.raises(httpx.InvalidURL, match="Invalid port"):
+        await catalog.releases(DEMO)
+    assert not pypi.requests
+
+
+async def test_a_page_from_pypi_does_not_say_where_the_repository_serves_a_file(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory
+) -> None:
+    # A mirror of PyPI may be another repository of the same Artifactory.
+    link = f"{URL}/api/pypi/mirror/packages/packages/aa/{NAME}"
+    entry = {"filename": NAME, "url": link, "core-metadata": {"sha256": "0" * 64}}
+    page = httpx.Response(
+        200, json={"files": [entry]}, headers={"Content-Type": JSON_TYPE}
+    )
+    pypi.index_status["demo"] = 500
+    mirror = Http(new_client(transport=httpx.MockTransport(lambda _: page)), retries=0)
+    try:
+        releases = await catalogs(mirror).releases(DEMO)
+    finally:
+        await mirror.aclose()
+    [file] = releases.files[Version("1.0")]
+    # The link is under the configured URL, and still it is not the address
+    # at which the repository that is being warmed serves the file.
+    assert file.url == art.file_url(f"aa/{NAME}")
+    assert not file.has_metadata
+    assert file.metadata_sha256 == "0" * 64
+    assert catalogs.stats == {INDEX_FROM_PYPI: 1}
+
+
+async def test_files_that_a_page_links_elsewhere_are_addressed_off_the_event_loop(
+    pypi: Linking,
+    catalogs: Catalogs,
+    art: Artifactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    file_url = art.file_url
+    threads: set[int] = set()
+
+    def watched(key: str) -> str:
+        threads.add(threading.get_ident())
+        return file_url(key)
+
+    monkeypatch.setattr(art, "file_url", watched)
+    pypi.link = lambda file: file.pypi_url
+    for version in ("1.0", "2.0"):
+        pypi.add_wheel("demo", version)
+    assert (await catalogs(None).releases(DEMO)).count == 2
+    # A large page takes long enough to keep the downloads waiting.
+    assert threads
+    assert threading.get_ident() not in threads
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["HTML", "JSON"])
+async def test_what_a_file_on_another_host_depends_on_is_asked_of_artifactory_alone(
+    pypi: Linking, catalogs: Catalogs, *, as_json: bool
+) -> None:
+    pypi.json_index = as_json
+    pypi.sidecars = True
+    pypi.link = lambda file: file.pypi_url
+    hosted = pypi.add_wheel("demo", "1.0", requires=["other"])
+    catalog = catalogs(None, read_files=True)
+    found = await catalog.dependencies(await candidate(catalog, hosted))
+    assert found is not None
+    assert found.requires == (Requirement("other"),)
+    assert [request.url for request in pypi.sent("GET", ".metadata")] == [
+        f"{hosted.artifactory_url}.metadata"
+    ]
+    # Without direct access, nothing at all is asked of the host of the link.
+    assert pypi.requests
+    assert {request.url.host for request in pypi.requests} == {HOST}
+
+
+async def test_the_credentials_stay_with_artifactory_when_pypi_is_asked_about_a_file(
+    pypi: Linking, catalogs: Catalogs, direct: Http
+) -> None:
+    pypi.link = lambda file: file.pypi_url
+    hosted = pypi.add_wheel("demo", "1.0", requires=["other"])
+    catalog = catalogs(direct, read_files=True)
+    wanted = await candidate(catalog, hosted)
+    assert wanted.file.url == hosted.artifactory_url
+    assert not wanted.file.has_metadata
+    found = await catalog.dependencies(wanted)
+    assert found is not None
+    # Artifactory offers no metadata file, so PyPI is asked, by its own client.
+    assert [request.url for request in pypi.sent("GET", ".metadata")] == [
+        f"{hosted.artifactory_url}.metadata",
+        f"{hosted.pypi_url}.metadata",
+    ]
+    assert {request.url.host for request in pypi.requests} == {HOST, FILES_HOST}
+    assert hosts_given_the_credentials(pypi) == {HOST}
+
+
+async def test_no_credentials_go_to_a_host_that_only_starts_like_the_configured_one(
+    door: Door, catalogs: Catalogs, art: Artifactory
+) -> None:
+    # A configured URL without a path ends with the name of the host.
+    written = f"https://{HOST}"
+    link = f"{written}.example/packages/aa/{NAME}"
+    page = f'<a href="{link}" data-core-metadata="true">{NAME}</a>'
+    asked: list[httpx.Request] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        if request.url.path.endswith("/simple/demo/"):
+            return httpx.Response(200, html=page)
+        return httpx.Response(404)
+
+    door.inside = httpx.MockTransport(serve)
+    catalog = catalogs(None, art=configured(art, written), read_files=True)
+    [file] = (await catalog.releases(DEMO)).files[Version("1.0")]
+    wheel = f"/api/pypi/{REPO}/packages/packages/aa/{NAME}"
+    assert file.url == written + wheel
+    wanted = Candidate(DEMO, file.version, file, (file,))
+    assert await catalog.dependencies(wanted) is None
+    # The page, the metadata file and then the wheel itself were asked for,
+    # each with the credentials.
+    assert [request.url.path for request in asked] == [
+        f"/api/pypi/{REPO}/simple/demo/",
+        f"{wheel}.metadata",
+        wheel,
+    ]
+    assert {request.url.host for request in asked} == {HOST}
+    assert {request.headers["Authorization"] for request in asked} == {CREDENTIALS}
 
 
 # -- a PyPI that cannot be reached ---------------------------------------------

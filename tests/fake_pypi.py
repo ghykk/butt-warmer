@@ -148,10 +148,31 @@ def file_key(filename: str) -> str:
     return f"{digest[:2]}/{digest[2:4]}/{digest[4:]}/{filename}"
 
 
+# Every archive format that pip installs an sdist from, each before the one
+# that its name ends with.
+_SDIST_EXTENSIONS: Final = (
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tbz",
+    ".tar.xz",
+    ".txz",
+    ".tar.lzma",
+    ".tar.lz",
+    ".tlz",
+    ".tar",
+    ".zip",
+)
+
+
 def _version_of(filename: str) -> tuple[NormalizedName, Version]:
     if filename.endswith(".whl"):
         name, version, _, _ = parse_wheel_filename(filename)
         return name, version
+    for extension in _SDIST_EXTENSIONS:
+        if filename.endswith(extension):
+            # packaging reads the name of an sdist in two of the formats only.
+            return parse_sdist_filename(filename.removesuffix(extension) + ".tar.gz")
     return parse_sdist_filename(filename)
 
 

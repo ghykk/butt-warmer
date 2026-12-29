@@ -4,21 +4,27 @@
 """Tests of the planner: the files that installing a tier's packages downloads."""
 
 import asyncio
+import bz2
 import contextlib
+import gzip
+import html
 import json
-from collections.abc import AsyncGenerator, Sequence
+import lzma
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from typing_extensions import override
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE
 from artiwarm.config import ArtifactoryConfig, SdistPolicy, Tier
-from artiwarm.http import Http, new_client
-from artiwarm.metadata import READ_THROUGH_ARTIFACTORY, UNREADABLE
+from artiwarm.http import Credentials, Http, new_client
+from artiwarm.metadata import BUILD_UNKNOWN, READ_THROUGH_ARTIFACTORY, UNREADABLE
 from artiwarm.plan import NO_SOLUTION, NOT_INSTALLABLE, Item, Planner
 from artiwarm.resolve import Catalog, Need, Resolution, Selector, resolve
 from artiwarm.state import State
@@ -28,9 +34,13 @@ from tests.fake_pypi import (
     LINUX,
     PYPI_HOST,
     FakePyPI,
+    Hosted,
     core_metadata,
     make_config,
     make_tier,
+    sdist,
+    wheel,
+    zip_sdist,
 )
 
 WINDOWS: Final = "windows-amd64"
@@ -39,6 +49,59 @@ PAGES: Final = f"{URL}/api/pypi/{REPO}/simple/"
 BACKPORT: Final = 'backport; python_full_version < "3.12.5"'
 # One that only the later ones have.
 MODERN: Final = 'modern; python_full_version >= "3.12.5"'
+# The markers of the two, for a requirement on any project.
+EARLY: Final = 'python_full_version < "3.12.5"'
+LATE: Final = 'python_full_version >= "3.12.5"'
+# Where a page of Artifactory links a file as it comes: relative to the page.
+RELATIVE: Final = "../../packages/packages/"
+# What the client for Artifactory sends with every request in these tests,
+# whichever host the request is for.
+CREDENTIALS: Final = "Bearer secret"
+
+
+class Signing(Credentials):
+    """Credentials that go out with every request, whichever server it is for.
+
+    The real ones go to the configured server alone. These mark every request
+    that the client for Artifactory makes, so that a test can tell that none
+    of them is for another server.
+    """
+
+    def __init__(self) -> None:
+        """Take the credentials of these tests."""
+        super().__init__(URL, CREDENTIALS)
+
+    @override
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response]:
+        """Put the header on the request, wherever it goes."""
+        request.headers["Authorization"] = CREDENTIALS
+        yield request
+
+
+class Linking(FakePyPI):
+    """A fake PyPI whose Artifactory links each file where a test says.
+
+    Attributes:
+        link: Says where the pages of Artifactory link a file. Without it
+            they link it where Artifactory serves it, relative to the page.
+    """
+
+    link: Callable[[Hosted], str] | None = None
+
+    @override
+    def _link(self, file: Hosted) -> str:
+        written = super()._link(file)
+        if self.link is None:
+            return written
+        return written.replace(f"{RELATIVE}{file.key}", html.escape(self.link(file)))
+
+    @override
+    def _entry(self, file: Hosted, url: str, sidecars: bool) -> dict[str, object]:
+        if self.link is not None and url == f"{RELATIVE}{file.key}":
+            return super()._entry(file, self.link(file), sidecars)
+        return super()._entry(file, url, sidecars)
 
 
 class Stuck:
@@ -113,8 +176,8 @@ class Planners:
 
 
 @pytest.fixture
-def pypi() -> FakePyPI:
-    return FakePyPI()
+def pypi() -> Linking:
+    return Linking()
 
 
 @pytest.fixture
@@ -124,7 +187,9 @@ def stuck(pypi: FakePyPI) -> Stuck:
 
 @pytest.fixture
 async def art(stuck: Stuck, tmp_path: Path) -> AsyncGenerator[Artifactory]:
-    http = Http(new_client(transport=httpx.MockTransport(stuck.handle)), retries=0)
+    """Return the fake Artifactory, asked by a client that sends credentials."""
+    transport = httpx.MockTransport(stuck.handle)
+    http = Http(new_client(auth=Signing(), transport=transport), retries=0)
     yield Artifactory(make_config(tmp_path).artifactory, http)
     await http.aclose()
 
@@ -201,6 +266,15 @@ def source(
 def pages_asked(pypi: FakePyPI) -> list[str]:
     """Name the projects whose page Artifactory was asked for, in order."""
     return [request.url.path.split("/")[-2] for request in pypi.sent("GET", PAGES)]
+
+
+def hosts_given_the_credentials(pypi: FakePyPI) -> set[str]:
+    """Name the hosts that a request with the credentials for Artifactory went to."""
+    return {
+        request.url.host
+        for request in pypi.requests
+        if request.headers.get("Authorization") == CREDENTIALS
+    }
 
 
 # -- what is planned, and in which order ---------------------------------------
@@ -497,6 +571,89 @@ async def test_a_package_that_no_patch_release_can_have_is_counted_once(
     pypi.add_wheel("app", "1.0", tag="cp312-cp312-win_amd64", requires_python="<3.12.3")
     assert await files(planner, make_tier("app", sdist=SdistPolicy.NEVER)) == []
     assert planner.stats == {NOT_INSTALLABLE: 1}
+
+
+async def test_a_line_that_the_later_patch_releases_cannot_have_as_they_ask_is_counted(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The later patch releases ask for a maker below 2 and get nothing. The
+    # maker that the first ones get is none that the later ones accept.
+    maker = pypi.add_wheel("maker", "2.0")
+    tier = make_tier(files={"all.txt": [f"maker<2; {LATE}", f"maker>=2; {EARLY}"]})
+    assert await files(planner, tier) == [maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    assert f"{NOT_INSTALLABLE}: all.txt on py3.12/{LINUX}" in caplog.messages
+
+
+async def test_a_line_that_the_first_patch_releases_cannot_have_as_they_ask_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    maker = pypi.add_wheel("maker", "2.0")
+    tier = make_tier(files={"all.txt": [f"maker>=2; {LATE}", f"maker<2; {EARLY}"]})
+    assert await files(planner, tier) == [maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+
+
+@pytest.mark.parametrize("requires_python", ["<3.12.3", ">=3.12.3"])
+async def test_a_line_is_met_by_a_release_it_admits_that_only_other_patch_releases_get(
+    pypi: FakePyPI, planner: Planner, requires_python: str
+) -> None:
+    # Whichever patch releases cannot have maker 2.0 get nothing, and ask for
+    # nothing that this release is not.
+    maker = pypi.add_wheel("maker", "2.0", requires_python=requires_python)
+    tier = make_tier(files={"all.txt": [f"maker<3; {LATE}", f"maker>=2; {EARLY}"]})
+    assert await files(planner, tier) == [maker.filename]
+    assert not planner.stats
+
+
+async def test_a_line_is_not_met_by_what_other_patch_releases_get_of_another_project(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    backport = pypi.add_wheel("backport", "1.0")
+    tier = make_tier(files={"all.txt": [MODERN, BACKPORT]})
+    assert await files(planner, tier) == [backport.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+@pytest.mark.parametrize("late", [["maker<3", "ghost"], ["ghost", "maker<3"]])
+async def test_each_line_of_a_patch_release_that_gets_nothing_has_to_be_met_elsewhere(
+    pypi: FakePyPI, planner: Planner, late: list[str]
+) -> None:
+    # The later patch releases cannot have maker 2.0, have no ghost and so
+    # get nothing. What the first ones get meets one of their two lines.
+    maker = pypi.add_wheel("maker", "2.0", requires_python="<3.12.3")
+    lines = [*(f"{line}; {LATE}" for line in late), f"maker>=2; {EARLY}"]
+    assert await files(planner, make_tier(files={"all.txt": lines})) == [maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+@pytest.mark.parametrize("versions", [("1.0", "2.0"), ("2.0", "1.0")])
+async def test_a_line_is_met_by_any_of_the_releases_that_other_patch_releases_get(
+    pypi: FakePyPI, planner: Planner, versions: tuple[str, str]
+) -> None:
+    # The first patch releases ask for two makers at once and get both, in
+    # the order of their lines. The later ones can have neither, and ask for
+    # nothing that maker 1.0 is not.
+    for version in versions:
+        pypi.add_wheel("maker", version, requires_python="<3.12.3")
+    early = [f"maker=={version}; {EARLY}" for version in versions]
+    tier = make_tier(files={"all.txt": [f"maker<2; {LATE}", *early]})
+    assert await files(planner, tier) == [
+        f"maker-{version}-py3-none-any.whl" for version in versions
+    ]
+    # What is counted is that the lines of the first ones do not fit together.
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_a_line_without_any_file_beside_one_that_has_is_counted_as_not_fitting(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_wheel("app", "1.0")
+    tier = make_tier(files={"all.txt": ["app", "ghost"]})
+    assert await files(planner, tier) == [app.filename]
+    # The install got something on the patch release that lacks ghost, so it
+    # is not said to have nothing to install there.
+    assert planner.stats == {NO_SOLUTION: 1, INDEX_UNAVAILABLE: 1}
 
 
 @pytest.mark.parametrize(
@@ -1177,6 +1334,145 @@ async def test_one_build_requirement_that_no_patch_release_has_is_counted(
     assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
 
 
+async def test_a_build_requirement_that_other_patch_releases_meet_otherwise_is_counted(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The later patch releases build with a maker below 2 and have none. The
+    # maker that the first ones build with is none that the later ones accept.
+    build = [f"maker<2; {LATE}", f"maker>=2; {EARLY}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    pypi.add_wheel("maker", "2.0")
+    tier = make_tier("app", pythons=("3.12",))
+    assert [item.project for item in await plan(planner, tier)] == ["app", "maker"]
+    assert planner.stats[NOT_INSTALLABLE] == 1
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    said = f"what building {app.filename} needs, on py3.12/{LINUX}"
+    assert f"{NOT_INSTALLABLE}: {said}" in caplog.messages
+
+
+async def test_a_build_requirement_that_the_first_patch_releases_meet_alone_is_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # As above, with the patch releases the other way round.
+    build = [f"maker>=2; {LATE}", f"maker<2; {EARLY}"]
+    pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    pypi.add_wheel("maker", "2.0")
+    planned = await plan(planner, make_tier("app"))
+    assert [item.project for item in planned] == ["app", "maker"]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+
+
+async def test_a_build_requirement_that_the_first_patch_release_lacks_is_no_trouble(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker>=2"]))
+    maker = pypi.add_wheel("maker", "2.0", requires_python=">=3.12.1")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert not planner.stats
+
+
+@pytest.mark.parametrize(("limit", "missing"), [("maker<3", 0), ("maker<2", 1)])
+async def test_a_build_requirement_is_met_by_a_pin_of_another_patch_release_it_admits(
+    pypi: FakePyPI, planner: Planner, limit: str, missing: int
+) -> None:
+    # The later patch releases cannot have maker 2.0 and so have no maker at
+    # all. The first ones build with it, whatever the later ones ask for.
+    build = [f"{limit}; {LATE}", f"maker>=2; {EARLY}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "2.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert planner.stats[NOT_INSTALLABLE] == missing
+    assert sum(planner.stats.values()) == missing
+
+
+async def test_a_build_requirement_is_not_met_by_a_pin_of_another_project(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # Any version would do for ghost, and the first patch releases pin one of
+    # maker.
+    build = [f"ghost; {LATE}", f"maker; {EARLY}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "1.0")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+@pytest.mark.parametrize("late", [["maker<3", "ghost"], ["ghost", "maker<3"]])
+async def test_each_build_requirement_that_got_no_file_has_to_be_met_elsewhere(
+    pypi: FakePyPI, planner: Planner, late: list[str]
+) -> None:
+    # The later patch releases cannot have maker 2.0 and have no ghost. The
+    # maker that the first ones build with meets one of the two.
+    build = [*(f"{line}; {LATE}" for line in late), f"maker>=2; {EARLY}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "2.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_the_extras_of_a_build_requirement_play_no_part_in_whether_it_is_met(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The later patch releases cannot have maker 2.0. The first ones build
+    # with it, and are not asked for any extra of it.
+    build = [f"maker[fast]<3; {LATE}", f"maker>=2; {EARLY}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "2.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert not planner.stats
+
+
+@pytest.mark.parametrize(
+    "patches",
+    [
+        pytest.param(EARLY, id="the first patch releases"),
+        pytest.param(LATE, id="the later patch releases"),
+        pytest.param('python_version >= "3.12"', id="every patch release"),
+    ],
+)
+@pytest.mark.parametrize("beside", ["maker", "tool"])
+async def test_a_build_requirement_is_missing_beside_another_release_of_its_project(
+    pypi: FakePyPI, planner: Planner, patches: str, beside: str
+) -> None:
+    # The patch releases that the marker names build with a maker below 2,
+    # and there is none. The maker 2.0 that another build requirement brings
+    # them, by itself or by what it depends on, is no file for that one.
+    build = [f"maker<2; {patches}", beside]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    maker = pypi.add_wheel("maker", "2.0")
+    tool = pypi.add_wheel("tool", "1.0", requires=["maker"])
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        *([tool.filename] if beside == "tool" else []),
+        maker.filename,
+    ]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+
+
+async def test_sdists_that_share_a_build_requirement_are_each_judged_by_their_own(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Only the first patch releases can have maker 1.0. They build lib with
+    # it, which lets the later ones do without. They build app with maker
+    # 2.0, and what lib is built with does not give the later ones a maker
+    # below 2 for app.
+    build = [f"maker<2; {LATE}", f"maker>=2; {EARLY}"]
+    members = source("app", "1.0", requires=["lib"], build=build)
+    app = pypi.add_sdist("app", "1.0", members)
+    lib = pypi.add_sdist("lib", "1.0", source("lib", "1.0", build=["maker<2"]))
+    old = pypi.add_wheel("maker", "1.0", requires_python="<3.12.3")
+    new = pypi.add_wheel("maker", "2.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        lib.filename,
+        new.filename,
+        old.filename,
+    ]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    said = f"what building {app.filename} needs, on py3.12/{LINUX}"
+    assert f"{NOT_INSTALLABLE}: {said}" in caplog.messages
+
+
 async def test_a_build_environment_that_cannot_be_had_is_counted_once_per_target(
     pypi: FakePyPI, planner: Planner
 ) -> None:
@@ -1238,7 +1534,7 @@ async def test_an_item_names_the_metadata_file_where_artifactory_offers_one(
     "written",
     [f"https://{HOST.upper()}/artifactory", f"https://{HOST}:443/artifactory"],
 )
-async def test_an_item_is_addressed_as_the_index_says_however_the_url_was_configured(
+async def test_an_item_is_addressed_under_the_url_of_artifactory_as_it_was_configured(
     pypi: FakePyPI, art: Artifactory, state: State, tmp_path: Path, written: str
 ) -> None:
     pypi.sidecars = True
@@ -1250,8 +1546,14 @@ async def test_an_item_is_addressed_as_the_index_says_however_the_url_was_config
         [item] = await plan(planner, make_tier("demo"))
     finally:
         await planner.aclose()
-    assert item.url == hosted.artifactory_url
-    assert item.metadata_url == f"{hosted.artifactory_url}.metadata"
+    # The index links the file relative to its page, which httpx asks for in
+    # its own writing of the URL. The item has the writing of the configuration.
+    assert item.url == f"{written}/api/pypi/{REPO}/packages/packages/{hosted.key}"
+    assert item.metadata_url == f"{item.url}.metadata"
+    # What the file depends on was read there, from the same server.
+    [request] = pypi.sent("GET", ".metadata")
+    assert request.url == item.metadata_url
+    assert request.url.host == HOST
 
 
 async def test_a_file_that_only_pypi_lists_is_still_fetched_through_artifactory(
@@ -1275,6 +1577,97 @@ async def test_a_file_that_only_pypi_lists_is_still_fetched_through_artifactory(
     )
     assert item.url.startswith(f"{URL}/")
     assert planner.stats == {INDEX_FROM_PYPI: 1}
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["HTML", "JSON"])
+async def test_a_file_that_artifactory_links_upstream_is_fetched_through_artifactory(
+    pypi: Linking, planners: Planners, art: Artifactory, *, as_json: bool
+) -> None:
+    pypi.json_index = as_json
+    pypi.sidecars = True
+    pypi.link = lambda file: file.pypi_url
+    hosted = pypi.add_wheel("maker", "1")
+    items = await plan(planners(pypi=False), make_tier("maker"))
+    expected = urlsplit(hosted.artifactory_url).netloc
+    assert [urlsplit(item.url).netloc for item in items] == [expected]
+    assert pypi.requests
+    assert all(request.url.host == expected for request in pypi.requests)
+    [item] = items
+    assert item.url == art.file_url(hosted.key)
+    # The index offers the metadata file beside its link to the other host,
+    # which says nothing about this address.
+    assert item.metadata_url == ""
+    # What the file depends on was asked of Artifactory all the same.
+    assert [request.url for request in pypi.sent("GET", ".metadata")] == [
+        f"{item.url}.metadata"
+    ]
+    assert hosts_given_the_credentials(pypi) == {HOST}
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["HTML", "JSON"])
+async def test_the_credentials_stay_with_artifactory_when_its_index_links_upstream(
+    pypi: Linking, planner: Planner, art: Artifactory, *, as_json: bool
+) -> None:
+    pypi.json_index = as_json
+    pypi.link = lambda file: file.pypi_url
+    hosted = pypi.add_wheel("maker", "1")
+    [item] = await plan(planner, make_tier("maker"))
+    assert item.url == art.file_url(hosted.key)
+    assert item.metadata_url == ""
+    # Artifactory has no metadata file, so PyPI is asked, by its own client.
+    assert [request.url for request in pypi.sent("GET", ".metadata")] == [
+        f"{item.url}.metadata",
+        f"{hosted.pypi_url}.metadata",
+    ]
+    assert {request.url.host for request in pypi.requests} == {HOST, FILES_HOST}
+    assert hosts_given_the_credentials(pypi) == {HOST}
+
+
+async def test_an_item_keeps_the_path_of_a_link_that_writes_artifactory_in_another_way(
+    pypi: Linking, planners: Planners
+) -> None:
+    pypi.sidecars = True
+    # A virtual repository need not serve a file where a remote one does.
+    pypi.link = lambda file: (
+        f"https://{HOST.upper()}:443/artifactory/api/pypi/Virtual/{file.filename}"
+    )
+    hosted = pypi.add_wheel("Demo", "1.0")
+    [item] = await plan(planners(pypi=False), make_tier("demo"))
+    # The path is the link's, to the case of each letter.
+    assert hosted.filename == "Demo-1.0-py3-none-any.whl"
+    assert item.url == f"{URL}/api/pypi/Virtual/{hosted.filename}"
+    assert item.metadata_url == f"{item.url}.metadata"
+    assert [request.url for request in pypi.sent("GET", ".metadata")] == [
+        item.metadata_url
+    ]
+    assert {request.url.host for request in pypi.requests} == {HOST}
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(f"http://{HOST}/artifactory", id="another scheme"),
+        pytest.param(f"https://{HOST}:8443/artifactory", id="another port"),
+        pytest.param(f"https://user@{HOST}/artifactory", id="a user"),
+        pytest.param(f"https://{HOST}/other", id="another path"),
+        pytest.param(f"https://{HOST}/artifactoryX", id="a longer path"),
+        pytest.param(f"https://{HOST}.example/artifactory", id="a longer host"),
+        pytest.param(f"https://{HOST}/artifactory/..", id="a way out of the path"),
+    ],
+)
+async def test_a_link_that_is_not_under_the_configured_url_is_planned_on_artifactory(
+    pypi: Linking, planners: Planners, place: str
+) -> None:
+    pypi.sidecars = True
+    pypi.link = lambda file: f"{place}/packages/{file.key}"
+    hosted = pypi.add_wheel("demo", "1.0")
+    [item] = await plan(planners(pypi=False), make_tier("demo"))
+    assert item.url == hosted.artifactory_url
+    assert item.metadata_url == ""
+    assert [request.url for request in pypi.sent("GET", ".metadata")] == [
+        f"{hosted.artifactory_url}.metadata"
+    ]
+    assert {request.url.host for request in pypi.requests} == {HOST}
 
 
 # -- what goes differently from the plain case ---------------------------------
@@ -1614,9 +2007,11 @@ async def test_dependencies_are_read_from_artifactory_however_its_url_was_config
         planned = await plan(planner, make_tier("app"))
     finally:
         await planner.aclose()
+    # The address of each is written as the configuration writes the URL.
+    served = f"{written}/api/pypi/{REPO}/packages/packages"
     assert [(item.filename, item.metadata_url) for item in planned] == [
-        (app.filename, f"{app.artifactory_url}.metadata"),
-        (lib.filename, f"{lib.artifactory_url}.metadata"),
+        (app.filename, f"{served}/{app.key}.metadata"),
+        (lib.filename, f"{served}/{lib.key}.metadata"),
     ]
     assert not planner.stats
 
@@ -1639,3 +2034,81 @@ async def test_a_page_that_could_not_be_read_does_not_get_older_releases_planned
         newest.filename,
     ]
     assert planner.stats == {INDEX_UNAVAILABLE: 1}
+
+
+# -- what is kept of an sdist, and what is not ---------------------------------
+
+
+async def test_what_building_an_sdist_needs_is_not_read_from_the_record_of_a_wheel(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    pypi.json_index = True
+    pypi.sidecars = True
+    members = source("demo", "1.0", build=["builder"])
+    # The wheel and the sdist have the same core metadata, byte for byte, and
+    # the page states one digest for both. That says nothing of pyproject.toml.
+    info = members["PKG-INFO"]
+    built = pypi.add(
+        "demo-1.0-py3-none-any.whl", wheel("demo", "1.0", info), metadata=info
+    )
+    from_source = pypi.add(
+        "demo-1.0.tar.gz", sdist("demo", "1.0", members), metadata=info
+    )
+    builder = pypi.add_wheel("builder", "1")
+    tier = make_tier("demo", sdist=SdistPolicy.ALWAYS)
+    assert await files(planner, tier) == [
+        built.filename,
+        from_source.filename,
+        builder.filename,
+    ]
+    assert not planner.stats
+
+
+async def test_a_pyproject_toml_left_out_for_its_size_is_planned_for_as_unknown(
+    pypi: FakePyPI, planner: Planner, state: State, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A limit so low that an ordinary file goes over it.
+    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", 4096)
+    pypi.json_index = True
+    members = source("demo", "1.0", build=["flit-core"])
+    members["pyproject.toml"] += b"#" + b"x" * 4096
+    demo = pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", members))
+    setuptools = pypi.add_wheel("setuptools", "80")
+    pypi.add_wheel("flit_core", "3")
+    # The member is skipped, so flit-core is not found. What pip builds a
+    # project with that names nothing is planned in its place and counted as
+    # an assumption, and nothing is kept, so that the sdist is read again.
+    assert await files(planner, make_tier("demo")) == [
+        demo.filename,
+        setuptools.filename,
+    ]
+    assert planner.stats == {BUILD_UNKNOWN: 1}
+    assert await state.get_metadata(demo.filename) is None
+
+
+# -- an sdist in an archive format that the reader was taught ------------------
+
+
+@pytest.mark.parametrize(
+    ("suffix", "pack"),
+    [("tar.bz2", bz2.compress), ("tar.xz", lzma.compress), ("tar", bytes)],
+)
+async def test_an_sdist_listed_after_one_in_a_zip_file_is_read_for_what_it_needs(
+    pypi: FakePyPI, planner: Planner, suffix: str, pack: Callable[[bytes], bytes]
+) -> None:
+    members = source("demo", "1.0", requires=["dependency"], build=["builder"])
+    packed = pack(gzip.decompress(sdist("demo", "1.0", members)))
+    # Of two sdists of a release pip takes the one that the page lists last.
+    # So this one is planned, and it has to say what the release needs.
+    pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", members))
+    chosen = pypi.add(f"demo-1.0.{suffix}", packed)
+    dependency = pypi.add_wheel("dependency", "1")
+    builder = pypi.add_wheel("builder", "1")
+    # What would be planned for an sdist that says nothing of its build.
+    pypi.add_wheel("setuptools", "80")
+    assert await files(planner, make_tier("demo")) == [
+        chosen.filename,
+        dependency.filename,
+        builder.filename,
+    ]
+    assert not planner.stats
