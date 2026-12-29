@@ -6,6 +6,7 @@
 import asyncio
 import gc
 import logging
+import threading
 from collections import Counter
 from collections.abc import AsyncGenerator
 from dataclasses import replace
@@ -65,7 +66,7 @@ async def settle() -> None:
 
 
 class Door:
-    """The way to the fake Artifactory, which a test can shut and watch.
+    """The way to a fake server, which a test can shut and watch.
 
     Attributes:
         inside: What answers the requests that get through. A test may put
@@ -349,6 +350,30 @@ async def test_the_files_of_a_page_from_pypi_are_addressed_on_artifactory(
     ]
 
 
+async def test_the_files_of_a_page_from_pypi_are_addressed_off_the_event_loop(
+    pypi: FakePyPI,
+    catalogs: Catalogs,
+    direct: Http,
+    art: Artifactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    file_url = art.file_url
+    threads: set[int] = set()
+
+    def watched(key: str) -> str:
+        threads.add(threading.get_ident())
+        return file_url(key)
+
+    monkeypatch.setattr(art, "file_url", watched)
+    for version in ("1.0", "2.0"):
+        pypi.add_wheel("demo", version)
+    pypi.index_status["demo"] = 500
+    assert (await catalogs(direct).releases(DEMO)).count == 2
+    # A large page takes long enough to keep the downloads waiting.
+    assert threads
+    assert threading.get_ident() not in threads
+
+
 @pytest.mark.parametrize("trouble", PASSING)
 async def test_without_pypi_a_page_that_artifactory_fails_on_is_given_up(
     pypi: FakePyPI,
@@ -468,25 +493,37 @@ async def test_pypi_is_not_asked_for_pages_any_more_once_three_did_not_reach_it(
     assert caplog.text.count("PyPI cannot be reached from here") == 1
 
 
+@pytest.mark.parametrize("status", [404, 200], ids=["HTTP 404", "a garbled page"])
 async def test_an_answer_from_pypi_whatever_it_says_starts_the_count_afresh(
-    pypi: FakePyPI, catalogs: Catalogs, direct: Http
+    pypi: FakePyPI, catalogs: Catalogs, status: int
 ) -> None:
+    inside = pypi.pypi()
+
+    async def odd_for_one(request: httpx.Request) -> httpx.Response:
+        if "/odd/" not in request.url.path:
+            return await inside.handle_async_request(request)
+        # With status 200 this is a page, in a shape that nothing can read.
+        return httpx.Response(status, json={}, headers={"Content-Type": JSON_TYPE})
+
     for name in ("demo", *"abcde"):
         pypi.add_wheel(name, "1.0")
     pypi.index_status.update({"*": 500, "demo": 200})
-    catalog = catalogs(direct)
-    assert await catalog.releases(DEMO)
-    pypi.unreachable.add(PYPI_HOST)
-    for name in names("ab"):
-        assert await catalog.releases(name) is UNAVAILABLE
-    pypi.unreachable.clear()
-    # PyPI answers that it does not have this one, which is an answer.
-    assert await catalog.releases(canonicalize_name("ghost")) is UNAVAILABLE
-    pypi.unreachable.add(PYPI_HOST)
-    for name in names("cd"):
-        assert await catalog.releases(name) is UNAVAILABLE
-    pypi.unreachable.clear()
-    assert await catalog.releases(canonicalize_name("e"))
+    client = new_client(transport=httpx.MockTransport(odd_for_one))
+    direct = Http(client, retries=0, sleep=no_sleep)
+    try:
+        catalog = catalogs(direct)
+        assert await catalog.releases(DEMO)
+        pypi.unreachable.add(PYPI_HOST)
+        for name in names("ab"):
+            assert await catalog.releases(name) is UNAVAILABLE
+        # PyPI has nothing to read for this one, and saying so is an answer.
+        assert await catalog.releases(canonicalize_name("odd")) is UNAVAILABLE
+        for name in names("cd"):
+            assert await catalog.releases(name) is UNAVAILABLE
+        pypi.unreachable.clear()
+        assert await catalog.releases(canonicalize_name("e"))
+    finally:
+        await direct.aclose()
     assert catalogs.stats == {INDEX_UNAVAILABLE: 5, INDEX_FROM_PYPI: 1}
 
 
@@ -514,8 +551,7 @@ async def test_an_answer_that_was_under_way_does_not_bring_pypi_back(
         catalog = catalogs(direct)
         assert await catalog.releases(DEMO)
         slow = asyncio.ensure_future(catalog.releases(canonicalize_name("slow")))
-        async with asyncio.timeout(10):
-            await asked.wait()
+        await asked.wait()
         for name in names("abc"):
             assert await catalog.releases(name) is UNAVAILABLE
         answer.set()
@@ -525,6 +561,31 @@ async def test_an_answer_that_was_under_way_does_not_bring_pypi_back(
     finally:
         await direct.aclose()
     assert not pypi.sent("GET", f"{PYPI_SIMPLE}/d/")
+
+
+async def test_pypi_is_given_up_on_once_however_many_requests_were_under_way(
+    pypi: FakePyPI, catalogs: Catalogs, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in ("demo", *"abcde"):
+        pypi.add_wheel(name, "1.0")
+    pypi.index_status.update({"*": 500, "demo": 200})
+    pypi.unreachable.add(PYPI_HOST)
+    way = Door(pypi.pypi())
+    client = new_client(transport=httpx.MockTransport(way.handle))
+    direct = Http(client, retries=0, sleep=no_sleep)
+    try:
+        catalog = catalogs(direct, lookups=5)
+        assert await catalog.releases(DEMO)
+        way.shut()
+        loading = asyncio.gather(*map(catalog.releases, names("abcde")))
+        await way.crowd(5)
+        way.open()
+        assert all(releases is UNAVAILABLE for releases in await loading)
+    finally:
+        await direct.aclose()
+    # All five were under way before the first failed. Each was tried twice.
+    assert len(pypi.sent("GET", PYPI_SIMPLE)) == 10
+    assert caplog.text.count("PyPI cannot be reached from here") == 1
 
 
 # -- an Artifactory that serves no index at all --------------------------------
@@ -868,6 +929,25 @@ async def test_closing_the_catalog_stops_the_loads_that_are_still_running(
         await page
     with pytest.raises(asyncio.CancelledError):
         await record
+
+
+async def test_closing_the_catalog_stops_asking_for_the_page_of_pip(
+    door: Door, catalogs: Catalogs
+) -> None:
+    catalog = catalogs(None, lookups=12)
+    door.shut("/pip/")
+    before = asyncio.all_tasks()
+    loading = asyncio.gather(
+        *map(catalog.releases, names("abcde")), return_exceptions=True
+    )
+    await door.crowd(1)
+    await catalog.aclose()
+    *absent, last = await loading
+    assert all(releases is EMPTY for releases in absent)
+    # The fifth failure in a row was waiting to hear whether Artifactory has pip.
+    assert isinstance(last, asyncio.CancelledError)
+    assert door.waiting == 0
+    assert asyncio.all_tasks() == before
 
 
 async def test_a_load_that_was_stopped_before_it_began_starts_when_asked_for() -> None:

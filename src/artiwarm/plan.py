@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
+from packaging.utils import NormalizedName, canonicalize_name
 
 from artiwarm.artifactory import Artifactory
 from artiwarm.catalog import Catalog, Memo, note
@@ -85,6 +85,29 @@ class _Install:
 
 
 @dataclass(frozen=True, slots=True)
+class _Build:
+    """What building one sdist needs on one patch release of a target's Python.
+
+    Attributes:
+        sdist: The file name of the sdist.
+        pins: One candidate per file of the build environment, without what
+            the sdists among them need to be built.
+        patch_sensitive: Whether another patch release of the same Python
+            could get other files.
+        unmet: The projects that the build requirements name and that have
+            no file there.
+        conflict: Whether each of them has a file and there is still no
+            consistent set of versions.
+    """
+
+    sdist: str
+    pins: tuple[Candidate, ...] = ()
+    patch_sensitive: bool = False
+    unmet: frozenset[NormalizedName] = frozenset()
+    conflict: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _Planned:
     """What was planned for one patch release of a target's Python.
 
@@ -92,10 +115,12 @@ class _Planned:
         pins: One candidate per file.
         patch_sensitive: Whether another patch release of the same Python
             could get other files.
+        builds: The build environments that were worked out on the way.
     """
 
     pins: tuple[Candidate, ...] = ()
     patch_sensitive: bool = False
+    builds: tuple[_Build, ...] = ()
 
 
 class Planner:
@@ -130,9 +155,10 @@ class Planner:
             cfg, art, state, pypi, read_files=read_files, stats=self.stats
         )
         self._selectors: dict[tuple[Interpreter, bool], Selector] = {}
-        self._builds: Memo[tuple[str, Selector], _Planned] = Memo(
-            MAX_BUILDS, lambda _: 1
-        )
+        self._builds: Memo[tuple[str, Selector], _Build] = Memo(MAX_BUILDS, lambda _: 1)
+        # What was counted for build environments already: the kind of
+        # trouble, the sdist and the target.
+        self._noted: set[tuple[str, str, Target]] = set()
 
     async def aclose(self) -> None:
         """Stop whatever the planner still has running."""
@@ -187,6 +213,7 @@ class Planner:
     ) -> list[tuple[Candidate, DistFile]]:
         """Plan one install on one target, for each patch release that matters."""
         pins: list[Candidate] = []
+        builds: list[_Build] = []
         wanted = False
         sensitive = self._patch_decides(install.requirements, target)
         for interpreter in target.interpreters:
@@ -195,11 +222,14 @@ class Planner:
             wanted = wanted or bool(roots)
             planned = await self._newest_releases(install, tier, selector, roots)
             pins += planned.pins
+            builds += planned.builds
             sensitive = sensitive or planned.patch_sensitive
             if not sensitive:
                 break  # every patch release of this Python gets the same files
+        # What cannot be had is only known once every patch release was tried.
         if wanted and not pins:
             self._note(NOT_INSTALLABLE, install.name, target)
+        self._judge_builds(builds, target)
         return [(pin, pin.file) for pin in pins]
 
     async def _newest_releases(
@@ -217,6 +247,7 @@ class Planner:
             return _Planned()
         preferred = selector.interpreter is selector.target.interpreters[0]
         pins: list[Candidate] = []
+        builds: list[_Build] = []
         sensitive = False
         for _ in range(install.latest):
             resolution = await resolve(roots, selector, self._catalog)
@@ -228,14 +259,15 @@ class Planner:
             found = [*resolution.pins]
             if tier.sdist is SdistPolicy.ALWAYS:
                 found += _sdists_beside_wheels(resolution.pins, selector)
-            builds = await self._build_requirements(found, selector)
+            built = await self._build_requirements(found, selector)
             pins += found
-            pins += builds.pins
-            sensitive = sensitive or builds.patch_sensitive
+            pins += built.pins
+            builds += built.builds
+            sensitive = sensitive or built.patch_sensitive
             # Next the release before this one, as an install of its own.
             newest = resolution.pins[0].version
             roots = tuple(replace(need, below=newest) for need in roots)
-        return _Planned(tuple(pins), sensitive)
+        return _Planned(tuple(pins), sensitive, tuple(builds))
 
     async def _build_requirements(
         self, pins: Sequence[Candidate], selector: Selector
@@ -253,7 +285,7 @@ class Planner:
             selector: The interpreter and platform the builds run on.
         """
         found: list[Candidate] = []
-        sensitive = False
+        builds: list[_Build] = []
         seen: set[str] = set()
         level = pins
         while level:
@@ -266,16 +298,13 @@ class Planner:
             environments = await run_all(
                 self._build_environment(sdist, selector) for sdist in sdists.values()
             )
+            builds += environments
             level = [pin for environment in environments for pin in environment.pins]
             found += level
-            sensitive = sensitive or any(
-                environment.patch_sensitive for environment in environments
-            )
-        return _Planned(tuple(found), sensitive)
+        sensitive = any(build.patch_sensitive for build in builds)
+        return _Planned(tuple(found), sensitive, tuple(builds))
 
-    async def _build_environment(
-        self, sdist: Candidate, selector: Selector
-    ) -> _Planned:
+    async def _build_environment(self, sdist: Candidate, selector: Selector) -> _Build:
         """Return what building one sdist needs, worked out once per interpreter.
 
         That is the sdist's own build environment, without what the sdists
@@ -287,29 +316,56 @@ class Planner:
             lambda: self._resolve_build(sdist, selector),
         )
 
-    async def _resolve_build(self, sdist: Candidate, selector: Selector) -> _Planned:
-        """Resolve what building one sdist needs, and count it if that cannot be had."""
+    async def _resolve_build(self, sdist: Candidate, selector: Selector) -> _Build:
+        """Resolve what building one sdist needs on one patch release."""
+        name = sdist.file.filename
         dependencies = await self._catalog.dependencies(sdist)
         requirements = (
             DEFAULT_BUILD_REQUIRES
             if dependencies is None
             else dependencies.build_requires
         )
-        target = selector.target
-        sensitive = self._patch_decides(requirements, target)
+        sensitive = self._patch_decides(requirements, selector.target)
         roots = self._needs(requirements, selector.interpreter)
         if not roots:
-            return _Planned(patch_sensitive=sensitive)
+            return _Build(name, patch_sensitive=sensitive)
         resolution = await resolve(roots, selector, self._catalog)
-        if selector.interpreter is target.interpreters[0]:
-            # Said once per target, for its preferred patch release.
-            name = f"what building {sdist.file.filename} needs,"
-            pinned = {pin.project for pin in resolution.pins}
-            if any(need.project not in pinned for need in roots):
-                self._note(NOT_INSTALLABLE, name, target)
-            elif not resolution.consistent:
-                self._note(NO_SOLUTION, name, target)
-        return _Planned(resolution.pins, sensitive or resolution.patch_sensitive)
+        pinned = {pin.project for pin in resolution.pins}
+        unmet = frozenset(need.project for need in roots) - pinned
+        return _Build(
+            name,
+            resolution.pins,
+            sensitive or resolution.patch_sensitive,
+            unmet,
+            # Where a file is missing, nothing tells whether the rest fits.
+            conflict=not unmet and not resolution.consistent,
+        )
+
+    def _judge_builds(self, builds: Sequence[_Build], target: Target) -> None:
+        """Count the sdists whose build environment a target cannot have.
+
+        Like an install, a build environment is judged by all patch releases
+        together: a project is only missing if none of them has a file of it
+        to build the sdist with. Build requirements that do not fit together
+        on one of them are counted too. Either is said once per sdist and
+        target, however many installs lead to the sdist.
+
+        Args:
+            builds: The build environments of one install, on every patch
+                release of the target that it was planned for.
+            target: The target.
+        """
+        had = {(build.sdist, pin.project) for build in builds for pin in build.pins}
+        for build in builds:
+            if any((build.sdist, project) not in had for project in build.unmet):
+                self._note_build(NOT_INSTALLABLE, build.sdist, target)
+            if build.conflict:
+                self._note_build(NO_SOLUTION, build.sdist, target)
+
+    def _note_build(self, what: str, sdist: str, target: Target) -> None:
+        if (what, sdist, target) not in self._noted:
+            self._noted.add((what, sdist, target))
+            self._note(what, f"what building {sdist} needs,", target)
 
     def _needs(
         self, requirements: Sequence[Requirement], interpreter: Interpreter

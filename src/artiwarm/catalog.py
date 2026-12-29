@@ -256,7 +256,7 @@ class Catalog:
                 missing=response.status_code == httpx.codes.NOT_FOUND,
             )
         try:
-            releases = await _parsed(response, project)
+            releases = await asyncio.to_thread(_read, response, project)
         except IndexFormatError as error:
             return _Answer(problem=str(error))
         # A proxy's sign-in page is answered with 200 as well, and lists nothing.
@@ -307,18 +307,25 @@ class Catalog:
         if response.status_code != httpx.codes.OK:
             return None
         try:
-            releases = await _parsed(response, project)
+            return await asyncio.to_thread(self._read_from_pypi, response, project)
         except IndexFormatError:
             return None
-        return self._on_artifactory(releases)
 
-    def _on_artifactory(self, releases: Releases) -> Releases:
-        """Address the files of a page from PyPI where Artifactory serves them.
+    def _read_from_pypi(
+        self, response: httpx.Response, project: NormalizedName
+    ) -> Releases:
+        """Read a page from PyPI, its files addressed where Artifactory serves them.
 
         A file has the same path there. Artifactory's own page did not come,
         so it offered no metadata file; the digest that PyPI gives for that
-        file stays, because it is the digest of the same file.
+        file stays, because it is the digest of the same file. Addressing the
+        files of a large page takes about as long as parsing it, so this is
+        work for a thread as well.
+
+        Raises:
+            IndexFormatError: The page is in no format this tool reads.
         """
+        releases = _read(response, project)
         files = {
             version: tuple(
                 replace(file, url=self._art.file_url(file.key), has_metadata=False)
@@ -354,10 +361,15 @@ def note(stats: Counter[str], what: str, detail: str) -> None:
     log.log(level, "%s: %s", what, detail)
 
 
-async def _parsed(response: httpx.Response, project: NormalizedName) -> Releases:
-    """Parse a page off the event loop; the largest take a tenth of a second."""
-    return await asyncio.to_thread(
-        parse,
+def _read(response: httpx.Response, project: NormalizedName) -> Releases:
+    """Parse the page of a project that a response carries.
+
+    This is work for a thread: the largest pages take a tenth of a second.
+
+    Raises:
+        IndexFormatError: The page is in no format this tool reads.
+    """
+    return parse(
         response.text,
         response.headers.get("Content-Type", ""),
         str(response.url),

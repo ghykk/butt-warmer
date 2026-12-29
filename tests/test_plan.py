@@ -37,6 +37,8 @@ WINDOWS: Final = "windows-amd64"
 PAGES: Final = f"{URL}/api/pypi/{REPO}/simple/"
 # A requirement that only the first patch releases of Python 3.12 have.
 BACKPORT: Final = 'backport; python_full_version < "3.12.5"'
+# One that only the later ones have.
+MODERN: Final = 'modern; python_full_version >= "3.12.5"'
 
 
 class Stuck:
@@ -429,6 +431,25 @@ async def test_a_marker_on_a_package_itself_is_decided_per_patch_release(
     assert not planner.stats
 
 
+async def test_lines_of_which_every_patch_release_keeps_another_are_all_planned(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    modern = pypi.add_wheel("modern", "1.0")
+    backport = pypi.add_wheel("backport", "1.0")
+    # One line each: the number of lines does not tell the patch releases apart.
+    tier = make_tier(files={"all.txt": [MODERN, BACKPORT]})
+    assert await files(planner, tier) == [modern.filename, backport.filename]
+    assert not planner.stats
+
+
+async def test_a_package_of_the_later_patch_releases_without_any_file_is_counted(
+    planner: Planner,
+) -> None:
+    # The first patch release, which is planned for last, does not ask for it.
+    assert await files(planner, make_tier(MODERN)) == []
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
 async def test_a_release_that_needs_a_later_patch_release_gets_an_older_one_too(
     pypi: FakePyPI, planner: Planner
 ) -> None:
@@ -764,6 +785,20 @@ async def test_a_marker_on_what_building_an_sdist_needs_is_decided_per_patch_rel
 
 
 @pytest.mark.parametrize("python", ["3.12", "3.12.4"])
+async def test_what_only_the_first_patch_releases_need_to_build_an_sdist_is_planned(
+    pypi: FakePyPI, planner: Planner, python: str
+) -> None:
+    # The newest patch release needs nothing at all to build it.
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=[BACKPORT]))
+    backport = pypi.add_wheel("backport", "1.0")
+    assert await files(planner, make_tier("app", pythons=(python,))) == [
+        app.filename,
+        backport.filename,
+    ]
+    assert not planner.stats
+
+
+@pytest.mark.parametrize("python", ["3.12", "3.12.4"])
 async def test_a_marker_inside_a_build_environment_is_decided_per_patch_release(
     pypi: FakePyPI, planner: Planner, python: str
 ) -> None:
@@ -773,6 +808,41 @@ async def test_a_marker_inside_a_build_environment_is_decided_per_patch_release(
     assert await files(planner, make_tier("app", pythons=(python,))) == [
         app.filename,
         maker.filename,
+        backport.filename,
+    ]
+
+
+async def test_every_release_of_an_sdist_is_built_with_what_it_says_it_needs(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    old = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["flit"]))
+    new = pypi.add_sdist("app", "2.0", source("app", "2.0", build=["hatch"]))
+    flit = pypi.add_wheel("flit", "1.0")
+    hatch = pypi.add_wheel("hatch", "1.0")
+    assert await files(planner, make_tier("app", latest=2)) == [
+        new.filename,
+        hatch.filename,
+        old.filename,
+        flit.filename,
+    ]
+
+
+@pytest.mark.parametrize("marked", ["app", "maker"])
+async def test_a_marker_on_what_any_sdist_on_the_way_needs_to_be_built_is_decided_too(
+    pypi: FakePyPI, planner: Planner, marked: str
+) -> None:
+    # Building the other of the two takes the same on every patch release.
+    needs = {"app": ["maker"], "maker": ["core"]}
+    needs[marked].append(BACKPORT)
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=needs["app"]))
+    members = source("maker", "1.0", build=needs["maker"])
+    maker = pypi.add_sdist("maker", "1.0", members)
+    core = pypi.add_wheel("core", "1.0")
+    backport = pypi.add_wheel("backport", "1.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        maker.filename,
+        core.filename,
         backport.filename,
     ]
 
@@ -870,6 +940,106 @@ async def test_a_build_requirement_without_any_file_is_counted_beside_one_that_h
     maker = pypi.add_wheel("maker", "1.0")
     assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
     assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+@pytest.mark.parametrize("python", ["3.12", "3.12.0"])
+async def test_an_sdist_of_the_first_patch_releases_that_cannot_be_built_is_counted(
+    pypi: FakePyPI, planner: Planner, python: str
+) -> None:
+    # The newest patch release, which is planned for first, cannot have app.
+    members = source("app", "1.0", build=["ghost"])
+    app = pypi.add_sdist("app", "1.0", members, requires_python="<3.12.3")
+    assert await files(planner, make_tier("app", pythons=(python,))) == [app.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+@pytest.mark.parametrize("python", ["3.12", "3.12.0"])
+async def test_an_sdist_of_the_first_patch_releases_whose_build_does_not_fit_is_counted(
+    pypi: FakePyPI, planner: Planner, python: str
+) -> None:
+    members = source("app", "1.0", build=["maker<2", "maker>=2"])
+    app = pypi.add_sdist("app", "1.0", members, requires_python="<3.12.3")
+    old = pypi.add_wheel("maker", "1.0")
+    new = pypi.add_wheel("maker", "2.0")
+    assert await files(planner, make_tier("app", pythons=(python,))) == [
+        app.filename,
+        old.filename,
+        new.filename,
+    ]
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+@pytest.mark.parametrize("python", ["3.12", "3.12.0"])
+@pytest.mark.parametrize("always", [[], ["maker"]])
+async def test_a_build_requirement_of_the_first_patch_releases_with_no_file_is_counted(
+    pypi: FakePyPI, planner: Planner, python: str, always: list[str]
+) -> None:
+    build = [*always, 'ghost; python_full_version < "3.12.5"']
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    pypi.add_wheel("maker", "1.0")
+    # The newest patch release has all that it asks for, which is not ghost.
+    assert await files(planner, make_tier("app", pythons=(python,))) == [
+        app.filename,
+        *(f"{name}-1.0-py3-none-any.whl" for name in always),
+    ]
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_a_build_requirement_that_only_the_first_patch_releases_have_is_planned(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker"]))
+    maker = pypi.add_wheel("maker", "1.0", requires_python="<3.12.3")
+    assert await files(planner, make_tier("app")) == [app.filename, maker.filename]
+    assert not planner.stats
+
+
+async def test_a_build_requirement_is_missing_whatever_another_sdist_is_built_with(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture
+) -> None:
+    members = source("app", "1.0", requires=["lib"], build=["maker>=2"])
+    app = pypi.add_sdist("app", "1.0", members)
+    lib = pypi.add_sdist("lib", "1.0", source("lib", "1.0", build=["maker"]))
+    maker = pypi.add_wheel("maker", "1.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        lib.filename,
+        maker.filename,
+    ]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    said = f"what building {app.filename} needs, on py3.12/{LINUX}"
+    assert f"{NOT_INSTALLABLE}: {said}" in caplog.messages
+
+
+async def test_both_kinds_of_trouble_with_building_one_sdist_are_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The later patch releases need two makers at once, the first ones ghost.
+    late = 'python_full_version >= "3.12.5"'
+    early = 'python_full_version < "3.12.5"'
+    build = [f"maker<2; {late}", f"maker>=2; {late}", f"ghost; {early}"]
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=build))
+    old = pypi.add_wheel("maker", "1.0")
+    new = pypi.add_wheel("maker", "2.0")
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        old.filename,
+        new.filename,
+    ]
+    assert planner.stats == {NO_SOLUTION: 1, NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_a_build_environment_that_cannot_be_had_is_counted_once_per_target(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    app = pypi.add_sdist("app", "1.0", source("app", "1.0", build=["ghost"]))
+    # Two installs lead to the sdist on each platform, and then another tier does.
+    for name in ("first", "second"):
+        tier = make_tier(
+            "app", name=name, files={"all.txt": ["app"]}, platforms=(LINUX, WINDOWS)
+        )
+        assert await files(planner, tier) == [app.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 2, INDEX_UNAVAILABLE: 1}
 
 
 # -- what an item says ---------------------------------------------------------
@@ -1184,8 +1354,7 @@ async def test_closing_the_planner_stops_the_build_environments_it_still_works_o
     pypi.add_sdist("app", "1.0", source("app", "1.0", build=["maker"]))
     before = asyncio.all_tasks()
     planning = asyncio.ensure_future(plan(planner, make_tier("app")))
-    async with asyncio.timeout(10):
-        await begun.wait()
+    await begun.wait()
     planning.cancel()
     with pytest.raises(asyncio.CancelledError):
         await planning
