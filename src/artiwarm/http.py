@@ -6,13 +6,15 @@
 import asyncio
 import os
 import ssl
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from base64 import b64encode
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Final
 
 import httpx
 import truststore
+from typing_extensions import override
 
 from artiwarm import __version__
 
@@ -22,28 +24,68 @@ CONNECT_TIMEOUT: Final = 10.0
 READ_TIMEOUT: Final = 60.0
 MAX_BACKOFF: Final = 30.0
 MAX_RETRY_AFTER: Final = 300.0
+_DEFAULT_PORTS: Final = {"http": 80, "https": 443}
 
 
-Credentials = httpx.Auth | Callable[[httpx.Request], httpx.Request]
+def origin(url: httpx.URL | str) -> tuple[str, bytes, int | None]:
+    """Return what tells one server from another: scheme, host and port.
+
+    Two addresses with the same origin are on the same server. The case of
+    the scheme and the host makes no difference, and a port that is the
+    scheme's own is the same as none.
+
+    Raises:
+        httpx.InvalidURL: The address cannot be a URL.
+    """
+    url = httpx.URL(url)
+    port = _DEFAULT_PORTS.get(url.scheme) if url.port is None else url.port
+    return url.scheme, url.raw_host, port
 
 
-def credentials() -> Credentials | None:
-    """Read Artifactory credentials from the environment.
+class Credentials(httpx.Auth):
+    """What to log in with, which one server gets and no other.
+
+    The address of a file comes from an index page, and a page can name any
+    host. So the decision is made here, where the header is put on, and not
+    left to whoever builds an address.
+    """
+
+    def __init__(self, url: str, authorization: str) -> None:
+        """Keep a header for one server.
+
+        Args:
+            url: An address on the server that may see it.
+            authorization: The value of the ``Authorization`` header.
+        """
+        self._origin = origin(url)
+        self._authorization = authorization
+
+    @override
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response]:
+        """Put the header on a request to that server, and on no other."""
+        if origin(request.url) == self._origin:
+            request.headers["Authorization"] = self._authorization
+        yield request
+
+
+def credentials(url: str) -> Credentials | None:
+    """Read Artifactory credentials from the environment, for one server.
 
     ``ARTIFACTORY_TOKEN`` wins over ``ARTIFACTORY_USER`` with
     ``ARTIFACTORY_PASSWORD``. Without either the client is anonymous.
+
+    Args:
+        url: The address of the Artifactory server, the only one to get them.
     """
     if token := os.environ.get("ARTIFACTORY_TOKEN"):
-
-        def bearer(request: httpx.Request) -> httpx.Request:
-            request.headers["Authorization"] = f"Bearer {token}"
-            return request
-
-        return bearer
+        return Credentials(url, f"Bearer {token}")
     user = os.environ.get("ARTIFACTORY_USER")
     password = os.environ.get("ARTIFACTORY_PASSWORD")
     if user and password:
-        return httpx.BasicAuth(user, password)
+        basic = b64encode(f"{user}:{password}".encode()).decode("ascii")
+        return Credentials(url, f"Basic {basic}")
     return None
 
 
@@ -70,7 +112,7 @@ def new_client(
     """Build a client with this tool's defaults.
 
     Args:
-        auth: Credentials, sent to the first host of a request only.
+        auth: Credentials, which only their own server gets.
         ca_bundle: Certificates to trust on top of the system store.
         connections: Most connections open at once.
         transport: A replacement for the network, for tests.

@@ -55,10 +55,9 @@ async def open_session(draft: Draft, *, exclusive: bool) -> AsyncGenerator[Sessi
             open_state(draft.state, exclusive=exclusive)
         )
         try:
+            auth = credentials(document.artifactory.url)
             server = Http(
-                new_client(
-                    auth=credentials(), ca_bundle=ca_bundle, connections=connections
-                )
+                new_client(auth=auth, ca_bundle=ca_bundle, connections=connections)
             )
             stack.push_async_callback(server.aclose)
             direct = Http(new_client(ca_bundle=ca_bundle, connections=limits.lookups))
