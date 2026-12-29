@@ -111,10 +111,13 @@ class PypiConfig(_Section):
 
 
 class LimitsConfig(_Section):
-    """The ``[limits]`` table: how much one run may do."""
+    """The ``[limits]`` table: how much one run may do.
 
-    gib_per_run: PositiveFloat = 50
-    files_per_run: PositiveInt = 5000
+    For the first four, 0 is no limit.
+    """
+
+    gib_per_run: NonNegativeFloat = 50
+    files_per_run: NonNegativeInt = 5000
     minutes_per_run: NonNegativeFloat = 0
     max_file_gib: NonNegativeFloat = 0
     downloads: PositiveInt = 4

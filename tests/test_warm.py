@@ -556,6 +556,40 @@ async def test_a_run_stops_at_its_file_limit(fake: FakeArtifactory, run: Run) ->
     assert totals.stop_reason == "the limit of 2 files per run"
 
 
+async def test_a_run_without_a_size_limit_takes_every_file(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    totals = await run(*medium(fake, 5), gib_per_run=0)
+    assert (totals.warmed, totals.warmed_bytes, totals.deferred) == (5, 5 * MIB, 0)
+    assert not totals.stop_reason
+
+
+async def test_a_run_without_a_file_limit_takes_every_file(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    totals = await run(*small(fake, 4), files_per_run=0)
+    assert (totals.warmed, totals.deferred) == (4, 0)
+    assert not totals.stop_reason
+
+
+@pytest.mark.parametrize(
+    ("limits", "reason"),
+    [
+        ({"gib_per_run": 0, "files_per_run": 2}, "the limit of 2 files per run"),
+        (
+            {"gib_per_run": 2.5 * MIB / GIB, "files_per_run": 0},
+            "the size limit of 0.00244141 GiB per run",
+        ),
+    ],
+)
+async def test_a_limit_that_is_switched_off_leaves_the_other_one_in_force(
+    fake: FakeArtifactory, run: Run, limits: dict[str, float], reason: str
+) -> None:
+    totals = await run(*medium(fake, 4), **limits)
+    assert totals.warmed == 2
+    assert totals.stop_reason == reason
+
+
 async def test_a_run_stops_at_its_time_limit(
     fake: FakeArtifactory, run: Run, clock: Clock
 ) -> None:

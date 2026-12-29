@@ -11,7 +11,7 @@ You name the packages, Python versions and platforms that matter to you. It work
 out which files `pip install` would download for them, dependencies included, and
 makes Artifactory fetch every one that its cache does not hold yet. It starts with
 the most useful files and stops at a limit you set, so the cache grows a bit with
-every run.
+every run. With the limits switched off, one run caches all of it.
 
 It is an ordinary Artifactory client. It needs no admin rights, changes no setting
 on the server and depends on no paid feature. If `pip install` through your
@@ -133,8 +133,10 @@ accepted too: `manylinux_2_28_x86_64`, `win_amd64`, `macosx_14_0_arm64`.
 Tiers are worked through in the order of the file. Within a tier the requirements
 files come first, then the projects you name, then the most-downloaded ones from
 the top of that list down. A run stops at whichever limit it reaches first and the
-next run carries on from there. To widen the cache, raise `top`, add Python
-versions or platforms, or add a tier.
+next run carries on from there, so a limit per run puts files off and never leaves
+one out. A limit set to 0 is switched off: with `gib_per_run` and `files_per_run`
+at 0, a single run goes through everything the tiers select. To widen the cache,
+raise `top`, add Python versions or platforms, or add a tier.
 
 ```toml
 [[tier]]
@@ -173,8 +175,8 @@ at it.
 | `artifactory.warm_timeout_seconds` | 1800 | Longest wait for Artifactory to fetch one file |
 | `pypi.fallback` | `true` | Read dependency metadata from PyPI when Artifactory does not serve it |
 | `pypi.url`, `pypi.files_url` | PyPI's | Where that metadata is read from |
-| `limits.gib_per_run` | 50 | Stop a run after this much newly cached data |
-| `limits.files_per_run` | 5000 | Stop a run after this many fetched files |
+| `limits.gib_per_run` | 50 | Stop a run after this much newly cached data; 0 is no limit |
+| `limits.files_per_run` | 5000 | Stop a run after this many fetched files; 0 is no limit |
 | `limits.minutes_per_run` | 0 | Stop a run after this long; 0 is no limit |
 | `limits.max_file_gib` | 0 | Leave out larger files, where the index gives sizes; 0 is no limit |
 | `limits.downloads` | 4 | Files that Artifactory fetches at the same time |
