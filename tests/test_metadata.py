@@ -311,9 +311,9 @@ def test_a_record_reads_back_as_it_was_written() -> None:
     assert read.build_requires == written.build_requires
 
 
-def test_a_file_that_needs_nothing_is_an_empty_record() -> None:
-    assert Dependencies().to_text() == "{}"
-    assert stated(Dependencies.from_text("{}")) == ([], "", [])
+def test_a_file_that_needs_nothing_is_a_record_of_its_format_alone() -> None:
+    assert Dependencies().to_text() == '{"format":2}'
+    assert stated(Dependencies.from_text('{"format":2}')) == ([], "", [])
 
 
 @pytest.mark.parametrize(
@@ -324,11 +324,16 @@ def test_a_file_that_needs_nothing_is_an_empty_record() -> None:
         "null",
         "[]",
         '["idna"]',
-        '{"requires": "idna"}',
-        '{"requires_python": 3}',
-        '{"build_requires": {"setuptools": ">=61"}}',
-        '{"requires_dist": ["idna"]}',
-        '{"requires": ["idna"], "version": 2}',
+        '{"format": 2, "requires": "idna"}',
+        '{"format": 2, "requires_python": 3}',
+        '{"format": 2, "build_requires": {"setuptools": ">=61"}}',
+        '{"format": 2, "requires_dist": ["idna"]}',
+        '{"format": 2, "requires": ["idna"], "version": 2}',
+        # The first format, whose records may hold what was only assumed.
+        "{}",
+        '{"requires": ["idna"]}',
+        '{"format": 1, "requires": ["idna"]}',
+        '{"format": 3, "requires": ["idna"]}',
     ],
 )
 def test_a_text_of_another_shape_is_not_a_record(text: str) -> None:
@@ -336,7 +341,10 @@ def test_a_text_of_another_shape_is_not_a_record(text: str) -> None:
 
 
 def test_what_is_not_valid_in_a_record_is_left_out() -> None:
-    text = '{"requires": ["idna", "not valid !!"], "requires_python": "nonsense"}'
+    text = (
+        '{"format": 2, "requires": ["idna", "not valid !!"], '
+        '"requires_python": "nonsense"}'
+    )
     assert stated(Dependencies.from_text(text)) == (["idna"], "", [])
 
 
@@ -581,7 +589,7 @@ async def test_a_text_of_another_shape_in_the_state_is_read_again_and_replaced(
     site: Site,
 ) -> None:
     file = await site.listed(site.pypi.add_wheel("demo", "1.0", requires=["idna"]))
-    await site.state.set_metadata(file.filename, '["other"]')
+    await site.state.set_metadata(file.filename, '{"requires": ["other"]}')
     assert stated(await site.reader().read(file)) == (["idna"], "", [])
     text = await site.state.get_metadata(file.filename)
     assert text is not None
@@ -1056,6 +1064,26 @@ async def test_a_file_is_waited_for_longer_when_artifactory_has_to_fetch_it_firs
     assert waited == {FILES_HOST: READ_TIMEOUT, HOST: 600}
 
 
+@pytest.mark.parametrize(("host", "direct"), [(FILES_HOST, True), (HOST, False)])
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        (WHEEL, wheel("demo", "1.0", core_metadata("demo", "1.0"))),
+        ("demo-1.0.tar.gz", sdist("demo", "1.0", {"PKG-INFO": b"Name: demo\n"})),
+        ("demo-1.0.zip", zip_sdist("demo", "1.0", {"PKG-INFO": b"Name: demo\n"})),
+    ],
+    ids=["wheel", "tar sdist", "zip sdist"],
+)
+async def test_a_file_is_asked_for_twice_where_no_answer_comes(
+    site: Site, filename: str, content: bytes, host: str, *, direct: bool
+) -> None:
+    file = await site.listed(site.pypi.add(filename, content))
+    site.pypi.unreachable.add(host)
+    await site.reader(direct=direct, read_files=True).read(file)
+    # The clients of the site try nothing again unless they are told to.
+    assert len(site.asked(host, filename)) == 2
+
+
 async def test_only_the_metadata_of_the_wheel_itself_counts(site: Site) -> None:
     vendored = core_metadata("other", "2.0", requires=["other-dependency"])
     members = {
@@ -1124,7 +1152,9 @@ async def test_after_three_failures_in_a_row_pypi_is_not_asked_again(
     assert pypi_warnings(caplog) == []
     for file in files[2:]:
         assert stated(await reader.read(file)) == (["idna"], "", SETUPTOOLS)
-    assert site.asked(FILES_HOST) == [hosted.pypi_url for hosted in sdists[:3]]
+    # Each of the first three was asked for a second time.
+    twice = [hosted.pypi_url for hosted in sdists[:3] for _ in range(2)]
+    assert site.asked(FILES_HOST) == twice
     [warning] = pypi_warnings(caplog)
     assert "PyPI cannot be reached" in warning
     assert site.stats == {READ_THROUGH_ARTIFACTORY: 5}
@@ -1138,13 +1168,14 @@ async def test_files_that_fail_at_the_same_time_are_warned_about_once(
     sdists = [site.pypi.add_sdist("demo", f"{n}.0", members) for n in range(8)]
     files = [await site.listed(hosted) for hosted in sdists]
     site.pypi.unreachable.add(FILES_HOST)
-    # No request fails before all eight are on their way.
+    # No request fails before all eight are on their way, the first time and
+    # when each is sent again.
     together = Together(site.pypi.pypi(), len(files))
     direct = Http(new_client(transport=together), retries=0, sleep=no_sleep)
     reader = replace(site, direct=direct).reader(read_files=True)
     found = await asyncio.gather(*(reader.read(file) for file in files))
     assert [stated(each) for each in found] == [(["idna"], "", SETUPTOOLS)] * 8
-    assert len(site.asked(FILES_HOST)) == 8
+    assert len(site.asked(FILES_HOST)) == 16
     assert len(pypi_warnings(caplog)) == 1
     await direct.aclose()
 
@@ -1326,6 +1357,27 @@ async def test_the_egg_info_folder_may_spell_the_name_of_the_project_in_its_own_
         "src/Demo_Pkg.egg-info/requires.txt": b"idna\n",
     }
     file = await site.listed(site.pypi.add_sdist("Demo.Pkg", "1.0", members))
+    assert stated(await site.reader().read(file)) == (["idna"], "", SETUPTOOLS)
+
+
+@pytest.mark.parametrize(
+    ("project", "written", "folder"),
+    [
+        ("demo", "1.0-beta", "demo.egg-info"),
+        ("demo-tools", "1.0-1", "src/demo_tools.egg-info"),
+        ("demo-2", "1.0", "demo_2.egg-info"),
+    ],
+    ids=["a hyphen in the version", "hyphens in both", "a number in the name"],
+)
+async def test_the_top_folder_may_have_hyphens_in_the_name_and_in_the_version(
+    site: Site, project: str, written: str, folder: str
+) -> None:
+    members = {
+        "PKG-INFO": core_metadata(project, "1.0"),
+        f"{folder}/requires.txt": b"idna\n",
+    }
+    content = sdist(project, written, members)
+    file = await site.listed(site.pypi.add(f"{project}-1.0.tar.gz", content))
     assert stated(await site.reader().read(file)) == (["idna"], "", SETUPTOOLS)
 
 

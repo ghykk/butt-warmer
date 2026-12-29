@@ -84,6 +84,23 @@ Select = Callable[[str], bool]
 
 
 @dataclass(frozen=True, slots=True)
+class Patience:
+    """How long a server is asked for a file.
+
+    Attributes:
+        read_timeout: Seconds to wait for more data, if not the default.
+        retries: How often to send a request again where no answer comes, if
+            not the client's default.
+    """
+
+    read_timeout: float | None = None
+    retries: int | None = None
+
+
+_DEFAULT_PATIENCE: Final = Patience()
+
+
+@dataclass(frozen=True, slots=True)
 class TarMembers:
     """What the downloaded start of a remote tar file holds.
 
@@ -198,10 +215,10 @@ class _Remote:
         requests_left: How many more requests may be made for the file.
     """
 
-    def __init__(self, http: Http, url: str, read_timeout: float | None) -> None:
+    def __init__(self, http: Http, url: str, patience: Patience) -> None:
         self._http = http
         self._url = url
-        self._read_timeout = read_timeout
+        self._patience = patience
         self.requests_left = _MAX_REQUESTS
 
     async def part(self, spec: str) -> _Part | None:
@@ -215,7 +232,11 @@ class _Remote:
         self.requests_left -= 1
         headers = {**_IDENTITY, "Range": spec}
         async with self._http.stream(
-            "GET", self._url, headers=headers, read_timeout=self._read_timeout
+            "GET",
+            self._url,
+            headers=headers,
+            retries=self._patience.retries,
+            read_timeout=self._patience.read_timeout,
         ) as response:
             content_range = response.headers.get("Content-Range", "")
             if response.status_code == httpx.codes.PARTIAL_CONTENT:
@@ -263,7 +284,7 @@ async def read_zip_members(
     select: Select,
     size: int = 0,
     *,
-    read_timeout: float | None = None,
+    patience: Patience = _DEFAULT_PATIENCE,
 ) -> Mapping[str, bytes] | None:
     """Read the selected members of a remote zip file with Range requests.
 
@@ -273,7 +294,7 @@ async def read_zip_members(
         select: Says for a member name whether its content is wanted. A member
             that unpacks to more than ``PART_LIMIT`` is left out all the same.
         size: The size of the file, if the index told it.
-        read_timeout: Seconds to wait for more data, if not the default.
+        patience: How long to ask, if not as long as the client does.
 
     Returns:
         The content of each selected member by name, or None when the file
@@ -285,7 +306,7 @@ async def read_zip_members(
     Raises:
         httpx.HTTPError: The transport failed.
     """
-    remote = _Remote(http, url, read_timeout)
+    remote = _Remote(http, url, patience)
     sparse = await _open(remote, size)
     if sparse is None:
         return None
@@ -369,7 +390,7 @@ async def read_tar_members(
     select: Select,
     enough: Callable[[Mapping[str, bytes]], bool],
     *,
-    read_timeout: float | None = None,
+    patience: Patience = _DEFAULT_PATIENCE,
 ) -> TarMembers | None:
     """Read the selected members of a remote tar file from its start.
 
@@ -383,7 +404,7 @@ async def read_tar_members(
         select: Says for a member name whether its content is wanted. A member
             larger than ``PART_LIMIT`` is left out all the same.
         enough: Says for the members found so far whether to stop there.
-        read_timeout: Seconds to wait for more data, if not the default.
+        patience: How long to ask, if not as long as the client does.
 
     Returns:
         What was found, or None when the server did not send the file or what
@@ -394,7 +415,11 @@ async def read_tar_members(
         httpx.HTTPError: The transport failed.
     """
     async with http.stream(
-        "GET", url, headers=_IDENTITY, read_timeout=read_timeout
+        "GET",
+        url,
+        headers=_IDENTITY,
+        retries=patience.retries,
+        read_timeout=patience.read_timeout,
     ) as response:
         if response.status_code != httpx.codes.OK:
             return None

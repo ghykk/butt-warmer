@@ -24,6 +24,7 @@ from artiwarm.archive import (
     PART_LIMIT,
     WHOLE_FILE_LIMIT,
     ZIP_TAIL,
+    Patience,
     TarMembers,
     _Downloaded,
     _NotDownloadedError,
@@ -529,7 +530,7 @@ async def test_every_request_for_a_part_waits_as_long_as_the_caller_says(
 ) -> None:
     server.content = demo_wheel(payload=3 * LONG, metadata_first=True)
     found = await read_zip_members(
-        http, WHEEL_URL, is_metadata, read_timeout=read_timeout
+        http, WHEEL_URL, is_metadata, patience=Patience(read_timeout)
     )
     assert found == {METADATA: CORE}
     patience = [request.extensions["timeout"]["read"] for request in server.requests]
@@ -1138,7 +1139,8 @@ async def test_the_request_for_an_sdist_waits_as_long_as_the_caller_says(
     server: Server, http: Http, read_timeout: float | None, waited: float
 ) -> None:
     server.content = large_sdist()
-    await read_tar_members(http, SDIST_URL, describes, never, read_timeout=read_timeout)
+    patience = Patience(read_timeout)
+    await read_tar_members(http, SDIST_URL, describes, never, patience=patience)
     [request] = server.requests
     assert request.extensions["timeout"]["read"] == waited
 

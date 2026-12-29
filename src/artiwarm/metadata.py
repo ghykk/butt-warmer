@@ -22,7 +22,7 @@ import tomllib
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Self, TypeVar
+from typing import Final, Literal, Self, TypeVar
 from urllib.parse import quote
 
 import httpx
@@ -34,7 +34,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from artiwarm.archive import read_tar_members, read_zip_members
+from artiwarm.archive import Patience, read_tar_members, read_zip_members
 from artiwarm.artifactory import Artifactory
 from artiwarm.http import Http
 from artiwarm.index import DistFile
@@ -56,6 +56,10 @@ _EGG_INFO_DEPTH: Final = 2
 _EGG_INFO: Final = ".egg-info"
 # Stop asking Artifactory for unadvertised .metadata files after this many
 # misses without a hit, and stop asking PyPI after this many failures in a row.
+# How often a request is sent again where no answer comes. Behind every
+# source there is another, and a file that Artifactory has to fetch first is
+# already waited for as long as for warming it.
+_RETRIES: Final = 1
 _BLIND_TRIES: Final = 3
 _PYPI_FAILURES: Final = 3
 
@@ -73,10 +77,15 @@ BUILD_UNKNOWN: Final = (
 
 
 class _Stored(BaseModel):
-    """The shape of a metadata record in the state file, and no other."""
+    """The shape of a metadata record in the state file, and no other.
+
+    A record of the first format, which named no format, could hold what its
+    reader had only assumed, so none of those is believed any more.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
+    format: Literal[2]
     requires: list[str] = []
     requires_python: str = ""
     build_requires: list[str] = []
@@ -112,6 +121,7 @@ class Dependencies:
     def to_text(self) -> str:
         """Serialize for the state file."""
         return _Stored(
+            format=2,
             requires=[str(requirement) for requirement in self.requires],
             requires_python=str(self.requires_python or ""),
             build_requires=[str(requirement) for requirement in self.build_requires],
@@ -145,12 +155,12 @@ class _Source:
     Attributes:
         http: The client for the server.
         url: The file's address there.
-        read_timeout: Seconds to wait for more of the file, if not the default.
+        patience: How long to ask it for the file.
     """
 
     http: Http
     url: str
-    read_timeout: float | None = None
+    patience: Patience
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,14 +341,38 @@ def _is_sdist_member(name: str) -> bool:
     *folders, filename = path.split("/")
     if not folders:
         return filename in {_PKG_INFO, _PYPROJECT}
-    own = canonicalize_name(top.rpartition("-")[0])
     folder = folders[-1]
     return (
         filename == _REQUIRES_TXT
         and len(folders) <= _EGG_INFO_DEPTH
         and folder.endswith(_EGG_INFO)
-        and canonicalize_name(folder.removesuffix(_EGG_INFO)) == own
+        and _is_release_of(top, folder.removesuffix(_EGG_INFO))
     )
+
+
+def _is_release_of(top: str, project: str) -> bool:
+    """Whether the top folder of an sdist is named after a project and a version.
+
+    Old names have hyphens in both parts, so the name is split wherever what
+    comes before a hyphen is the project and what follows is a version.
+    """
+    own = canonicalize_name(project)
+    return any(
+        character == "-"
+        and canonicalize_name(top[:position]) == own
+        and _is_version(top[position + 1 :])
+        for position, character in enumerate(top)
+    )
+
+
+def _is_version(text: str) -> bool:
+    try:
+        Version(text)
+    except ValueError:
+        # packaging's InvalidVersion, or Python's error for a number with
+        # thousands of digits.
+        return False
+    return True
 
 
 class MetadataReader:
@@ -433,7 +467,7 @@ class MetadataReader:
             return None
         try:
             response = await self._art.http.request(
-                "GET", f"{file.url}.metadata", retries=1
+                "GET", f"{file.url}.metadata", retries=_RETRIES
             )
         except (httpx.HTTPError, httpx.InvalidURL):
             # The transport failed, or httpx does not take the address, which
@@ -450,7 +484,7 @@ class MetadataReader:
             return None
         try:
             response = await pypi.request(
-                "GET", f"{self._pypi_url(file)}.metadata", retries=1
+                "GET", f"{self._pypi_url(file)}.metadata", retries=_RETRIES
             )
         except httpx.InvalidURL:
             # PyPI was not asked, so this says nothing about reaching it.
@@ -468,7 +502,7 @@ class MetadataReader:
                 source.url,
                 _is_wheel_metadata,
                 file.size,
-                read_timeout=source.read_timeout,
+                patience=source.patience,
             )
 
         # The first source that serves the wheel has all of it, so a wheel
@@ -543,7 +577,7 @@ class MetadataReader:
                     source.url,
                     _is_sdist_member,
                     file.size,
-                    read_timeout=source.read_timeout,
+                    patience=source.patience,
                 )
                 if members is None:
                     return None
@@ -553,7 +587,7 @@ class MetadataReader:
                 source.url,
                 _is_sdist_member,
                 _settled,
-                read_timeout=source.read_timeout,
+                patience=source.patience,
             )
             if start is None:
                 return None
@@ -591,12 +625,12 @@ class MetadataReader:
     def _file_sources(self, file: DistFile) -> Iterator[_Source]:
         """Yield where the file itself can be read, harmless sources first."""
         if (pypi := self._usable_pypi()) is not None:
-            yield _Source(pypi, self._pypi_url(file))
+            yield _Source(pypi, self._pypi_url(file), Patience(retries=_RETRIES))
         if self._read_files:
             self._stats[READ_THROUGH_ARTIFACTORY] += 1
             # Artifactory fetches all of a file before it answers a request
             # for a part of it, which can take as long as warming the file.
-            patience = self._art.cfg.warm_timeout_seconds
+            patience = Patience(self._art.cfg.warm_timeout_seconds, _RETRIES)
             yield _Source(self._art.http, file.url, patience)
 
     def _pypi_url(self, file: DistFile) -> str:
