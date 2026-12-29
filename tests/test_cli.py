@@ -41,11 +41,14 @@ pythons = ["3.12"]
 platforms = ["manylinux_2_28_x86_64", "win_amd64"]
 """
 # What tells rich and typer how to draw. The tests give it one fixed value,
-# whatever the terminal or the CI system they run in says.
+# whatever the terminal or the CI system they run in says. typer decides when
+# it is imported whether its help is for a terminal, and takes GitHub Actions
+# for one. A terminal that is "dumb" still gets no colours and no bold.
 ENVIRONMENT = {
     "COLUMNS": "200",
     "FORCE_COLOR": None,
     "NO_COLOR": None,
+    "TERM": "dumb",
     "TTY_COMPATIBLE": None,
     "TTY_INTERACTIVE": None,
 }
