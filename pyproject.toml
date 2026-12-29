@@ -38,8 +38,9 @@ dev = [
     { include-group = "test" },
     { include-group = "types" },
 ]
-lint = ["ruff>=0.17.8"]
-repo = ["reuse>=6.3.0", "zizmor>=1.33.1"]
+lint = ["deptry>=0.25.1", "ruff>=0.17.8"]
+# With the extra, reuse also starts where libmagic is missing, as on Windows.
+repo = ["reuse[charset-normalizer]>=6.3.0", "zizmor>=1.33.1"]
 test = [
     "certifi>=2026.11.20",
     "coverage>=7.18.1",
@@ -51,10 +52,10 @@ types = ["pyrefly>=1.5.3"]
 [tool.coverage.run]
 branch = true
 source_pkgs = ["artiwarm"]
-# One data file per test job, with paths that mean the same on every system.
-parallel = true
+# Paths that mean the same on every system.
 relative_files = true
-# Also measure the command when a test starts it as a separate process.
+# Also measure the command when a test starts it as a separate process. Each
+# process then writes a data file of its own, which "coverage report" combines.
 patch = ["subprocess"]
 
 [tool.coverage.paths]
@@ -94,7 +95,9 @@ python-version = "3.11"
 preset = "strict"
 # Warnings fail the check like errors do.
 min-severity = "warn"
-# Only "# pyrefly: ignore[kind]" suppresses anything. "# type: ignore" does nothing.
+# "# type: ignore" does nothing. "# pyrefly: ignore" suppresses with or without
+# a [kind], and "# pyrefly: ignore-errors" does so for a whole file. CI allows
+# only "# pyrefly: ignore[kind]". When that suppresses nothing, it is an error.
 enabled-ignores = ["pyrefly"]
 
 [tool.pyrefly.errors]
@@ -122,6 +125,8 @@ invalid-format-spec = "error"
 not-required-key-access = "error"
 string-as-iterable = "error"
 unreachable = "error"
+# A forgotten reveal_type() prints at run time. By default it is only a note.
+reveal-type = "error"
 # Classes.
 empty-body = "error"
 implicit-abstract-class = "error"
@@ -144,9 +149,6 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"src/artiwarm/cli.py" = [
-    "PLR0913", # A command takes one parameter per command-line option.
-]
 "tests/**" = [
     "D1",      # A test's name says what it tests.
     "PLR2004", # Expected values are written out.
@@ -156,9 +158,13 @@ ignore = [
 
 [tool.ruff.lint.flake8-copyright]
 # CPY001 demands the REUSE header that "reuse lint" checks for in every file.
-# Like REUSE, it leaves empty files alone.
+# Like REUSE, it leaves empty files alone. The header may have the empty comment
+# line that "reuse annotate" puts between its two lines, and Windows line ends.
 min-file-size = 1
-notice-rgx = "SPDX-FileCopyrightText: \\d{4} .+\\n# SPDX-License-Identifier: MPL-2\\.0\\n"
+# reuse would read the expression itself as a copyright notice of this file.
+# REUSE-IgnoreStart
+notice-rgx = "SPDX-FileCopyrightText: \\d{4} .+\\n(#\\r?\\n)?# SPDX-License-Identifier: MPL-2\\.0\\r?\\n"
+# REUSE-IgnoreEnd
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "__future__.annotations".msg = "Python 3.11 and newer do not need it. Write the annotation directly."
@@ -167,5 +173,7 @@ notice-rgx = "SPDX-FileCopyrightText: \\d{4} .+\\n# SPDX-License-Identifier: MPL
 convention = "google"
 
 [tool.uv]
-# uv 0.11 and older rewrite uv.lock in an older format without saying so.
+# uv 0.12.21 and older rewrite uv.lock in an older format without saying so.
+# Do not raise this past the uv that Dependabot runs (uv/Dockerfile in
+# dependabot/dependabot-core): Dependabot obeys it and stops updating uv.lock.
 required-version = ">=0.13.0"
