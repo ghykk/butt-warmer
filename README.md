@@ -206,9 +206,10 @@ records it again.
 
 ## Limits worth knowing
 
-- The tests run against an Artifactory that is simulated in memory, not against a
-  real one. What a real server does with each method is exactly what `probe`
-  reports, so run it first and read its table.
+- The tests run against an Artifactory that is simulated in memory, and against a
+  plain server on the same machine for what each request does on the wire. They
+  do not run against a real Artifactory. What a real one does with each method is
+  exactly what `probe` reports, so run it first and read its table.
 - The account needs what `pip install` needs: to read the repository and to make
   it cache new files, which Artifactory calls the Deploy/Cache permission. It also
   has to see the cache repository, which ordinary read access covers.
