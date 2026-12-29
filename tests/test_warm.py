@@ -287,6 +287,26 @@ async def test_files_fetched_at_once_share_the_size_limit(
     assert totals.warmed_bytes == 2 * MIB
 
 
+async def test_a_file_that_fails_leaves_its_share_of_the_size_limit_to_others(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    files = medium(fake, 4)
+    fake.blocked.add(files[0].key)
+    totals = await run(*files, gib_per_run=2.5 * MIB / GIB)
+    assert (totals.failed, totals.warmed, totals.deferred) == (1, 2, 1)
+
+
+async def test_a_file_counts_towards_the_size_limit_with_the_size_it_really_has(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    files = medium(fake, 5)
+    understated = [file.item(size=10) for file in files]
+    totals = await run(*understated, gib_per_run=2.5 * MIB / GIB)
+    # The third still seemed to fit. After it, the limit was plainly passed.
+    assert (totals.warmed, totals.warmed_bytes) == (3, 3 * MIB)
+    assert "size limit" in totals.stop_reason
+
+
 async def test_a_file_bigger_than_the_whole_limit_is_taken_first_thing(
     fake: FakeArtifactory, run: Run
 ) -> None:

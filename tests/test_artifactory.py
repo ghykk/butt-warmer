@@ -297,6 +297,26 @@ async def test_a_metadata_file_that_is_not_served_is_an_answer_too(
     assert not attempt.ok
 
 
+@pytest.mark.parametrize(
+    "method", [Method.HEAD, Method.RANGE, Method.ABORT, Method.STREAM]
+)
+async def test_an_address_that_is_no_url_fails_the_one_file(
+    fake: FakeArtifactory, art: Artifactory, method: Method
+) -> None:
+    file = fake.add(WHEEL)
+    attempt = await art.fetch(method, file.key, file.url + "\x00")
+    assert attempt == Attempt(error="InvalidURL")
+    assert not fake.requests
+
+
+async def test_a_metadata_address_that_is_no_url_is_an_answer_too(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    file = fake.add(WHEEL)
+    attempt = await art.fetch_metadata(file.url + "\x00.metadata")
+    assert attempt == Attempt(error="InvalidURL")
+
+
 async def test_a_lost_connection_while_fetching_metadata_is_an_answer_too(
     fake: FakeArtifactory, art: Artifactory
 ) -> None:

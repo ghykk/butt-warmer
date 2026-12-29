@@ -147,7 +147,7 @@ class Warmer:
     on_progress: Callable[[Totals], None] | None = None
     clock: Callable[[], float] = time.monotonic
     totals: Totals = field(default_factory=Totals)
-    _reserved: int = 0
+    _claimed: int = 0
     _attempted: int = 0
     _streak: int = 0
     _unverified: int = 0
@@ -221,34 +221,41 @@ class Warmer:
         if not size:
             # The index gave no size. A HEAD costs nothing and tells us.
             size = (await self.art.fetch(Method.HEAD, item.key, item.url)).size
-        if not self._reserve(size):
+        if not self._claim(size):
             return
+        cached = None
         try:
             cached, attempt = await self._fetch(item, size)
         finally:
-            self._reserved -= size
+            # A file that did not make it gives its room back. One that did
+            # keeps it, at the size it turned out to have.
+            self._claimed += (cached.size if cached is not None else 0) - size
         if cached is not None:
             await self._accept(item, cached, by_tool=True)
         else:
             await self._fail(item, self._explain(attempt))
 
-    def _reserve(self, size: int) -> bool:
-        """Claim room in this run's allowance, or say that the file must wait."""
+    def _claim(self, size: int) -> bool:
+        """Take room in this run's allowance, or say that the file must wait.
+
+        What is claimed covers the files being fetched and the files that this
+        run has cached, so files that are fetched side by side cannot each
+        count on the room that the other one is about to use.
+        """
         limits = self.cfg.limits
         if limits.max_file_gib and size > limits.max_file_gib * GIB:
             self.totals.too_large += 1
             return False
-        used = self.totals.warmed_bytes + self._reserved
         # A file bigger than the whole allowance is still taken when the run
         # has used nothing yet; otherwise it would hold up every later run.
-        if used and used + size > limits.gib_per_run * GIB:
+        if self._claimed and self._claimed + size > limits.gib_per_run * GIB:
             self._stop(f"the size limit of {limits.gib_per_run:g} GiB per run")
         elif self._attempted >= limits.files_per_run:
             self._stop(f"the limit of {limits.files_per_run} files per run")
         if self.totals.stop_reason:
             self.totals.deferred += 1
             return False
-        self._reserved += size
+        self._claimed += size
         self._attempted += 1
         return True
 

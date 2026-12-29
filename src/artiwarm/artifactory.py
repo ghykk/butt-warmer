@@ -27,6 +27,9 @@ SYNC_MARK_BYTES: Final = MIB
 FIRST_POLL_SECONDS: Final = 0.25
 LONGEST_POLL_SECONDS: Final = 10.0
 IDENTITY: Final = {"Accept-Encoding": "identity"}
+# A file's address comes from an index page, which may hold anything, so an
+# address that cannot be a URL fails that file like a lost connection does.
+_REQUEST_FAILED: Final = (httpx.HTTPError, httpx.InvalidURL)
 
 
 class ArtifactoryError(Exception):
@@ -69,6 +72,12 @@ class _FileInfo(BaseModel):
 
     size: int = 0
     checksums: Checksums = Checksums()
+
+
+def _stated_size(response: httpx.Response) -> int:
+    """Return the file size that a response states, or 0 if it states none."""
+    length = response.headers.get("Content-Length", "")
+    return int(length) if length.isdecimal() else 0
 
 
 def _check_credentials(response: httpx.Response) -> None:
@@ -161,8 +170,8 @@ class Artifactory:
         response = await self.http.request("HEAD", f"{self.cfg.url}/{cache}")
         _check_credentials(response)
         if response.status_code == httpx.codes.OK:
-            size = int(response.headers.get("Content-Length", "0"))
-            return Cached(path, size, response.headers.get("X-Checksum-Sha256", ""))
+            sha256 = response.headers.get("X-Checksum-Sha256", "")
+            return Cached(path, _stated_size(response), sha256)
         if response.status_code == httpx.codes.NOT_FOUND:
             return None
         msg = (
@@ -203,7 +212,7 @@ class Artifactory:
         """
         try:
             return await self._fetch(method, key, url)
-        except httpx.HTTPError as error:
+        except _REQUEST_FAILED as error:
             return Attempt(error=type(error).__name__)
 
     async def fetch_metadata(self, url: str) -> Attempt:
@@ -216,8 +225,8 @@ class Artifactory:
             url: The address of the metadata file.
         """
         try:
-            response = await self.http.request("GET", url)
-        except httpx.HTTPError as error:
+            response = await self.http.request("GET", url, retries=1)
+        except _REQUEST_FAILED as error:
             return Attempt(error=type(error).__name__)
         return Attempt(response.status_code, len(response.content))
 
@@ -239,8 +248,7 @@ class Artifactory:
         response = await self.http.request(
             "HEAD", url, retries=1, read_timeout=patience
         )
-        size = response.headers.get("Content-Length", "")
-        return Attempt(response.status_code, size=int(size) if size.isdecimal() else 0)
+        return Attempt(response.status_code, size=_stated_size(response))
 
     async def _get(
         self, url: str, *, read: bool = True, first_byte_only: bool = False
