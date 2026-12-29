@@ -151,7 +151,7 @@ async def test_a_full_download_reads_the_whole_file(
     server: tuple[Server, int], art: Artifactory
 ) -> None:
     attempt = await art.fetch(Method.STREAM, KEY, art.file_url(KEY))
-    assert attempt == Attempt(200, received=SIZE)
+    assert attempt == Attempt(200, received=SIZE, size=SIZE)
     request = await server[0].answered()
     assert (request.method, request.sent, request.cut_off) == ("GET", SIZE, False)
     assert (
@@ -166,7 +166,7 @@ async def test_a_download_closed_after_the_headers_is_not_received(
     server: tuple[Server, int], art: Artifactory
 ) -> None:
     attempt = await art.fetch(Method.ABORT, KEY, art.file_url(KEY))
-    assert attempt == Attempt(200)
+    assert attempt == Attempt(200, size=SIZE)
     request = await server[0].answered()
     # The server found the connection closed long before the end of the file.
     assert request.cut_off
@@ -177,7 +177,7 @@ async def test_a_range_request_brings_one_byte(
     server: tuple[Server, int], art: Artifactory
 ) -> None:
     attempt = await art.fetch(Method.RANGE, KEY, art.file_url(KEY))
-    assert attempt == Attempt(206, received=1)
+    assert attempt == Attempt(206, received=1, size=SIZE)
     request = await server[0].answered()
     assert request.headers["range"] == "bytes=0-0"
     assert (request.sent, request.cut_off) == (1, False)
@@ -188,7 +188,7 @@ async def test_a_server_that_ignores_the_range_is_not_read_either(
 ) -> None:
     server[0].ranges = False
     attempt = await art.fetch(Method.RANGE, KEY, art.file_url(KEY))
-    assert attempt == Attempt(200)
+    assert attempt == Attempt(200, size=SIZE)
     request = await server[0].answered()
     assert request.cut_off
     assert request.sent < SIZE
@@ -219,10 +219,12 @@ async def test_the_client_carries_on_after_leaving_a_download(
     server: tuple[Server, int], art: Artifactory
 ) -> None:
     url = art.file_url(KEY)
-    assert await art.fetch(Method.ABORT, KEY, url) == Attempt(200)
+    assert await art.fetch(Method.ABORT, KEY, url) == Attempt(200, size=SIZE)
     assert await art.fetch(Method.HEAD, KEY, url) == Attempt(200, size=SIZE)
-    assert await art.fetch(Method.RANGE, KEY, url) == Attempt(206, received=1)
-    assert await art.fetch(Method.STREAM, KEY, url) == Attempt(200, received=SIZE)
+    part = Attempt(206, received=1, size=SIZE)
+    assert await art.fetch(Method.RANGE, KEY, url) == part
+    whole = Attempt(200, received=SIZE, size=SIZE)
+    assert await art.fetch(Method.STREAM, KEY, url) == whole
     answers = [await server[0].answered() for _ in range(4)]
     # In no fixed order: the server may notice the closed connection late.
     assert sorted(request.cut_off for request in answers) == [False, False, False, True]

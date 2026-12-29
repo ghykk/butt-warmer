@@ -172,7 +172,8 @@ async def test_a_range_request_takes_one_byte(
     fake.caching = {Method.RANGE}
     file = fake.add(WHEEL, bytes(200_000))
     attempt = await art.fetch(Method.RANGE, file.key, file.url)
-    assert attempt == Attempt(206, received=1)
+    # The answer names the size of the whole file, not of the part it brings.
+    assert attempt == Attempt(206, received=1, size=200_000)
     assert fake.requests[0].headers["Range"] == "bytes=0-0"
     assert fake.holds(file)
 
@@ -184,7 +185,7 @@ async def test_a_server_that_ignores_the_range_is_not_read_from(
     fake.caching = {Method.ABORT}
     file = fake.add(WHEEL, bytes(200_000))
     attempt = await art.fetch(Method.RANGE, file.key, file.url)
-    assert attempt == Attempt(200, received=0)
+    assert attempt == Attempt(200, received=0, size=200_000)
     assert fake.holds(file)
 
 
@@ -194,7 +195,7 @@ async def test_a_download_can_be_closed_after_the_headers(
     fake.caching = {Method.ABORT}
     file = fake.add(WHEEL, bytes(200_000))
     attempt = await art.fetch(Method.ABORT, file.key, file.url)
-    assert attempt == Attempt(200, received=0)
+    assert attempt == Attempt(200, received=0, size=200_000)
     assert fake.holds(file)
 
 
@@ -203,7 +204,7 @@ async def test_a_full_download_reads_the_whole_file_uncompressed(
 ) -> None:
     file = fake.add(WHEEL, bytes(200_000))
     attempt = await art.fetch(Method.STREAM, file.key, file.url)
-    assert attempt == Attempt(200, received=200_000)
+    assert attempt == Attempt(200, received=200_000, size=200_000)
     assert fake.requests[0].headers["Accept-Encoding"] == "identity"
     assert fake.holds(file)
 
@@ -217,7 +218,7 @@ async def test_a_refused_file_is_reported_and_not_read(
     fake.blocked.add(file.key)
     attempt = await art.fetch(method, file.key, file.url)
     assert attempt.status == (400 if method is Method.SYNC else 403)
-    assert attempt.received == 0
+    assert (attempt.received, attempt.size) == (0, 0)
     assert not fake.holds(file)
 
 
@@ -231,6 +232,29 @@ async def test_a_lost_connection_is_reported_not_raised(
     assert attempt == Attempt(error="ConnectError")
     assert not attempt.ok
     assert str(attempt) == "ConnectError"
+
+
+@pytest.mark.parametrize(
+    "method", [Method.HEAD, Method.RANGE, Method.ABORT, Method.STREAM]
+)
+async def test_an_answer_that_states_no_size_tells_none(
+    fake: FakeArtifactory, art: Artifactory, method: Method
+) -> None:
+    fake.tells_sizes = False
+    file = fake.add(WHEEL, bytes(200_000))
+    attempt = await art.fetch(method, file.key, file.url)
+    assert attempt.ok
+    assert attempt.size == 0
+
+
+async def test_the_sync_api_tells_no_size(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    fake.caching = {Method.SYNC}
+    file = fake.add(WHEEL, bytes(200_000))
+    attempt = await art.fetch(Method.SYNC, file.key, file.url)
+    assert attempt.ok
+    assert attempt.size == 0
 
 
 async def test_a_head_request_that_is_refused_tells_no_size(

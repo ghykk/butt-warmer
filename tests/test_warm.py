@@ -415,7 +415,7 @@ async def test_a_method_that_worked_before_comes_back_after_a_while(
     asked_with_head = [len(fake.sent("HEAD", file.url)) for file in files]
     assert asked_with_head == [1, 1, 1, 0, 0, 1, 1]
     assert totals.transferred == 500
-    [record] = caplog.records
+    [record] = logged(caplog)
     assert record.levelno == logging.WARNING
     assert record.getMessage() == (
         "Artifactory did not cache 3 files in a row after a HEAD request, which it "
@@ -434,7 +434,7 @@ async def test_a_head_request_that_never_did_anything_is_given_up_for_good(
     assert totals.warmed == 4
     assert await state.method_verdicts() == {Method.HEAD: False}
     assert [len(fake.sent("HEAD", file.url)) for file in files] == [1, 1, 1, 0]
-    [record] = caplog.records
+    [record] = logged(caplog)
     assert record.levelno == logging.WARNING
     assert record.getMessage() == (
         "Artifactory does not cache a file after a HEAD request. It is left out "
@@ -448,10 +448,10 @@ async def test_what_the_methods_do_is_logged_when_it_is_found_out(
     caplog.set_level(logging.INFO, logger="artiwarm")
     fake.caching = {Method.RANGE, Method.STREAM}
     await run(*medium(fake, 4))
-    logged = [(record.levelno, record.getMessage()) for record in caplog.records]
+    told = [(record.levelno, record.getMessage()) for record in logged(caplog)]
     no_use = "Artifactory does not cache a file after"
     left_out = "It is left out from now on; artiwarm probe tests it afresh."
-    assert logged == [
+    assert told == [
         (logging.INFO, "Artifactory caches a file after a one-byte range request."),
         # Every file went through the HEAD request, so losing it costs something.
         (logging.WARNING, f"{no_use} a HEAD request. {left_out}"),
@@ -675,6 +675,36 @@ async def test_a_size_is_asked_for_first_where_that_fetches_nothing(
     assert len(fake.sent("HEAD", large.url)) == 1
     assert not fake.sent("GET", large.url)
     assert totals.transferred == 100
+
+
+async def test_whatever_request_fetches_a_file_can_tell_its_size(
+    fake: FakeArtifactory, run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A second for this file, where the other tests give Artifactory no time.
+    monkeypatch.setattr("artiwarm.warm.ASSUMED_BYTES_PER_SECOND", MIB)
+    fake.caching = {Method.RANGE}
+    fake.settle_lookups = 2
+    [file] = medium(fake, 1)
+    warmer = run.warmer(forced=Method.RANGE, limits={"max_file_gib": 0.5 * MIB / GIB})
+    totals = await warmer.run(feed(file.item(size=0)))
+    # The answer to the range request told the size. That is why the tool
+    # waited long enough for the file, and how it knows the file is too big.
+    assert (totals.warmed, totals.failed, totals.oversized) == (1, 0, 1)
+    assert not fake.sent("HEAD", file.url)
+
+
+async def test_a_size_that_no_answer_states_is_taken_from_the_cache(
+    fake: FakeArtifactory, run: Run
+) -> None:
+    fake.tells_sizes = False
+    files = medium(fake, 3)
+    unsized = [file.item(size=0) for file in files]
+    totals = await run(
+        *unsized, max_file_gib=0.5 * MIB / GIB, gib_per_run=1.5 * MIB / GIB
+    )
+    assert (totals.warmed, totals.warmed_bytes) == (2, 2 * MIB)
+    assert totals.oversized == 2
+    assert totals.stop_reason.startswith("the size limit")
 
 
 async def test_a_refused_file_is_recorded_and_left_for_later(
@@ -1023,6 +1053,36 @@ async def test_probing_learns_sizes_with_head_once_that_is_harmless(
     }
     assert trials[0].size == 100
     assert trials[3].size == MIB
+
+
+async def test_probing_cannot_test_the_rest_where_asking_for_a_size_fetches_the_file(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    fake.caching = set(Method)
+    files = medium(fake, 4)
+    items = [file.item(size=0) for file in files]
+    trials = await probe(art, feed(*items), every=True)
+    assert outcome(trials) == {Method.HEAD: True} | dict.fromkeys(list(Method)[1:])
+    reason = (
+        "not tested: the index gives no file sizes, and a HEAD request for one "
+        "makes this Artifactory fetch the file"
+    )
+    assert [trial.detail for trial in trials[1:]] == [reason] * 4
+    # Nothing but the first file was asked for.
+    assert [fake.holds(file) for file in files] == [True, False, False, False]
+    assert len(fake.sent("HEAD", "/api/pypi/")) == 1
+    assert not fake.sent("GET", "/api/pypi/")
+
+
+async def test_probing_blames_the_files_where_the_index_gives_their_sizes(
+    fake: FakeArtifactory, art: Artifactory
+) -> None:
+    fake.caching = set(Method)
+    first, unsized, *rest = small(fake, 4)
+    trials = await probe(art, feed(first, unsized.item(size=0), *rest), every=True)
+    assert outcome(trials) == {Method.HEAD: True} | dict.fromkeys(list(Method)[1:])
+    reason = "not tested: no suitable uncached file found"
+    assert [trial.detail for trial in trials[1:]] == [reason] * 4
 
 
 async def test_a_sync_api_that_sends_the_file_is_no_gain(

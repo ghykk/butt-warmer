@@ -87,8 +87,17 @@ class _FileInfo(BaseModel):
 
 
 def _stated_size(response: httpx.Response) -> int:
-    """Return the file size that a response states, or 0 if it states none."""
-    length = response.headers.get("Content-Length", "")
+    """Return the file size that an answer states, or 0 if it states none.
+
+    Only a success states one: the length of a refusal is that of its text.
+    """
+    if not response.is_success:
+        return 0
+    if response.status_code == httpx.codes.PARTIAL_CONTENT:
+        # "bytes 0-0/52301": the length of the whole file follows the slash.
+        length = response.headers.get("Content-Range", "").rpartition("/")[2]
+    else:
+        length = response.headers.get("Content-Length", "")
     return int(length) if length.isdecimal() else 0
 
 
@@ -258,8 +267,7 @@ class Artifactory:
     async def _head(self, url: str) -> Attempt:
         """Ask for a file's headers, which Artifactory may answer by fetching it.
 
-        The answer may then take as long as the fetch does. Only a success
-        states the file's size: the length of a refusal is that of its text.
+        The answer may then take as long as the fetch does.
         """
         response = await self.http.request(
             "HEAD",
@@ -268,8 +276,7 @@ class Artifactory:
             retries=FETCH_RETRIES,
             read_timeout=self.cfg.warm_timeout_seconds,
         )
-        size = _stated_size(response) if response.is_success else 0
-        return Attempt(response.status_code, size=size)
+        return Attempt(response.status_code, size=_stated_size(response))
 
     async def _get(
         self, url: str, *, read: bool = True, first_byte_only: bool = False
@@ -296,7 +303,7 @@ class Artifactory:
             if response.is_success and read and (partial or not first_byte_only):
                 async for chunk in response.aiter_bytes():
                     received += len(chunk)
-            return Attempt(response.status_code, received)
+            return Attempt(response.status_code, received, _stated_size(response))
 
     async def _sync(self, key: str) -> Attempt:
         """Use the Artifact Sync Download API, which returns no file content.

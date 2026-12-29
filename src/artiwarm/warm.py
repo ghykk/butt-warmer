@@ -40,6 +40,11 @@ LOGGED_FAILURES: Final = 20
 SETTLE_SECONDS: Final = 15.0
 ASSUMED_BYTES_PER_SECOND: Final = 2 * MIB
 
+NO_FILE: Final = "not tested: no suitable uncached file found"
+NO_SIZES: Final = (
+    "not tested: the index gives no file sizes, and a HEAD request for one "
+    "makes this Artifactory fetch the file"
+)
 LABELS: Final = {
     Method.HEAD: "a HEAD request",
     Method.SYNC: "the sync download API",
@@ -334,7 +339,8 @@ class Warmer:
         Args:
             item: The file.
             size: Its size, for which room is claimed, or 0 if the index gave
-                none. Then the first answer tells it, and it is claimed late.
+                none. Then the first answer that states it tells it, or else
+                the cache does, and room is claimed late.
 
         Returns:
             The file as the cache holds it, or None, and the last answer.
@@ -349,13 +355,13 @@ class Warmer:
                 attempt = await self.art.fetch(method, item.key, item.url)
                 self.totals.transferred += attempt.received
                 if not size and attempt.size:
-                    size = attempt.size
-                    self._claimed += size
-                    if self._too_large(size):
-                        self.totals.oversized += 1
+                    size = self._claim_late(attempt.size)
                 patience = self._patience(method, size, attempt)
                 cached = await self.art.wait_cached(item.key, patience)
                 if cached is not None:
+                    if not size:
+                        # Not even the answer told the size. The cache does.
+                        size = self._claim_late(cached.size)
                     await self._learn(method, cached.size, worked=True)
                     for earlier in missed:
                         await self._learn(earlier, cached.size, worked=False)
@@ -375,6 +381,20 @@ class Warmer:
         if attempt.ok:
             self._count_unseen(tried[-1])
         return None, attempt
+
+    def _claim_late(self, size: int) -> int:
+        """Take room for a file whose size came out only after it was asked for.
+
+        By then it is too late to leave a file out, so one over the cap is
+        counted instead.
+
+        Returns:
+            The size.
+        """
+        self._claimed += size
+        if self._too_large(size):
+            self.totals.oversized += 1
+        return size
 
     def _untried(self, size: int, tried: Sequence[Method]) -> Method | None:
         """Return the next method for a file, or None when none is left.
@@ -554,6 +574,8 @@ async def probe(
     trials: list[Trial] = []
     pending = list(Method)
     lookups = 0
+    # Files passed over since the last trial, by whether the index gave a size.
+    sized = unsized = 0
     async with aclosing(items):
         async for item in items:
             lookups += 1
@@ -566,14 +588,20 @@ async def probe(
                 if trial is not None:
                     trials.append(trial)
                     del pending[0]
+                    sized = unsized = 0
                     if trial.works and not every:
                         pending.clear()
+                elif item.size:
+                    sized += 1
+                else:
+                    unsized += 1
             if not pending or lookups >= PROBE_LOOKUPS:
                 break
-    trials += [
-        Trial(method, "", 0, None, "not tested: no suitable uncached file found")
-        for method in pending
-    ]
+    # Where a HEAD request fetches a file, nobody may ask for a size: the
+    # method under test would get the credit for what the question did.
+    head_fetches = any(trial.method is Method.HEAD and trial.works for trial in trials)
+    detail = NO_SIZES if head_fetches and unsized and not sized else NO_FILE
+    trials += [Trial(method, "", 0, None, detail) for method in pending]
     return trials
 
 

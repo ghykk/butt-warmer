@@ -79,8 +79,11 @@ on:
 What was learned is kept in the state file. `artiwarm probe` tests the methods on
 purpose, each on its own uncached file, prints what happened and replaces what was
 learned. Use it to see what your server does before the first run, or to give a
-method that was ruled out another chance. `artifactory.method` in the
-configuration overrides all of this.
+method that was ruled out another chance. It stops at the first method that
+works, and `--all` makes it go on. Where `head` works and the index gives no
+sizes, there is nothing to go on with: the other methods are tested on files of 1
+to 8 MiB, and asking for a file's size would fetch the file. `artifactory.method`
+in the configuration overrides all of this.
 
 Where nothing but `stream` works, the files travel to the machine running
 `artiwarm` and are thrown away there. That costs bandwidth between the two, so run
@@ -226,14 +229,15 @@ records it again.
 - A file that a policy refuses (HTTP 403, as curation or Xray do) is recorded as
   failed and retried later. Nothing gets around it.
 - Artifactory's HTML index pages carry no file sizes. `plan` then shows the size
-  as unknown, and a run learns each size from the answer to the `HEAD` request
-  that also makes Artifactory fetch the file. So `gib_per_run` stops such a run
-  once the limit is passed, not before, and `max_file_gib` cannot keep a file
-  out: the run says how many files over the limit it asked for. Both limits hold
-  where the index gives sizes. According to JFrog that takes the Simple JSON
-  Format, which an administrator can turn on from Artifactory 7.132. They also
-  hold where a `HEAD` request was seen to fetch nothing, since the tool then asks
-  for the size first.
+  as unknown, and a run learns each size from the answer to the very request
+  that makes Artifactory fetch the file, which is a `HEAD` request unless you
+  set another method. So `gib_per_run` stops such a run once the limit is
+  passed, not before, and `max_file_gib` cannot keep a file out: the run says
+  how many files over the limit it asked for. Both limits hold where the index
+  gives sizes. According to JFrog that takes the Simple JSON Format, which an
+  administrator can turn on from Artifactory 7.132. They also hold where a
+  `HEAD` request was seen to fetch nothing, since the tool then asks for the
+  size first.
 - The plan holds what installing each package needs today. A project of yours that
   pins an older version of a dependency is only covered through its own
   requirements file.
