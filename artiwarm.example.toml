@@ -42,10 +42,12 @@ repo = "pypi-remote"
 # files_url = "https://files.pythonhosted.org/packages"
 
 [limits]
-# A run stops at whichever of the first three it reaches first.
+# A run stops at whichever of the first three it reaches first, and the next
+# run carries on from there. 0 is no limit: with gib_per_run and files_per_run
+# at 0, one run goes through everything the tiers select.
 # gib_per_run = 50       # newly cached data
 # files_per_run = 5000   # fetched files
-# minutes_per_run = 0    # 0 is no limit
+# minutes_per_run = 0
 # Leave larger files out, such as GPU wheels of several GiB. 0 is no limit.
 # This needs an index that gives file sizes, which Artifactory's HTML pages do
 # not: see "Limits worth knowing" in the README.
