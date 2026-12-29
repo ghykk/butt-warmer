@@ -5,8 +5,7 @@ name: CI
 
 on:
   # No "branches" filter on purpose. A pull request stacked on another one targets
-  # that one's branch, not master, and is checked like any other. Each run tests
-  # the pull request merged into the branch it targets at that moment.
+  # that one's branch, not master, and is checked like any other.
   pull_request:
   push:
     branches: [master]
@@ -34,6 +33,14 @@ env:
 #
 # setup-uv installs the newest uv that the pinned action carries a checksum
 # for, so the uv version changes only when the pin does.
+#
+# Every job checks out the pull request's own commit. By default GitHub hands a
+# job a trial merge of that commit into the branch the pull request targets,
+# while the result is recorded on the commit alone. Such a result stops being
+# true when the target branch gets new commits or the pull request is pointed at
+# another branch, and it stays green. Tested this way, a result says that this
+# commit passed, whatever happens around it. Whether the commit contains the
+# newest master is for the rule on master to demand before anything merges.
 
 jobs:
   lint:
@@ -46,6 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -96,6 +104,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -142,13 +151,15 @@ jobs:
           # macos-latest asks for: since November 2026 a job can wait 15 minutes
           # for one and then be cancelled, which fails the whole run. This is the
           # same macOS on the other processor, and what the tests need is macOS.
-          # Go back to macos-latest when the shortage is over.
+          # Go back to macos-latest when the shortage is over:
+          # https://github.com/actions/runner-images/issues/15291
           - { os: macos-26-intel, python: "3.11" }
           - { os: macos-26-intel, python: "3.15" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -184,6 +195,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -212,6 +224,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -237,6 +250,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -261,6 +275,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -289,6 +304,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: latest-known
@@ -321,6 +337,15 @@ jobs:
             echo "::error::The newest actionlint is ${newest:-unknown, the lookup failed}. Update ACTIONLINT_VERSION and ACTIONLINT_SHA256."
             exit 1
           fi
+      - name: Every job checks out the commit itself
+        # A checkout without that "ref" would test GitHub's trial merge instead.
+        if: ${{ !cancelled() }}
+        run: >-
+          yq --exit-status
+          '[.jobs[].steps[] | select((.uses // "") | test("^actions/checkout@"))
+          | ((.with.ref // "") | contains("github.event.pull_request.head.sha || github.sha"))]
+          | (length > 0 and all)'
+          .github/workflows/ci.yml
       - name: The "All checks" job waits for every other job
         # A job that is missing from its "needs" could fail without failing it.
         if: ${{ !cancelled() }}
@@ -328,8 +353,9 @@ jobs:
 
   all:
     name: All checks
-    # The one status to require on the default branch. It fails when any job
-    # above failed, was cancelled or was skipped.
+    # The one status to require on the default branch. It fails unless every job
+    # above succeeded: when one failed, was cancelled, was skipped or never got
+    # a machine to run on.
     if: ${{ always() }}
     needs: [lint, types, test, coverage, package, licences, audit, workflows]
     runs-on: ubuntu-latest
