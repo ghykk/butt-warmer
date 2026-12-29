@@ -1,0 +1,56 @@
+# Copy to artiwarm.toml and adjust. Paths are relative to this file.
+
+[artifactory]
+url  = "https://artifactory.example.com/artifactory"
+repo = "pypi-remote"            # the remote (pull-through) repository itself, not a virtual one
+# cache_repo = "pypi-remote-cache"   # default: <repo>-cache
+# method = "auto"               # auto | sync | head | stream. "auto" uses what `artiwarm probe` found.
+# ca_bundle = "/etc/ssl/corp-ca.pem"
+# Credentials come from the environment, never from this file:
+#   ARTIFACTORY_TOKEN, or ARTIFACTORY_USER + ARTIFACTORY_PASSWORD. Neither set means anonymous.
+
+[pypi]
+# If this machine can reach pypi.org directly, the tool uses it to read wheel
+# dependency metadata (a few kB per release) when Artifactory does not serve it.
+# Set to false if only Artifactory may talk to the internet.
+fallback = true
+
+[limits]
+gib_per_run     = 50      # stop a run after this much newly cached data
+files_per_run   = 5000
+minutes_per_run = 0       # 0 = no time limit
+max_file_gib    = 0       # 0 = no limit; e.g. 1 keeps multi-GiB GPU wheels out
+downloads       = 4       # files Artifactory fetches at the same time
+recheck_days    = 14      # how long a "cached" record is trusted before asking Artifactory again
+
+# exclude = ["some-project"]          # never cache these, even as dependencies
+# top_packages = "top-pypi.json"      # newer popularity list; default is the bundled one
+
+# Tiers are worked through in order, and inside a tier the most popular project
+# comes first. A run that hits a limit stops, and the next run carries on, so
+# the cache grows from the most useful files outwards. To expand, raise `top`,
+# add Python versions or platforms, or add a tier.
+
+[[tier]]
+name      = "core"
+pythons   = ["3.12", "3.13"]
+platforms = ["linux-x86_64-glibc2.28"]   # RHEL 8 and newer; Ubuntu 22.04 would be glibc2.35
+top       = 1000                         # the 1000 most-downloaded projects
+latest    = 2                            # newest 2 releases of each
+# sdist = "fallback"                     # never | fallback (only when no wheel fits) | always
+# dependencies = true                    # also cache what these releases depend on
+
+[[tier]]
+name         = "our-projects"
+pythons      = ["3.11", "3.12", "3.13"]
+platforms    = ["linux-x86_64-glibc2.28", "windows-amd64"]
+projects     = ["torch", "pandas[excel]", "django>=5,<6"]
+# requirements = ["locks/service-a.txt"]   # pinned files are cached exactly as pinned
+latest       = 1
+
+[[tier]]
+name      = "wide"
+pythons   = ["3.10", "3.11", "3.12", "3.13", "3.14"]
+platforms = ["linux-x86_64-glibc2.28", "linux-aarch64-glibc2.28", "windows-amd64", "macos-14-arm64"]
+top       = 5000
+latest    = 1
