@@ -18,6 +18,8 @@ MUSL = "linux-aarch64-musl1.2"
 MAC = "macos-14-arm64"
 OLD_MAC = "macos-10.13-x86_64"
 WINDOWS = "windows-amd64"
+# More digits than Python turns into a number.
+ABSURD = "9" * 5000
 
 # Each platform as the configuration names it and as the platform tag of a wheel.
 SPELLINGS = [
@@ -169,6 +171,15 @@ def test_an_unknown_python_version_is_an_error(python: str) -> None:
         Target(python, LINUX)
 
 
+@pytest.mark.parametrize("python", ["3.12t", "3.12.4t", "3.7t"])
+def test_a_free_threaded_python_before_3_13_is_an_error(python: str) -> None:
+    with pytest.raises(
+        TargetError,
+        match=re.escape(f"{python!r}; free-threaded builds start with 3.13"),
+    ):
+        Target(python, LINUX)
+
+
 # -- the platform ---------------------------------------------------------------
 
 
@@ -204,6 +215,14 @@ def test_a_platform_may_be_named_by_the_platform_tag_of_a_wheel(
         "windows-ia64",
         "win64",
         "freebsd-14-amd64",
+        # A name with something before or after it.
+        "xlinux-x86_64-glibc2.28",
+        "linux-x86_64-glibc2.28-extra",
+        "linux-x86_64-glibc2.28 ",
+        "linux-x86_64-musl1.2.3",
+        "macos-14-arm64e",
+        "windows-amd64 ",
+        "windows-amd64x",
     ],
 )
 def test_an_unknown_platform_is_an_error_that_names_what_was_written(
@@ -211,6 +230,69 @@ def test_an_unknown_platform_is_an_error_that_names_what_was_written(
 ) -> None:
     with pytest.raises(TargetError, match=re.escape(f"platform {platform!r}")):
         Target("3.12", platform)
+
+
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "x86_64",
+        "i686",
+        "aarch64",
+        "armv7l",
+        "ppc64",
+        "ppc64le",
+        "s390x",
+        "riscv64",
+        "loongarch64",
+    ],
+)
+def test_linux_runs_on_every_architecture_that_wheels_are_built_for(arch: str) -> None:
+    on_glibc = Target("3.12", f"linux-{arch}-glibc2.28")
+    on_musl = Target("3.12", f"musllinux_1_2_{arch}")
+    assert installs(on_glibc, f"cp312-cp312-manylinux_2_28_{arch}")
+    assert installs(on_musl, f"cp312-cp312-musllinux_1_2_{arch}")
+    assert has(on_glibc, "platform_machine", arch)
+    assert has(on_musl, "platform_machine", arch)
+
+
+@pytest.mark.parametrize(
+    ("platform", "meant"),
+    [
+        ("linux-arm64-glibc2.28", "aarch64, not arm64"),
+        ("linux-arm64-musl1.2", "aarch64, not arm64"),
+        ("manylinux_2_28_arm64", "aarch64, not arm64"),
+        ("linux-amd64-glibc2.28", "x86_64, not amd64"),
+        ("musllinux_1_2_amd64", "x86_64, not amd64"),
+    ],
+)
+def test_a_linux_architecture_under_the_name_of_another_system_is_an_error(
+    platform: str, meant: str
+) -> None:
+    told = f"platform {platform!r}; Linux wheels call the architecture {meant}"
+    with pytest.raises(TargetError, match=re.escape(told)):
+        Target("3.12", platform)
+
+
+@pytest.mark.parametrize(
+    ("platform", "arch"),
+    [
+        ("linux-X86_64-glibc2.28", "X86_64"),
+        ("linux-x64-glibc2.28", "x64"),
+        ("linux-x86-musl1.2", "x86"),
+        ("linux-aarch64_be-glibc2.28", "aarch64_be"),
+        ("manylinux2014_armv8l", "armv8l"),
+        ("musllinux_1_2_sparc64", "sparc64"),
+    ],
+)
+def test_a_linux_architecture_without_wheels_is_an_error_that_lists_the_known_ones(
+    platform: str, arch: str
+) -> None:
+    with pytest.raises(TargetError) as raised:
+        Target("3.12", platform)
+    message = str(raised.value)
+    assert f"platform {platform!r}" in message
+    assert "x86_64, i686, aarch64, armv7l, ppc64, ppc64le, s390x, riscv64" in message
+    assert message.endswith(f"loongarch64, not {arch}")
 
 
 def test_a_target_is_shown_as_it_was_written() -> None:
@@ -434,6 +516,22 @@ def test_requires_python_is_decided_by_the_complete_version(
         ] == supported
 
 
+@pytest.mark.parametrize(
+    "requires_python",
+    [f">={ABSURD}", f"=={ABSURD}.*", f">=3.8,!={ABSURD}"],
+    ids=[">=absurd", "==absurd.*", ">=3.8,!=absurd"],
+)
+def test_a_requires_python_that_python_refuses_to_read_limits_nothing(
+    requires_python: str,
+) -> None:
+    target = Target("3.12", LINUX)
+    stated = SpecifierSet(requires_python)
+    for _ in range(2):
+        assert [
+            interpreter.supports(stated) for interpreter in target.interpreters
+        ] == [True, True]
+
+
 # -- environment markers --------------------------------------------------------
 
 
@@ -552,15 +650,99 @@ def test_a_marker_that_no_extra_asked_for_satisfies_does_not_apply(
     assert not interpreter.applies(Marker(marker), extras(*asked))
 
 
+def test_one_interpreter_answers_each_question_for_its_own_extras() -> None:
+    [interpreter] = Target("3.12.4", LINUX).interpreters
+    marker = Marker('extra == "a"')
+    asked = [(), ("a",), ("b",), ("a",), (), ("a", "b"), ("b", "c")]
+    assert [interpreter.applies(marker, extras(*names)) for names in asked] == [
+        False,
+        True,
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]
+
+
+@pytest.mark.parametrize("name", ["platform_release", "platform_version"])
+@pytest.mark.parametrize(
+    "operator", ["==", "!=", "<", "<=", ">", ">=", "~=", "===", "in", "not in"]
+)
+def test_a_comparison_of_the_release_of_the_system_leaves_the_decision_to_the_rest(
+    name: str, operator: str
+) -> None:
+    target = Target("3.12", MAC)
+    for comparison in (f'{name} {operator} "5.0"', f'"5.0" {operator} {name}'):
+        assert answers(target, comparison) == [True, True]
+        assert answers(target, f'os_name == "posix" and {comparison}') == [True, True]
+        assert answers(target, f'os_name == "nt" or {comparison}') == [True, True]
+        assert answers(target, f'os_name == "nt" and {comparison}') == [False, False]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        'platform_release >= "20.0"',
+        'platform_release != "5.0"',
+        '"Ubuntu" in platform_version',
+        "platform_release == platform_version",
+        'sys_platform == "darwin" and platform_release >= "25.0"',
+        'sys_platform == "win32" or platform_version == "x"',
+        'os_name == "nt" or (platform_release < "5" and os_name == "posix")',
+        "os_name != 'the \"platform_release\"' and platform_release > '1'",
+    ],
+)
+def test_a_requirement_that_only_the_release_of_the_system_could_rule_out_is_needed(
+    marker: str,
+) -> None:
+    assert answers(Target("3.12", MAC), marker) == [True, True]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        'sys_platform == "win32" and platform_release >= "10"',
+        'platform_release >= "10" and (os_name == "nt" or "a" in os_name)',
+        '(platform_release < "5" or os_name == "posix") and os_name == "nt"',
+        # A text with a quotation mark in it, which packaging writes in the other.
+        'os_name == "nt" and platform_release == \'the "release"\'',
+        '\'the "version"\' in platform_version and os_name == "nt"',
+        # A text that only names the release is a text like any other.
+        'os_name == "platform_release"',
+        '"platform_version == " in sys_platform',
+        'os_name == "platform_release >= " or os_name == "nt"',
+        "os_name == 'the \"platform_release\"' and platform_release > '1'",
+    ],
+)
+def test_a_requirement_that_the_rest_of_its_marker_rules_out_is_not_needed(
+    marker: str,
+) -> None:
+    assert answers(Target("3.12", MAC), marker) == [False, False]
+
+
+def test_extras_still_decide_a_marker_about_the_release_of_the_system() -> None:
+    [interpreter] = Target("3.12.4", MAC).interpreters
+    marker = Marker('extra == "a" and platform_release >= "20.0"')
+    assert interpreter.applies(marker, extras("a"))
+    assert interpreter.applies(marker, extras("a", "b"))
+    assert not interpreter.applies(marker, extras("b"))
+    assert not interpreter.applies(marker)
+
+
 @pytest.mark.parametrize(
     "marker",
     [
         # No such comparison of two texts.
         'os_name ~= "posix"',
-        'platform_version ~= "22.04"',
+        'sys_platform ~= "linux"',
         # Names that only mean something in a lock file.
         '"docs" in extras',
         '"dev" in dependency_groups',
+        # A number that Python refuses to read.
+        pytest.param(f'python_version == "{ABSURD}"', id="python_version == absurd"),
+        pytest.param(f'python_full_version > "{ABSURD}"', id="full version > absurd"),
+        pytest.param(f'"{ABSURD}" < implementation_version', id="absurd < version"),
     ],
 )
 def test_a_marker_that_cannot_be_decided_counts_as_needed(marker: str) -> None:

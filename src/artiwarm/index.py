@@ -3,6 +3,8 @@
 
 """A project's page in the Simple Repository API (PEP 503 HTML, PEP 691 JSON)."""
 
+import re
+import threading
 import warnings
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -11,24 +13,45 @@ from typing import Final
 from urllib.parse import unquote, urljoin, urlsplit
 
 from mousebender import simple
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.specifiers import SpecifierSet
 from packaging.tags import Tag
 from packaging.utils import (
     BuildTag,
-    InvalidWheelFilename,
     NormalizedName,
     canonicalize_name,
     parse_wheel_filename,
 )
-from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, ConfigDict, Field
+from packaging.version import Version
+from pydantic import BaseModel, ConfigDict, Field, OnErrorOmit
 
 ACCEPT: Final = simple.ACCEPT_SUPPORTED
 
 _JSON: Final = "application/vnd.pypi.simple.v1+json"
-_SDIST_EXTENSIONS: Final = (".tar.gz", ".zip")
+# Every archive format that pip installs an sdist from.
+_SDIST_EXTENSIONS: Final = (
+    ".tar.gz",
+    ".tgz",
+    ".tar",
+    ".zip",
+    ".tar.bz2",
+    ".tbz",
+    ".tar.xz",
+    ".txz",
+    ".tlz",
+    ".tar.lz",
+    ".tar.lzma",
+)
 # name-version-python-abi-platform, with an optional build tag after the version.
 _WHEEL_PARTS: Final = (5, 6)
+_WITH_BUILD_TAG: Final = 6
+# What a path is made of when urljoin has nothing to do but append it: letters,
+# digits and the punctuation of file names. Where its dots and slashes stand is
+# looked at separately.
+_PLAIN_PATH: Final = re.compile(r"[\w.~%+!/-]+", re.ASCII)
+# warnings.catch_warnings() swaps the filters of the whole process. Two threads
+# that are inside it at once can leave their filter behind for good or lose it
+# too early, and the catalog parses several pages at a time in threads.
+_WARNING_FILTERS: Final = threading.Lock()
 
 
 class IndexFormatError(ValueError):
@@ -41,7 +64,7 @@ class DistFile:
 
     Attributes:
         filename: The file name, which also names the project and the version.
-        url: The absolute download URL, without the hash fragment.
+        url: The absolute download URL, without a fragment.
         version: The release the file belongs to.
         requires_python: The page's ``Requires-Python`` for the file, if valid.
         sha256: The file's digest, or "" when the page gives none.
@@ -111,19 +134,24 @@ UNAVAILABLE: Final = Releases({}, (), 0)
 
 
 class _File(BaseModel):
-    """The fields of a PEP 691 file entry that are used here."""
+    """The fields of a PEP 691 file entry that are used here.
+
+    A field that may be missing may also be null, which states as little.
+    """
 
     model_config = ConfigDict(populate_by_name=True)
 
     filename: str
     url: str
-    hashes: dict[str, str] = {}
+    hashes: dict[str, str] | None = None
     requires_python: str | None = Field(default=None, alias="requires-python")
     size: int | None = None
-    yanked: bool | str = False
-    core_metadata: bool | dict[str, str] = Field(default=False, alias="core-metadata")
-    dist_info_metadata: bool | dict[str, str] = Field(
-        default=False, alias="dist-info-metadata"
+    yanked: bool | str | None = None
+    core_metadata: bool | dict[str, str] | None = Field(
+        default=None, alias="core-metadata"
+    )
+    dist_info_metadata: bool | dict[str, str] | None = Field(
+        default=None, alias="dist-info-metadata"
     )
 
 
@@ -132,10 +160,10 @@ class _Meta(BaseModel):
 
 
 class _Page(BaseModel):
-    """A PEP 691 project page."""
+    """A PEP 691 project page, without the entries that are not valid."""
 
     meta: _Meta = _Meta()
-    files: list[_File]
+    files: list[OnErrorOmit[_File]]
 
 
 @lru_cache(maxsize=50_000)
@@ -143,7 +171,9 @@ def _wheel_name(filename: str) -> tuple[BuildTag, frozenset[Tag]]:
     """Return a wheel's build tag and tags; no tags for a name that is not valid."""
     try:
         _, _, build, tags = parse_wheel_filename(filename)
-    except (InvalidWheelFilename, InvalidVersion):
+    except ValueError:
+        # packaging's own errors for a name or version that is not valid, and
+        # Python's for a number with thousands of digits.
         return (), frozenset()
     return build, tags
 
@@ -164,8 +194,18 @@ def parse(
 ) -> Releases:
     """Read a project page into releases.
 
-    Files that are named for another project, that are in a retired format or
-    whose version is not valid are left out, as pip leaves them out.
+    A file is left out when it is named for another project, when it is neither
+    a wheel nor an sdist in an archive format that pip installs (eggs and
+    Windows installers are retired), when its version or build tag cannot be
+    read, or when its URL has a character that cannot be printed (httpx refuses
+    to request a URL with a control character).
+
+    An entry of a JSON page is left out as well when it has no file name or no
+    URL, a field of the wrong type, or a URL that Python cannot parse; a field
+    that is null counts as not stated. The links of an HTML page are read by
+    mousebender, for which one link that cannot be read makes the page
+    unreadable. A ``<base href>`` element is not honoured there: links are
+    always resolved against ``base_url``, and no known index writes one.
 
     Args:
         body: The response body.
@@ -174,14 +214,16 @@ def parse(
         project: The normalized name of the project the page is for.
 
     Raises:
-        IndexFormatError: The page is in no format this tool reads.
+        IndexFormatError: The page is in no format this tool reads: JSON that
+            cannot be read or has no list of files, HTML with a link that
+            cannot be read, or a version of the API other than 1.x.
     """
     mime = content_type.partition(";")[0].strip().lower()
     try:
         if mime == _JSON:
             page = _Page.model_validate_json(body)
         else:
-            with warnings.catch_warnings():
+            with _WARNING_FILTERS, warnings.catch_warnings():
                 # A newer minor version only adds fields (PEP 629).
                 warnings.simplefilter("ignore", simple.APIVersionWarning)
                 details = simple.from_project_details_html(body, project)
@@ -222,20 +264,42 @@ def _dist_files(
         version = versions[text]
         if version is None:
             continue
-        metadata = entry.core_metadata or entry.dist_info_metadata
+        href, _, fragment = entry.url.partition("#")
+        try:
+            url = absolute(href)
+        except ValueError:
+            continue  # no URL to Python, such as a host with half a bracket
+        if not url.isprintable():
+            continue  # httpx refuses to request it
+        metadata = entry.core_metadata
+        if metadata is None:
+            # The name from before PEP 714 counts only without the newer one.
+            metadata = entry.dist_info_metadata
         yield DistFile(
             filename=entry.filename,
-            url=absolute(entry.url),
+            url=url,
             version=version,
             requires_python=_requires_python(entry.requires_python or ""),
-            sha256=entry.hashes.get("sha256", ""),
+            sha256=_sha256(entry.hashes, fragment),
             size=entry.size or 0,
-            yanked=entry.yanked is not False,
+            yanked=bool(entry.yanked),
             has_metadata=bool(metadata),
             metadata_sha256=(
                 metadata.get("sha256", "") if isinstance(metadata, dict) else ""
             ),
         )
+
+
+def _sha256(hashes: Mapping[str, str] | None, fragment: str) -> str:
+    """Return a file's digest from its entry, or else from its URL's fragment.
+
+    A link in HTML carries the digest as "#sha256=<digest>" (PEP 503), and a
+    JSON page may write its URLs the same way.
+    """
+    if hashes and (digest := hashes.get("sha256")):
+        return digest
+    name, _, digest = fragment.partition("=")
+    return digest if name.lower() == "sha256" else ""
 
 
 def _version_text(filename: str, project: NormalizedName) -> str | None:
@@ -246,9 +310,14 @@ def _version_text(filename: str, project: NormalizedName) -> str | None:
     """
     if filename.endswith(".whl"):
         parts = filename.split("-")
-        if len(parts) in _WHEEL_PARTS and canonicalize_name(parts[0]) == project:
-            return parts[1]
-        return None
+        if len(parts) not in _WHEEL_PARTS or canonicalize_name(parts[0]) != project:
+            return None
+        if len(parts) == _WITH_BUILD_TAG and not _wheel_name(filename)[1]:
+            # A build tag starts with a number, which Python refuses to read
+            # when it has thousands of digits. A name with a build tag is
+            # therefore read here already, not when its tags are first needed.
+            return None
+        return parts[1]
     for extension in _SDIST_EXTENSIONS:
         if filename.endswith(extension):
             stem = filename.removesuffix(extension)
@@ -261,7 +330,9 @@ def _version_text(filename: str, project: NormalizedName) -> str | None:
 def _version(text: str) -> Version | None:
     try:
         return Version(text)
-    except InvalidVersion:
+    except ValueError:
+        # packaging's InvalidVersion, or Python's error for a number with
+        # thousands of digits.
         return None
 
 
@@ -270,28 +341,42 @@ def _requires_python(text: str) -> SpecifierSet | None:
     if not text:
         return None
     try:
-        return SpecifierSet(text)
-    except InvalidSpecifier:
+        stated = SpecifierSet(text)
+        # packaging reads the versions when they are first needed. Needing them
+        # here keeps a number with thousands of digits, which Python refuses to
+        # read, from raising when the file is compared or hashed later.
+        hash(stated)
+    except ValueError:
         return None  # pip ignores a value it cannot read as well
+    return stated
 
 
 def _url_joiner(base_url: str) -> Callable[[str], str]:
     """Return urljoin for thousands of links that differ only in their last part.
 
-    Artifactory links every file as "../../packages/<hash path>/<file>". The
-    leading dots are resolved once per distinct prefix and the rest appended.
+    Artifactory links every file as "../../packages/<hash path>/<file>" and PyPI
+    as "https://files.pythonhosted.org/packages/<hash path>/<file>". The prefix
+    of such a link, its leading dots or its host, is resolved once per distinct
+    prefix and the path of plain names that follows is appended. Every other
+    link takes the general route, so the result is urljoin's for any link.
+
+    The returned function raises ValueError where urljoin does: for a link that
+    is no URL to Python.
     """
     prefixes: dict[str, str] = {}
 
     def absolute(href: str) -> str:
         if href.startswith(("https://", "http://")):
-            return href
-        cut = 0
-        while href.startswith(("../", "./"), cut):
-            cut = href.index("/", cut) + 1
+            # Up to the slash that ends the host; nothing where there is none.
+            cut = href.find("/", href.index("://") + 3) + 1
+        else:
+            cut = 0
+            while href.startswith(("../", "./"), cut):
+                cut = href.index("/", cut) + 1
         rest = href[cut:]
-        unusual = not rest or rest.startswith((".", "/", "?", "#"))
-        if unusual or "/." in rest or ":" in rest.partition("/")[0]:
+        dots = rest.startswith(".") or "/." in rest
+        empty_name = rest.startswith("/") or "//" in rest
+        if dots or empty_name or _PLAIN_PATH.fullmatch(rest) is None:
             return urljoin(base_url, href)  # anything unusual takes the general route
         prefix = href[:cut]
         if prefix not in prefixes:

@@ -4,7 +4,14 @@
 """Tests of reading a project's page in the simple index, as HTML and as JSON."""
 
 import json
+import random
+import sys
+import threading
+import warnings
 import weakref
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from urllib.parse import urljoin
 
 import httpx
@@ -17,9 +24,11 @@ from packaging.version import Version
 from artiwarm.index import (
     ACCEPT,
     EMPTY,
+    UNAVAILABLE,
     DistFile,
     IndexFormatError,
     Releases,
+    _url_joiner,
     file_key,
     parse,
 )
@@ -41,6 +50,9 @@ DIGEST = "5e" * 32
 OTHER_DIGEST = "d1" * 32
 WHEEL = "demo-1.0-py3-none-any.whl"
 SDIST = "demo-1.0.tar.gz"
+NEWER_SDIST = "demo-2.0.tar.gz"
+# More digits than Python turns into a number.
+ABSURD = "9" * 5000
 
 
 def link(filename: str, attributes: str = "", fragment: str = "") -> str:
@@ -84,6 +96,36 @@ def names(releases: Releases) -> list[str]:
 def named(filename: str) -> DistFile:
     """Return a file of that name on PyPI."""
     return DistFile(filename, f"{PYPI_FILES}/{FOLDER}/{filename}", Version("1.0"))
+
+
+def made_up_links(count: int) -> list[str]:
+    """Make up links, the same in every run, of which many are ordinary.
+
+    Each is put together from parts of ordinary links and, a third of the time,
+    from parts that give a link another meaning or none.
+    """
+    ordinary = [
+        *("../", "./", "packages/", "ab/", "demo-1.0", ".tar.gz", "-", "_", "%2B"),
+        *("a", "1", "~", "+", "!", "https://files.test/", "http://files.test/"),
+    ]
+    unusual = [
+        *("/", ".", "..", "//", "https://", "http://", "HTTPS://", "files.test", ":"),
+        *(":8080", "?", "#", ";", "=", "&", "@", "[", "]", "\\", " ", "\t", "\n"),
+        *("\x00", "\x7f", "\xa0", "é", ""),
+    ]
+    parts = ordinary * 3 + unusual
+    choose = random.Random(2026)  # noqa: S311 -- no secret: the same links in every run
+    return [
+        "".join(choose.choices(parts, k=choose.randint(1, 6))) for _ in range(count)
+    ]
+
+
+def joined(join: Callable[[str], str], href: str) -> str | None:
+    """Resolve a link, or return None for one that is no URL to Python."""
+    try:
+        return join(href)
+    except ValueError:
+        return None
 
 
 def served(transport: httpx.MockTransport, url: str) -> Releases:
@@ -203,6 +245,36 @@ def test_a_newer_minor_version_of_the_html_format_is_read_without_a_warning() ->
     assert names(read_html(link(SDIST), head=head)) == [SDIST]
 
 
+@pytest.fixture
+def threads_that_switch_all_the_time() -> Iterator[None]:
+    """Let threads take turns after every few instructions, not every 5 ms."""
+    usual = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    yield
+    sys.setswitchinterval(usual)
+
+
+@pytest.mark.usefixtures("threads_that_switch_all_the_time")
+def test_pages_read_in_several_threads_leave_the_warning_filters_alone() -> None:
+    readers, rounds = 8, 20
+    head = '<meta name="pypi:repository-version" content="1.4">'
+    wanted = [f"demo-{number}.0.tar.gz" for number in range(40)]
+    links = [link(filename) for filename in wanted]
+    together = threading.Barrier(readers)
+
+    def read() -> list[list[str]]:
+        together.wait()
+        return [names(read_html(*links, head=head)) for _ in range(rounds)]
+
+    before = list(warnings.filters)
+    with ThreadPoolExecutor(max_workers=readers) as pool:
+        running = [pool.submit(read) for _ in range(readers)]
+        # A warning that got past the filter was raised as an error in its thread.
+        read_by_each = [reader.result() for reader in running]
+    assert read_by_each == [[wanted] * rounds] * readers
+    assert warnings.filters == before
+
+
 @pytest.mark.parametrize(
     "content_type",
     [
@@ -219,12 +291,25 @@ def test_a_page_that_is_not_called_json_is_read_as_html(content_type: str) -> No
 
 
 @pytest.mark.parametrize(
+    "content_type", ["application/json", "application/json; charset=utf-8", "text/json"]
+)
+def test_json_that_is_not_called_a_simple_index_page_is_not_read_as_json(
+    content_type: str,
+) -> None:
+    page = json.dumps({"files": [entry(SDIST)]})
+    # Read as HTML, the text has no links.
+    assert not parse(page, content_type, PAGE_URL, DEMO)
+
+
+@pytest.mark.parametrize(
     "page",
     [
         '<meta name="pypi:repository-version" content="2.0">' + link(SDIST),
         '<meta name="pypi:repository-version" content="one">' + link(SDIST),
         # A fragment that is not a digest of the form name=value.
         link(SDIST, fragment="#sha256"),
+        # A link that is no URL to Python.
+        link(SDIST) + f'<a href="//[/{NEWER_SDIST}">{NEWER_SDIST}</a>',
     ],
 )
 def test_html_that_cannot_be_read_as_an_index_page_is_an_error(page: str) -> None:
@@ -277,6 +362,19 @@ def test_fields_without_a_value_are_as_good_as_left_out() -> None:
     assert file == named(SDIST)
 
 
+def test_fields_that_are_null_are_as_good_as_left_out() -> None:
+    stated = entry(
+        SDIST,
+        requires_python=None,
+        size=None,
+        hashes=None,
+        yanked=None,
+        core_metadata=None,
+        dist_info_metadata=None,
+    )
+    assert only(read_json(stated)) == named(SDIST)
+
+
 def test_fields_that_are_not_used_are_passed_over() -> None:
     page = {
         "meta": {"api-version": "1.4", "project-status": {"status": "archived"}},
@@ -319,6 +417,13 @@ def test_a_json_entry_may_be_withdrawn_with_or_without_a_reason(
     assert only(read_json(entry(SDIST, yanked=yanked))).yanked
 
 
+@pytest.mark.parametrize("yanked", [False, "", None])
+def test_a_json_entry_is_not_withdrawn_by_a_value_that_is_false_or_empty(
+    yanked: object,
+) -> None:
+    assert not only(read_json(entry(SDIST, yanked=yanked))).yanked
+
+
 @pytest.mark.parametrize(
     ("fields", "digest"),
     [
@@ -327,6 +432,7 @@ def test_a_json_entry_may_be_withdrawn_with_or_without_a_reason(
         ({"core_metadata": {"blake2b": DIGEST}}, ""),
         ({"dist_info_metadata": {"sha256": DIGEST}}, DIGEST),
         ({"dist_info_metadata": True}, ""),
+        # The older name counts only where the newer one is missing (PEP 714).
         (
             {
                 "dist_info_metadata": {"sha256": OTHER_DIGEST},
@@ -334,6 +440,8 @@ def test_a_json_entry_may_be_withdrawn_with_or_without_a_reason(
             },
             DIGEST,
         ),
+        ({"dist_info_metadata": {"sha256": DIGEST}, "core_metadata": True}, ""),
+        ({"dist_info_metadata": {"sha256": DIGEST}, "core_metadata": None}, DIGEST),
     ],
 )
 def test_a_json_entry_may_offer_the_metadata_as_a_file_of_its_own(
@@ -346,7 +454,13 @@ def test_a_json_entry_may_offer_the_metadata_as_a_file_of_its_own(
 
 @pytest.mark.parametrize(
     "fields",
-    [{"core_metadata": False}, {"dist_info_metadata": False}],
+    [
+        {"core_metadata": False},
+        {"dist_info_metadata": False},
+        # The newer name decides, also when it says no.
+        {"core_metadata": False, "dist_info_metadata": {"sha256": DIGEST}},
+        {"core_metadata": False, "dist_info_metadata": True},
+    ],
 )
 def test_a_json_entry_may_say_that_there_is_no_metadata_file(
     fields: dict[str, object],
@@ -384,11 +498,7 @@ def test_another_major_version_of_the_json_format_is_an_error(version: str) -> N
         "{}",
         '{"files": "none"}',
         '{"files": {}}',
-        '{"files": ["demo-1.0.tar.gz"]}',
-        '{"files": [{"filename": "demo-1.0.tar.gz"}]}',
-        '{"files": [{"url": "demo-1.0.tar.gz"}]}',
-        '{"files": [{"filename": "demo-1.0.tar.gz", "url": "x", "size": "big"}]}',
-        '{"files": [{"filename": "demo-1.0.tar.gz", "url": "x", "hashes": []}]}',
+        '{"files": null}',
         '{"files": [], "meta": {"api-version": 1}}',
     ],
 )
@@ -397,10 +507,46 @@ def test_json_of_the_wrong_shape_is_an_error(page: str) -> None:
         parse(page, JSON_TYPE, PAGE_URL, DEMO)
 
 
+@pytest.mark.parametrize(
+    "odd",
+    [
+        NEWER_SDIST,
+        None,
+        [],
+        {"filename": NEWER_SDIST},
+        {"url": NEWER_SDIST},
+        {"filename": None, "url": NEWER_SDIST},
+        {"filename": NEWER_SDIST, "url": None},
+        {"filename": NEWER_SDIST, "url": 2},
+        {"filename": NEWER_SDIST, "url": "x", "size": "big"},
+        {"filename": NEWER_SDIST, "url": "x", "hashes": []},
+        {"filename": NEWER_SDIST, "url": "x", "hashes": {"sha256": None}},
+        {"filename": NEWER_SDIST, "url": "x", "yanked": []},
+        {"filename": NEWER_SDIST, "url": "x", "requires-python": 3},
+        {"filename": NEWER_SDIST, "url": "x", "core-metadata": []},
+    ],
+)
+def test_a_json_entry_of_the_wrong_shape_is_passed_over_and_the_others_kept(
+    odd: object,
+) -> None:
+    page = json.dumps({"files": [entry(SDIST), odd, entry(WHEEL)]})
+    assert names(parse(page, JSON_TYPE, PAGE_URL, DEMO)) == [SDIST, WHEEL]
+    alone = json.dumps({"files": [odd]})
+    assert not parse(alone, JSON_TYPE, PAGE_URL, DEMO)
+
+
 # -- both formats ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("stated", ["python 3", ">=3.x", "3.8+"])
+@pytest.mark.parametrize(
+    "stated",
+    [
+        "python 3",
+        ">=3.x",
+        "3.8+",
+        pytest.param(f">={ABSURD}", id="a version that Python refuses to read"),
+    ],
+)
 def test_an_invalid_requires_python_is_ignored_and_the_file_kept(stated: str) -> None:
     in_html = only(read_html(link(SDIST, f'data-requires-python="{stated}"')))
     in_json = only(read_json(entry(SDIST, requires_python=stated)))
@@ -419,6 +565,41 @@ def test_an_invalid_requires_python_is_ignored_and_the_file_kept(stated: str) ->
 )
 def test_an_absolute_url_is_kept_as_it_is(url: str) -> None:
     assert only(read_json(entry(SDIST, url=url))).url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [f"{PYPI_FILES}/{FOLDER}/{SDIST}", f"../../packages/packages/{FOLDER}/{SDIST}"],
+)
+def test_the_digest_is_taken_off_the_url_of_a_json_entry(url: str) -> None:
+    file = only(read_json(entry(SDIST, url=f"{url}#sha256={DIGEST}")))
+    assert file.url == urljoin(PAGE_URL, url)
+    assert file.sha256 == DIGEST
+    assert file.key == f"{FOLDER}/{SDIST}"
+
+
+@pytest.mark.parametrize(
+    ("hashes", "fragment", "digest"),
+    [
+        # The digest that the entry states for itself comes first.
+        ({"sha256": OTHER_DIGEST}, f"#sha256={DIGEST}", OTHER_DIGEST),
+        ({"md5": DIGEST[:32]}, f"#sha256={DIGEST}", DIGEST),
+        ({}, f"#sha256={DIGEST}", DIGEST),
+        (None, f"#SHA256={DIGEST}", DIGEST),
+        # Not a sha256 digest, and still no part of the URL.
+        (None, f"#md5={DIGEST[:32]}", ""),
+        (None, "#egg=demo", ""),
+        (None, "#sha256", ""),
+        (None, "#", ""),
+    ],
+)
+def test_the_fragment_of_a_json_url_is_left_off_and_read_if_it_is_a_digest(
+    hashes: dict[str, str] | None, fragment: str, digest: str
+) -> None:
+    url = f"{PYPI_FILES}/{FOLDER}/{SDIST}"
+    file = only(read_json(entry(SDIST, url=url + fragment, hashes=hashes)))
+    assert file.url == url
+    assert file.sha256 == digest
 
 
 def test_a_relative_url_is_resolved_against_the_url_of_the_page() -> None:
@@ -451,11 +632,31 @@ def test_a_relative_url_is_resolved_against_the_url_of_the_page() -> None:
         f"files/{SDIST}",
         f"files/{SDIST}?download=1",
         f"../../../../../../../../{SDIST}",
+        f"https://files.test/{FOLDER}/{SDIST}",
+        f"http://files.test:8080/{FOLDER}/{SDIST}",
         # What nobody writes, and still has one meaning.
         f"/files/{SDIST}",
         f"//mirror.test/files/{SDIST}",
         f"?file={SDIST}",
-        "#files",
+        f"{SDIST}?",
+        f"files/{SDIST};",
+        f"files//{SDIST}",
+        f"..//{SDIST}",
+        "files//",
+        f" {SDIST}",
+        f"files/ {SDIST}",
+        f"files\t/{SDIST}",
+        f"\n{SDIST}",
+        " ",
+        "https://",
+        "http://",
+        f"https:///files/{SDIST}",
+        f"https:{SDIST}",
+        f"https://files.test//{SDIST}",
+        f"https://files.test/./{SDIST}",
+        f"https://files.test/../{SDIST}",
+        f"https://files.test/{SDIST}?",
+        f"HTTPS://files.test/{SDIST}",
         f"../../files/./{SDIST}",
         f"../../files/../{SDIST}",
         f"files/.hidden/{SDIST}",
@@ -470,11 +671,65 @@ def test_a_relative_url_is_resolved_against_the_url_of_the_page() -> None:
         "",
     ],
 )
-def test_a_relative_url_is_resolved_as_urljoin_resolves_it(
-    page_url: str, href: str
-) -> None:
+def test_a_url_is_resolved_as_urljoin_resolves_it(page_url: str, href: str) -> None:
     file = only(read_json(entry(SDIST, url=href), page_url=page_url))
     assert file.url == urljoin(page_url, href)
+
+
+@pytest.mark.parametrize(
+    "page_url",
+    [
+        PAGE_URL,
+        PAGE_URL.removesuffix("/"),
+        "https://mirror.test",
+        "http://mirror.test:8080/simple//demo/?format=json",
+    ],
+)
+def test_any_link_is_resolved_as_urljoin_resolves_it(page_url: str) -> None:
+    hrefs = made_up_links(4000)
+    absolute = _url_joiner(page_url)
+    assert {href: joined(absolute, href) for href in hrefs} == {
+        href: joined(partial(urljoin, page_url), href) for href in hrefs
+    }
+
+
+def test_every_file_that_a_page_of_made_up_links_lists_can_be_used() -> None:
+    hrefs = made_up_links(4000)
+    releases = read_json(*(entry(SDIST, url=href) for href in hrefs))
+    listed = releases.files[Version("1.0")]
+    assert 0 < len(listed) < len(hrefs)
+    for file in listed:
+        assert file.url.isprintable()
+        assert "#" not in file.url
+        assert file.key == file_key(file.url)
+        assert file.tags == frozenset()
+        assert file.build == ()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # No URL to Python: a host with half a bracket.
+        f"//[/{NEWER_SDIST}",
+        f"https://[files.test/{FOLDER}/{NEWER_SDIST}",
+        f"http://files.test]/{FOLDER}/{NEWER_SDIST}",
+        # Characters that httpx refuses to put into a request.
+        f"files\x00/{NEWER_SDIST}",
+        f"../../packages/packages/\x1b{FOLDER}/{NEWER_SDIST}",
+        f"https://files.test/\x7f/{NEWER_SDIST}",
+        f"{NEWER_SDIST}?file=\x01",
+    ],
+)
+def test_a_file_whose_url_cannot_be_requested_is_passed_over_and_the_others_kept(
+    url: str,
+) -> None:
+    releases = read_json(entry(SDIST), entry(NEWER_SDIST, url=url), entry(WHEEL))
+    assert names(releases) == [SDIST, WHEEL]
+
+
+def test_an_html_link_that_httpx_would_not_request_is_passed_over() -> None:
+    odd = f'<a href="files\x01/{NEWER_SDIST}">{NEWER_SDIST}</a>'
+    assert names(read_html(link(SDIST), odd, link(WHEEL))) == [SDIST, WHEEL]
 
 
 def test_versions_are_listed_newest_first() -> None:
@@ -538,6 +793,15 @@ def test_a_page_without_files_is_a_project_without_releases() -> None:
         assert releases.count == 0
 
 
+def test_a_page_that_could_not_be_read_is_empty_and_not_the_empty_page() -> None:
+    assert not UNAVAILABLE
+    assert UNAVAILABLE.files == {}
+    assert UNAVAILABLE.versions == ()
+    assert UNAVAILABLE.count == 0
+    assert UNAVAILABLE is not EMPTY
+    assert UNAVAILABLE != EMPTY
+
+
 def test_what_is_known_about_a_page_is_kept_for_that_page_alone() -> None:
     first, second = read_json(entry(SDIST)), read_json(entry(SDIST))
     known = weakref.WeakKeyDictionary[Releases, str]()
@@ -562,14 +826,26 @@ def test_what_is_known_about_a_page_is_kept_for_that_page_alone() -> None:
         "demo-latest.tar.gz",
         "demo-latest-py3-none-any.whl",
         "demo-1.0-final.zip",
+        pytest.param(f"demo-{ABSURD}.tar.gz", id="an sdist of an absurd version"),
+        pytest.param(
+            f"demo-{ABSURD}-py3-none-any.whl", id="a wheel of an absurd version"
+        ),
         # Not the name of a wheel.
         "demo-1.0.whl",
         "demo-1.0-py3-none.whl",
         "demo-1.0-1-py3-none-any-extra.whl",
-        # Formats that pip no longer installs, and files that are no packages.
+        "demo-1.0-final-py3-none-any.whl",
+        pytest.param(f"demo-1.0-{ABSURD}-py3-none-any.whl", id="an absurd build tag"),
+        # Formats that pip does not or no longer install, and files that are no
+        # packages.
         "demo-1.0-py3.12.egg",
         "demo-1.0.win-amd64.exe",
         "demo-1.0.win-amd64.msi",
+        "demo-1.0.tar.Z",
+        "demo-1.0.tar.zst",
+        "demo-1.0.TAR.GZ",
+        "demo-1.0.gz",
+        "demo-1.0.rpm",
         "demo-1.0.tar.gz.asc",
         "demo-1.0-py3-none-any.whl.metadata",
     ],
@@ -581,6 +857,24 @@ def test_a_file_that_pip_would_not_install_for_the_project_is_left_out(
     in_html = read_html(link(filename), link(SDIST))
     assert names(in_json) == names(in_html) == [SDIST]
     assert in_json.count == in_html.count == 1
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [
+        *(".tar.gz", ".tgz", ".tar", ".zip", ".tar.bz2", ".tbz"),
+        *(".tar.xz", ".txz", ".tlz", ".tar.lz", ".tar.lzma"),
+    ],
+)
+def test_an_sdist_is_listed_in_every_archive_format_that_pip_installs(
+    extension: str,
+) -> None:
+    filename = f"demo-1.0{extension}"
+    in_json = only(read_json(entry(filename)))
+    in_html = only(read_html(link(filename)))
+    assert in_json.filename == in_html.filename == filename
+    assert in_json.version == in_html.version == Version("1.0")
+    assert not in_json.is_wheel
 
 
 @pytest.mark.parametrize(
@@ -602,6 +896,7 @@ def test_a_file_that_pip_would_not_install_for_the_project_is_left_out(
         ("foo-bar", "foo_bar-1.0.tar.gz", "1.0"),
         ("foo-bar", "Foo.Bar-1.0.zip", "1.0"),
         ("foo-bar", "foo-bar-1.0-1.tar.gz", "1.0.post1"),
+        ("foo-bar", "foo_bar-2.0-rc1.tar.bz2", "2.0rc1"),
         ("foo-bar", "Foo_Bar-1.0-py3-none-any.whl", "1.0"),
         ("a-b-c", "a-b_c-2.0.post-1.tar.gz", "2.0.post1"),
     ],
@@ -675,6 +970,8 @@ def test_the_build_tag_of_a_wheel_orders_by_its_number() -> None:
         "demo-1.0-final-py3-none-any.whl",
         "demo-latest-py3-none-any.whl",
         "de mo-1.0-py3-none-any.whl",
+        pytest.param(f"demo-{ABSURD}-py3-none-any.whl", id="an absurd version"),
+        pytest.param(f"demo-1.0-{ABSURD}-py3-none-any.whl", id="an absurd build tag"),
     ],
 )
 def test_a_wheel_with_a_name_that_is_not_valid_has_no_tags(filename: str) -> None:

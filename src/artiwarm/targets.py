@@ -7,10 +7,11 @@ import re
 from collections.abc import Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Final
 
 from packaging import tags
-from packaging.markers import Marker, UndefinedComparison, UndefinedEnvironmentName
+from packaging.markers import Marker, UndefinedEnvironmentName
 from packaging.specifiers import SpecifierSet
 from packaging.utils import NormalizedName
 from packaging.version import Version
@@ -46,10 +47,37 @@ _LEGACY_MANYLINUX: Final = {17: "manylinux2014", 12: "manylinux2010", 5: "manyli
 _OLDEST_GLIBC_X86: Final = 5
 _OLDEST_GLIBC: Final = 17
 _X86: Final = frozenset({"x86_64", "i686"})
+# The architectures that manylinux and musllinux wheels are built for.
+_LINUX_ARCHS: Final = (
+    "x86_64",
+    "i686",
+    "aarch64",
+    "armv7l",
+    "ppc64",
+    "ppc64le",
+    "s390x",
+    "riscv64",
+    "loongarch64",
+)
+# What Docker, macOS and Windows call two of them.
+_LINUX_ARCH_ELSEWHERE: Final = {"arm64": "aarch64", "amd64": "x86_64"}
 # CPython dropped the "m" ABI flag in 3.8.
 _FIRST_WITHOUT_M: Final = 8
+# The first CPython that has a free-threaded build.
+_FIRST_FREE_THREADED: Final = 13
 # A patch number above any real one: "3.12" then stands for the newest 3.12.
 _NEWEST_PATCH: Final = 99
+
+# One comparison of a marker as packaging writes it: a name or a quoted text on
+# each side of the operator, with one space between them.
+_OPERAND: Final = r"""("[^"]*"|'[^']*'|\w+)"""
+_COMPARISON: Final = re.compile(
+    rf"{_OPERAND} (?:===|[=!~<>]=|[<>]|(?:not )?in) {_OPERAND}"
+)
+# The kernel release and the build of the operating system, which no
+# description of a machine tells.
+_ONLY_KNOWN_ON_THE_MACHINE: Final = frozenset({"platform_release", "platform_version"})
+_ALWAYS_TRUE: Final = 'python_version >= "0"'
 
 
 class TargetError(ValueError):
@@ -76,13 +104,21 @@ class Interpreter:
     )
 
     def supports(self, requires_python: SpecifierSet | None) -> bool:
-        """Say whether a ``Requires-Python`` value admits this interpreter."""
+        """Say whether a ``Requires-Python`` value admits this interpreter.
+
+        A value that cannot be read limits nothing, as when none is stated.
+        """
         if requires_python is None:
             return True
-        known = self._supported.get(requires_python)
-        if known is None:
-            known = requires_python.contains(self.version, prereleases=True)
-            self._supported[requires_python] = known
+        try:
+            known = self._supported.get(requires_python)
+            if known is None:
+                known = requires_python.contains(self.version, prereleases=True)
+                self._supported[requires_python] = known
+        except ValueError:
+            # packaging reads the versions of a specifier when it first needs
+            # them, and Python refuses a number with thousands of digits.
+            return True
         return known
 
     def applies(
@@ -93,7 +129,11 @@ class Interpreter:
         """Say whether a requirement with this marker is needed here.
 
         As in pip, the marker is tried with each extra in turn, and without
-        any when none is asked for.
+        any when none is asked for. A comparison of ``platform_release`` or
+        ``platform_version`` cannot be decided for a machine that is only
+        described, so it counts as true and the rest of the marker decides.
+        A marker that cannot be decided at all counts as needed: one file too
+        many in the cache is the cheaper mistake.
 
         Args:
             marker: The requirement's environment marker, if it has one.
@@ -108,11 +148,12 @@ class Interpreter:
         if environment is None:
             environment = self._prepared[extra] = {**self._environment, "extra": extra}
         try:
-            return marker.evaluate_prepared(environment)
-        except (UndefinedComparison, UndefinedEnvironmentName):
-            # The marker asks about something that is only known on the real
-            # machine, such as the kernel release. One file too many in the
-            # cache is the cheaper mistake.
+            return _decidable(marker).evaluate_prepared(environment)
+        except (ValueError, UndefinedEnvironmentName):
+            # A ValueError is packaging's for a comparison it does not define
+            # and for a marker it cannot parse, and Python's for a number with
+            # thousands of digits. The other is for a name that only means
+            # something elsewhere, such as in a lock file.
             return True
 
 
@@ -122,10 +163,12 @@ class Target:
 
     Attributes:
         python: "3.12", "3.12.4" for one exact patch release, or "3.13t" for
-            a free-threaded build.
+            a free-threaded build, which Python has from 3.13 on.
         platform: For example "linux-x86_64-glibc2.28", "linux-aarch64-musl1.2",
             "windows-amd64" or "macos-14-arm64". The platform tag of a wheel
-            means the same machine: "manylinux_2_28_x86_64", "win_amd64".
+            means the same machine: "manylinux_2_28_x86_64", "win_amd64". The
+            architecture of a Linux platform is written as Linux wheels write
+            it: "aarch64" and "x86_64", not "arm64" and "amd64".
         interpreters: The patch releases to plan for, the preferred one first.
             A target without a patch number covers its newest and its first
             release, because a marker may tell them apart.
@@ -150,6 +193,12 @@ class Target:
             )
             raise TargetError(msg)
         minor = int(match["minor"])
+        if match["free"] and minor < _FIRST_FREE_THREADED:
+            msg = (
+                f"unknown Python version {self.python!r}; "
+                f"free-threaded builds start with 3.{_FIRST_FREE_THREADED}"
+            )
+            raise TargetError(msg)
         platforms, environment = _platform(self.platform)
         interpreter = f"cp3{minor}"
         abi = interpreter + (match["free"] or ("m" if minor < _FIRST_WITHOUT_M else ""))
@@ -188,6 +237,30 @@ class Target:
         return min(ranks, default=None)
 
 
+@lru_cache(maxsize=4096)
+def _decidable(marker: Marker) -> Marker:
+    """Return a marker without the comparisons that no target can decide.
+
+    Each comparison of the release or the version of the operating system is
+    replaced by one that is always true. packaging does not show the parts of
+    a marker, so this is done in the marker's text, which packaging writes in
+    one fixed form. A marker without such a comparison is returned as it is.
+
+    Raises:
+        InvalidMarker: The text is no marker after the replacement, which
+            takes a form that packaging does not write today.
+    """
+    written = str(marker)
+    settled = _COMPARISON.sub(_settle, written)
+    return marker if settled == written else Marker(settled)
+
+
+def _settle(comparison: re.Match[str]) -> str:
+    if _ONLY_KNOWN_ON_THE_MACHINE.isdisjoint(comparison.groups()):
+        return comparison[0]
+    return _ALWAYS_TRUE
+
+
 def _tags(
     version: tuple[int, int], interpreter: str, abi: str, platforms: list[str]
 ) -> Iterator[tags.Tag]:
@@ -203,12 +276,12 @@ def _platform(name: str) -> tuple[list[str], dict[str, str]]:
             name = tag_form.sub(platform_form, name)
             break
     if match := _GLIBC.fullmatch(name):
-        arch = match["arch"]
+        arch = _linux_arch(match["arch"], written)
         return _manylinux(arch, int(match["minor"])), _environment(
             "posix", "linux", "Linux", arch
         )
     if match := _MUSL.fullmatch(name):
-        arch = match["arch"]
+        arch = _linux_arch(match["arch"], written)
         musllinux = [
             f"musllinux_1_{minor}_{arch}"
             for minor in range(int(match["minor"]), -1, -1)
@@ -232,6 +305,26 @@ def _platform(name: str) -> tuple[list[str], dict[str, str]]:
     raise TargetError(msg)
 
 
+def _linux_arch(arch: str, written: str) -> str:
+    """Return the architecture of a Linux platform if wheels are built for it.
+
+    Raises:
+        TargetError: No Linux wheel names the architecture, so nothing but pure
+            wheels would install on the target.
+    """
+    if arch in _LINUX_ARCHS:
+        return arch
+    if known := _LINUX_ARCH_ELSEWHERE.get(arch):
+        hint = f"Linux wheels call the architecture {known}, not {arch}"
+    else:
+        hint = (
+            "the architecture of a Linux platform is one of "
+            f"{', '.join(_LINUX_ARCHS)}, not {arch}"
+        )
+    msg = f"unknown platform {written!r}; {hint}"
+    raise TargetError(msg)
+
+
 def _manylinux(arch: str, glibc_minor: int) -> list[str]:
     """List the manylinux tags of a glibc 2.x machine, as packaging orders them."""
     oldest = _OLDEST_GLIBC_X86 if arch in _X86 else _OLDEST_GLIBC
@@ -249,15 +342,13 @@ def _environment(
     """Build the marker values that the platform decides.
 
     The release and version of the operating system are not known for a machine
-    that is only described, so they stay empty.
+    that is only described, so they are left out: no marker is decided by them.
     """
     return {
         "os_name": os_name,
         "sys_platform": sys_platform,
         "platform_system": system,
         "platform_machine": machine,
-        "platform_release": "",
-        "platform_version": "",
         "implementation_name": "cpython",
         "platform_python_implementation": "CPython",
     }
