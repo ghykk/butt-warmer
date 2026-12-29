@@ -31,6 +31,7 @@ MIB: Final = 1024 * KIB
 # which wheel builders write last.
 ZIP_TAIL: Final = 64 * KIB
 # A server that ignores Range sends the whole file. Up to this size it is taken.
+# The members that are kept of one file are no more than this together either.
 WHOLE_FILE_LIMIT: Final = 32 * MIB
 # No metadata file or zip directory is larger than this.
 PART_LIMIT: Final = 8 * MIB
@@ -40,8 +41,10 @@ _MAX_REQUESTS: Final = 6
 # A stream is unpacked from its start at every look, so looks are spaced out.
 _TAR_FIRST_LOOK: Final = 256 * KIB
 _TAR_LOOK_GROWTH: Final = 4
-_CONTENT_RANGE: Final = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
-_UNSATISFIED_RANGE: Final = re.compile(r"bytes \*/(\d+)")
+# No file is as long as a number of twenty digits says, and Python refuses to
+# read one of thousands.
+_CONTENT_RANGE: Final = re.compile(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19})")
+_UNSATISFIED_RANGE: Final = re.compile(r"bytes \*/(\d{1,19})")
 _IDENTITY: Final = {"Accept-Encoding": "identity"}
 # How a member of a zip file must be packed to be unpacked here. PyPI takes no
 # file with a member packed in another way. Only of these does zipfile unpack
@@ -89,8 +92,8 @@ class Patience:
 
     Attributes:
         read_timeout: Seconds to wait for more data, if not the default.
-        retries: How often to send a request again where no answer comes, if
-            not the client's default.
+        retries: How often to send a request again after a passing failure,
+            if not the client's default.
     """
 
     read_timeout: float | None = None
@@ -292,7 +295,9 @@ async def read_zip_members(
         http: The client for the server that has the file.
         url: The file's URL.
         select: Says for a member name whether its content is wanted. A member
-            that unpacks to more than ``PART_LIMIT`` is left out all the same.
+            that unpacks to more than ``PART_LIMIT`` is left out all the same,
+            and so are all from the one on that would make more than
+            ``WHOLE_FILE_LIMIT`` of what is kept.
         size: The size of the file, if the index told it.
         patience: How long to ask, if not as long as the client does.
 
@@ -362,9 +367,12 @@ def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
     with zipfile.ZipFile(sparse) as archive:
         infos = sorted(archive.infolist(), key=lambda info: info.header_offset)
         found: dict[str, bytes] = {}
+        room = WHOLE_FILE_LIMIT
         for position, info in enumerate(infos):
             if not select(info.filename) or info.file_size > PART_LIMIT:
                 continue
+            if info.file_size > room:
+                break
             if info.compress_type not in _PACKINGS:
                 msg = f"{info.filename} is neither stored nor deflated"
                 raise NotImplementedError(msg)
@@ -381,6 +389,7 @@ def _zip_members(sparse: _SparseFile, select: Select) -> dict[str, bytes]:
                 # member that holds more than it states is not unpacked any
                 # further than that either.
                 found[info.filename] = content.read(PART_LIMIT)
+            room -= info.file_size
         return found
 
 
@@ -402,7 +411,9 @@ async def read_tar_members(
         http: The client for the server that has the file.
         url: The file's URL.
         select: Says for a member name whether its content is wanted. A member
-            larger than ``PART_LIMIT`` is left out all the same.
+            larger than ``PART_LIMIT`` is left out all the same, and so are
+            all from the one on that would make more than
+            ``WHOLE_FILE_LIMIT`` of what is kept.
         enough: Says for the members found so far whether to stop there.
         patience: How long to ask, if not as long as the client does.
 
@@ -456,6 +467,7 @@ def _tar_members(data: bytes, select: Select) -> TarMembers | None:
         even start as a tar stream does.
     """
     found: dict[str, bytes] = {}
+    room = WHOLE_FILE_LIMIT
     is_tar = False
     try:
         with tarfile.open(fileobj=_Downloaded(data), mode="r|*") as archive:
@@ -466,10 +478,13 @@ def _tar_members(data: bytes, select: Select) -> TarMembers | None:
                     and select(member.name)
                     and member.size <= PART_LIMIT
                 )
+                if wanted and member.size > room:
+                    break
                 # A link cannot be read from a stream, so it is not asked for.
                 content = archive.extractfile(member) if wanted else None
                 if content is not None:
                     found[member.name.removeprefix("./")] = content.read()
+                    room -= member.size
     except _UNREADABLE_TAR:
         # What was read before the stream ended or went wrong counts.
         pass

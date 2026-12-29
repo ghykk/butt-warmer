@@ -31,7 +31,7 @@ from packaging.metadata import RawMetadata, parse_email
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from artiwarm.archive import Patience, read_tar_members, read_zip_members
@@ -51,15 +51,20 @@ _STATIC_METADATA: Final = Version("2.2")
 _PKG_INFO: Final = "PKG-INFO"
 _PYPROJECT: Final = "pyproject.toml"
 _REQUIRES_TXT: Final = "requires.txt"
-# The egg-info folder of an sdist is at its top, or one folder below as in src.
+# The egg-info folder of an sdist is looked for at its top and one folder
+# below, as in src.
 _EGG_INFO_DEPTH: Final = 2
 _EGG_INFO: Final = ".egg-info"
+# The top folder of an sdist is named as the sdist is, less its ending, and no
+# file has a longer name than this.
+_NAME_LIMIT: Final = 255
+# How often a request is sent again where no answer comes, or one with a
+# status that usually passes (429, 502, 503, 504). Behind every source there
+# is another, and a file that Artifactory has to fetch first is already waited
+# for as long as for warming it.
+_RETRIES: Final = 1
 # Stop asking Artifactory for unadvertised .metadata files after this many
 # misses without a hit, and stop asking PyPI after this many failures in a row.
-# How often a request is sent again where no answer comes. Behind every
-# source there is another, and a file that Artifactory has to fetch first is
-# already waited for as long as for warming it.
-_RETRIES: Final = 1
 _BLIND_TRIES: Final = 3
 _PYPI_FAILURES: Final = 3
 
@@ -141,6 +146,23 @@ class Dependencies:
         )
 
 
+def _record(found: Dependencies) -> str | None:
+    """Write what was read for the state file, if it reads back as it is.
+
+    packaging writes a text in a marker without escaping it. A requirement
+    with a backslash there is read back as another one, and one with both
+    quotation marks is not written at all. Such a file is read again on the
+    next run.
+    """
+    try:
+        text = found.to_text()
+        back = Dependencies.from_text(text)
+        same = back is not None and back.to_text() == text
+    except ValueError:
+        return None
+    return text if same else None
+
+
 @dataclass(frozen=True, slots=True)
 class _CoreMetadata:
     requires: tuple[Requirement, ...]
@@ -192,6 +214,16 @@ def _requirements(texts: Sequence[str]) -> tuple[Requirement, ...]:
     return tuple(found)
 
 
+def _version(text: str) -> Version | None:
+    """Read a version; None for a text that is not one."""
+    try:
+        return Version(text)
+    except ValueError:
+        # packaging's InvalidVersion, or Python's error for a number with
+        # thousands of digits.
+        return None
+
+
 def _specifier(text: str) -> SpecifierSet | None:
     if not text:
         return None
@@ -208,10 +240,7 @@ def parse_core_metadata(data: bytes) -> _CoreMetadata:
 
 def _dependency_fields(raw: RawMetadata) -> _CoreMetadata:
     dynamic = {field.lower() for field in raw.get("dynamic", [])}
-    try:
-        version = Version(raw.get("metadata_version", "1.0"))
-    except InvalidVersion:
-        version = Version("1.0")
+    version = _version(raw.get("metadata_version", "")) or Version("1.0")
     return _CoreMetadata(
         _requirements(raw.get("requires_dist", [])),
         _specifier(raw.get("requires_python", "")),
@@ -297,13 +326,9 @@ def _describes(raw: RawMetadata, wheel: DistFile) -> bool:
     """Whether core metadata is that of a wheel, going by name and version."""
     if "metadata_version" not in raw:
         return False
-    try:
-        version = Version(raw.get("version", ""))
-    except InvalidVersion:
-        return False
     project = wheel.filename.partition("-")[0]
     named = canonicalize_name(raw.get("name", "")) == canonicalize_name(project)
-    return named and version == wheel.version
+    return named and _version(raw.get("version", "")) == wheel.version
 
 
 def _metadata_file(response: httpx.Response, wheel: DistFile) -> _CoreMetadata | None:
@@ -333,9 +358,10 @@ def _is_sdist_member(name: str) -> bool:
     PKG-INFO and pyproject.toml do at the top of the sdist only, and
     requires.txt does in the egg-info folder of the project, there or one
     folder below. setuptools names that folder after the project, and the top
-    folder of the sdist after the project and its version. A deeper egg-info
-    folder or one with another name belongs to a bundled project or to test
-    data.
+    folder of the sdist after the project and its version. An egg-info folder
+    with another name belongs to a bundled project or to test data, and so
+    does nearly every deeper one. A project that keeps its own deeper, as
+    grpcio does under src/python/grpcio, has its requires.txt passed over.
     """
     top, _, path = name.removeprefix("./").partition("/")
     *folders, filename = path.split("/")
@@ -354,25 +380,20 @@ def _is_release_of(top: str, project: str) -> bool:
     """Whether the top folder of an sdist is named after a project and a version.
 
     Old names have hyphens in both parts, so the name is split wherever what
-    comes before a hyphen is the project and what follows is a version.
+    comes before a hyphen is the project and what follows is a version. The
+    time for that grows with the square of the length, so a name longer than
+    a file can have is not looked at. An sdist is named as its top folder is,
+    so only one that is made to be slow has such a folder.
     """
+    if len(top) > _NAME_LIMIT:
+        return False
     own = canonicalize_name(project)
     return any(
         character == "-"
         and canonicalize_name(top[:position]) == own
-        and _is_version(top[position + 1 :])
+        and _version(top[position + 1 :]) is not None
         for position, character in enumerate(top)
     )
-
-
-def _is_version(text: str) -> bool:
-    try:
-        Version(text)
-    except ValueError:
-        # packaging's InvalidVersion, or Python's error for a number with
-        # thousands of digits.
-        return False
-    return True
 
 
 class MetadataReader:
@@ -443,8 +464,9 @@ class MetadataReader:
             found, assumed = await self._wheel(file), False
         else:
             found, assumed = await self._sdist(file, siblings)
-        if found is not None and not assumed:
-            await self._state.set_metadata(key, found.to_text())
+        record = None if found is None or assumed else _record(found)
+        if record is not None:
+            await self._state.set_metadata(key, record)
         return found
 
     # -- wheels -----------------------------------------------------------

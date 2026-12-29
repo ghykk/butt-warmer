@@ -73,6 +73,17 @@ MEMBER_HEADER: Final = 30
 # The number of the method zstd in a zip file. Python knows it from 3.14 on.
 ZSTD: Final = 93
 
+# Members of an archive in their order, and those that are kept of them when no
+# more than 2500 bytes may be: the third just fits, and the fourth ends it.
+SIZES: Final = {
+    "first": bytes(1_000),
+    "second": bytes(1_000),
+    "third": bytes(500),
+    "fourth": bytes(2),
+    "fifth": b"",
+}
+KEPT: Final = {f"demo-1.0/{name}": SIZES[name] for name in ("first", "second", "third")}
+
 # How a tar file is compressed as a whole. bz2 packs blocks of 100 kB here, so
 # that half of a file of some size holds whole blocks.
 PACKED_AS: Final[Mapping[str, Callable[[bytes], bytes]]] = {
@@ -443,6 +454,41 @@ async def test_a_description_of_the_part_with_more_text_around_it_is_not_believe
     assert server.asked == [TAIL]
 
 
+@pytest.mark.parametrize(
+    ("status", "described"),
+    [
+        (206, "bytes {long}-9/100"),
+        (206, "bytes 0-{long}/100"),
+        (206, "bytes 0-9/{long}"),
+        (416, "bytes */{long}"),
+    ],
+)
+async def test_a_description_of_the_part_in_numbers_too_long_to_read_is_not_believed(
+    server: Server, http: Http, status: int, described: str
+) -> None:
+    headers = {"Content-Range": described.format(long="1" * 5000)}
+    server.first.append(httpx.Response(status, headers=headers, content=b"0123456789"))
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
+    assert server.asked == [TAIL]
+
+
+@pytest.mark.parametrize(
+    ("status", "described"),
+    [(206, "bytes {first}-{last}/{size}"), (416, "bytes */{size}")],
+)
+async def test_a_file_may_be_as_long_as_nineteen_digits_say(
+    server: Server, http: Http, status: int, described: str
+) -> None:
+    size = 10**19 - 1
+    headers = {
+        "Content-Range": described.format(first=size - 10, last=size - 1, size=size)
+    }
+    server.first.append(httpx.Response(status, headers=headers, content=b"0123456789"))
+    server.first.append(httpx.Response(404))
+    assert await read_zip_members(http, WHEEL_URL, is_metadata) is None
+    assert server.asked == [TAIL, f"bytes={size - ZIP_TAIL}-{size - 1}"]
+
+
 @pytest.mark.parametrize("headers", [{}, {"Content-Range": "bytes */*"}])
 async def test_a_refused_range_that_does_not_tell_the_size_ends_the_reading(
     server: Server, http: Http, headers: dict[str, str]
@@ -650,6 +696,15 @@ async def test_a_member_that_unpacks_to_more_than_a_part_may_hold_is_left_out(
     if left_out:
         del expected["demo-1.0/blank.bin"]
     assert found == expected
+
+
+async def test_of_the_members_of_a_zip_file_no_more_is_kept_than_of_a_whole_file(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 2_500)
+    server.content = zip_sdist("demo", "1.0", SIZES)
+    found = await read_zip_members(http, ZIP_URL, everything)
+    assert found == KEPT
 
 
 async def test_a_zip_file_without_a_wanted_member_gives_no_members(
@@ -1200,6 +1255,15 @@ async def test_members_of_an_sdist_larger_than_a_part_may_be_are_left_out(
     server.content = sdist("demo", "1.0", members)
     found = await read_tar_members(http, SDIST_URL, everything, never)
     assert found == whole({"demo-1.0/fits": noise(1_000), PKG_INFO: CORE})
+
+
+async def test_of_the_members_of_an_sdist_no_more_is_kept_than_of_a_whole_file(
+    server: Server, http: Http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.WHOLE_FILE_LIMIT", 2_500)
+    server.content = sdist("demo", "1.0", SIZES)
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    assert found == whole(KEPT)
 
 
 async def test_folders_and_links_in_an_sdist_are_not_members_to_read(

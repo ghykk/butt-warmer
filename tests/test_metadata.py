@@ -393,6 +393,7 @@ def test_an_invalid_requires_python_counts_as_none() -> None:
         ("2.4", ["License", "requires-dist"], False),
         ("2.2", ["Requires-Python"], True),
         ("nonsense", [], False),
+        pytest.param("2" * 5000, [], False, id="a number too long to read"),
     ],
 )
 def test_requirements_are_final_from_version_2_2_on_unless_declared_dynamic(
@@ -642,6 +643,27 @@ async def test_what_was_read_of_an_sdist_is_kept_and_not_read_again(site: Site) 
     assert site.pypi.requests == []
 
 
+@pytest.mark.parametrize(
+    "marker",
+    ['sys_platform != "dar\\\\x77in"', "sys_platform != 'dar\\x27w\"in'"],
+    ids=["a backslash", "both quotation marks"],
+)
+async def test_what_would_not_be_read_back_as_it_was_read_is_not_kept(
+    site: Site, marker: str
+) -> None:
+    hosted = site.pypi.add_wheel("demo", "1.0", requires=[f"idna; {marker}"])
+    file = await site.listed(hosted)
+    for _ in range(2):
+        found = await site.reader().read(file)
+        assert found is not None
+        [requirement] = found.requires
+        # packaging would write the text of the marker so that it reads as
+        # "darwin", or not write it at all.
+        assert requirement.marker is not None
+        assert requirement.marker.evaluate({"sys_platform": "darwin"})
+        assert await site.state.get_metadata(file.filename) is None
+
+
 async def test_what_could_not_be_read_is_not_kept(site: Site) -> None:
     file = await site.listed(site.pypi.add_wheel("demo", "1.0"))
     assert await site.reader(direct=False).read(file) is None
@@ -812,6 +834,7 @@ async def test_a_forged_metadata_file_alone_says_nothing(site: Site) -> None:
         core_metadata("other", "1.0", requires=["other"]),
         core_metadata("demo", "2.0", requires=["other"]),
         core_metadata("demo", "one", requires=["other"]),
+        core_metadata("demo", "1" * 5000, requires=["other"]),
     ],
     ids=[
         "page",
@@ -820,6 +843,7 @@ async def test_a_forged_metadata_file_alone_says_nothing(site: Site) -> None:
         "another project",
         "another version",
         "no version that is valid",
+        "a version too long to read",
     ],
 )
 async def test_an_answer_that_is_not_the_metadata_of_the_wheel_is_not_believed(
@@ -1379,6 +1403,20 @@ async def test_the_top_folder_may_have_hyphens_in_the_name_and_in_the_version(
     content = sdist(project, written, members)
     file = await site.listed(site.pypi.add(f"{project}-1.0.tar.gz", content))
     assert stated(await site.reader().read(file)) == (["idna"], "", SETUPTOOLS)
+
+
+@pytest.mark.parametrize(("length", "requires"), [(255, ["idna"]), (256, [])])
+async def test_a_top_folder_with_a_longer_name_than_a_file_has_is_not_a_release(
+    site: Site, length: int, requires: list[str]
+) -> None:
+    written = "1." + "0" * (length - len("demo-1."))
+    members = {
+        "PKG-INFO": core_metadata("demo", "1.0"),
+        "demo.egg-info/requires.txt": b"idna\n",
+    }
+    content = sdist("demo", written, members)
+    file = await site.listed(site.pypi.add("demo-1.0.tar.gz", content))
+    assert stated(await site.reader().read(file)) == (requires, "", SETUPTOOLS)
 
 
 @pytest.mark.parametrize("outermost_first", [True, False])
