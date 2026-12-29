@@ -123,11 +123,14 @@ class Members:
         cut_off: Whether the archive was not seen to its end, other than
             because enough was found. That happens to a tar file only: its
             download was stopped at ``WHOLE_FILE_LIMIT`` before its end, a
-            selected member came for which no room was left, or Python could
-            not read on, as where the file ends inside a member. Nothing is
-            known then of what follows. A file that ends just where the
-            download stopped counts as cut off too, unless its server had
-            said how long it is.
+            selected member came for which no room was left, Python could
+            not read on, or the data that Python unpacks ran out before the
+            archive ended. That last is so where the file is cut short,
+            where it was written without the block that ends a tar file,
+            and where it is compressed in more than one run, of which only
+            the first is unpacked. Nothing is known then of what follows. A
+            file that ends just where the download stopped counts as cut
+            off too, unless its server had said how long it is.
     """
 
     found: Mapping[str, bytes]
@@ -205,11 +208,14 @@ class _Downloaded(io.BytesIO):
     tarfile skips a member by reading as many blocks as its header claims,
     and not every version of it stops when no more come. A header that claims
     2**60 bytes would keep such a version busy for years.
+
+    Attributes:
+        ended: Whether a read has found nothing left.
     """
 
     def __init__(self, data: bytes) -> None:
         super().__init__(data)
-        self._ended = False
+        self.ended = False
 
     @override
     def read(self, size: int | None = -1, /) -> bytes:
@@ -220,9 +226,9 @@ class _Downloaded(io.BytesIO):
         """
         data = super().read(size)
         if not data:
-            if self._ended:
+            if self.ended:
                 raise EOFError
-            self._ended = True
+            self.ended = True
         return data
 
 
@@ -428,9 +434,11 @@ async def read_tar_members(
 ) -> Members | None:
     """Read the selected members of a remote tar file from its start.
 
-    How the file is compressed, if it is, is told from its first bytes. The
-    download stops once what was found is enough, and at the latest with the
-    piece of the body that reaches ``WHOLE_FILE_LIMIT``.
+    How the file is compressed, if it is, is told from its first bytes. Of a
+    file compressed in more than one run only the first is unpacked, and the
+    file then counts as cut off. The download stops once what was found is
+    enough, and at the latest with the piece of the body that reaches
+    ``WHOLE_FILE_LIMIT``.
 
     Args:
         http: The client for the server that has the file.
@@ -496,17 +504,26 @@ def _tar_members(data: bytes, select: Select) -> Members | None:
     Returns:
         The selected members that are whole and the names of those left out,
         or None when the data does not even start as a tar stream does. It is
-        cut off unless tarfile came to the end of the archive. tarfile takes
-        the end of the data between two members for that end, and also a
-        block that is no header or only the start of one.
+        cut off unless tarfile came to the end of the archive while it still
+        had data: at the empty block that ends a tar file, or at a block
+        that is no header, where pip stops reading as well.
+
+        Where the data runs out instead, at the place of a header or inside
+        one, tarfile takes that for the end of the archive too and raises
+        nothing. Here it counts as cut off. tarfile unpacks only the first
+        run of a file that is compressed in several, and pip unpacks them
+        all, so members may follow that were not seen. A file in one run
+        that was written without the block that ends it cannot be told from
+        that without unpacking it again, so it counts as cut off as well.
     """
     found: dict[str, bytes] = {}
     left_out: set[str] = set()
     room = WHOLE_FILE_LIMIT
     is_tar = False
     ended = False
+    downloaded = _Downloaded(data)
     try:
-        with tarfile.open(fileobj=_Downloaded(data), mode="r|*") as archive:
+        with tarfile.open(fileobj=downloaded, mode="r|*") as archive:
             for member in archive:
                 is_tar = True
                 # A link cannot be read from a stream, so it is not asked for.
@@ -525,7 +542,10 @@ def _tar_members(data: bytes, select: Select) -> Members | None:
                     found[name] = content.read()
                     room -= member.size
             else:
-                ended = True
+                # tarfile asks for more of the file only while it lacks
+                # data for what it reads. So it has found nothing left only
+                # if the data ran out before the archive ended.
+                ended = not downloaded.ended
     except _UNREADABLE_TAR:
         # What was read before the stream ended or went wrong counts.
         pass

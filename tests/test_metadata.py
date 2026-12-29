@@ -10,6 +10,7 @@ import io
 import logging
 import lzma
 import tarfile
+import warnings
 import zipfile
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
@@ -115,6 +116,20 @@ def archived(filename: str, members: Mapping[str, bytes]) -> bytes:
     """Build the sdist of demo 1.0 as the kind of archive that a file name says."""
     pack = zip_sdist if filename.endswith(".zip") else sdist
     return pack("demo", "1.0", members)
+
+
+def zipped_in_order(*members: tuple[str, bytes]) -> bytes:
+    """Build a zip file of members that may have the same name."""
+    buffer = io.BytesIO()
+    with (
+        zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive,
+        warnings.catch_warnings(),
+    ):
+        # zipfile warns of a name that it has written before.
+        warnings.simplefilter("ignore", UserWarning)
+        for name, content in members:
+            archive.writestr(name, content)
+    return buffer.getvalue()
 
 
 def tarred(*members: tuple[str, bytes]) -> bytes:
@@ -842,6 +857,49 @@ async def test_wheels_with_the_same_metadata_share_one_record(site: Site) -> Non
     assert set(await records(site.state)) == {f"sha256={wheels[0].metadata_sha256}"}
 
 
+async def test_what_a_wheel_says_inside_is_kept_under_the_digest_that_it_has(
+    site: Site,
+) -> None:
+    site.pypi.sidecars = True
+    hosted = site.pypi.add_wheel("demo", "1.0", requires=["idna"])
+    file = await site.listed(hosted)
+    forged = core_metadata("demo", "1.0", requires=["other"])
+    site.pypi.add(hosted.filename, hosted.content, metadata=forged)
+    assert stated(await site.reader().read(file)) == (["idna"], "", [])
+    # Neither server's metadata file has the digest that the page states, so
+    # the wheel itself was read, and the METADATA inside it has that digest.
+    assert site.asked(FILES_HOST, WHEEL) != []
+    digest = f"sha256={file.metadata_sha256}"
+    assert await kept(site.state, digest) == (["idna"], "", [])
+    assert set(await records(site.state)) == {digest}
+
+
+async def test_what_a_wheel_says_inside_is_not_kept_under_the_digest_of_another_file(
+    site: Site,
+) -> None:
+    site.pypi.sidecars = True
+    shared = core_metadata("good", "1.0", requires=["idna"])
+    good_wheel = wheel("good", "1.0", shared)
+    good = site.pypi.add("good-1.0-py3-none-any.whl", good_wheel, metadata=shared)
+    # The page of this wheel states the digest of the other one's metadata
+    # file, which is also what is served as its own and not believed.
+    inside = core_metadata("demo", "1.0", requires=["other"])
+    odd = site.pypi.add(WHEEL, wheel("demo", "1.0", inside), metadata=shared)
+    file = await site.listed(odd)
+    assert file.metadata_sha256 == good.metadata_sha256 != ""
+    assert stated(await site.reader().read(file)) == (["other"], "", [])
+    assert await records(site.state) == {}
+    # So it is read again the next time, and the other wheel gets its own.
+    site.pypi.requests.clear()
+    assert stated(await site.reader().read(file)) == (["other"], "", [])
+    assert site.asked(FILES_HOST, WHEEL) != []
+    found = await site.reader().read(await site.listed(good))
+    assert stated(found) == (["idna"], "", [])
+    digest = f"sha256={good.metadata_sha256}"
+    assert await kept(site.state, digest) == (["idna"], "", [])
+    assert set(await records(site.state)) == {digest}
+
+
 async def test_the_record_of_an_sdist_is_kept_under_its_name_whatever_the_page_states(
     site: Site,
 ) -> None:
@@ -1232,6 +1290,35 @@ async def test_a_wheel_whose_metadata_is_left_out_for_its_size_is_unreadable(
     metadata = core_metadata("demo", "1.0", requires=["idna"]) + PADDING
     hosted = site.pypi.add(WHEEL, wheel("demo", "1.0", metadata))
     file = await site.listed(hosted)
+    assert await site.reader(read_files=True).read(file) is None
+    # The same wheel is everywhere, so Artifactory is not asked for it as well.
+    assert site.asked(HOST) == [f"{hosted.artifactory_url}.metadata"]
+    assert site.stats == {UNREADABLE: 1}
+    assert await records(site.state) == {}
+
+
+@pytest.mark.parametrize(
+    "small",
+    ["demo-1.0.dist-info/METADATA", "other-2.0.dist-info/METADATA"],
+    ids=["under the same name", "in another folder"],
+)
+@pytest.mark.parametrize("small_first", [True, False])
+async def test_a_wheel_with_a_metadata_left_out_for_its_size_says_nothing_by_another(
+    site: Site, monkeypatch: pytest.MonkeyPatch, small: str, *, small_first: bool
+) -> None:
+    monkeypatch.setattr("artiwarm.archive.PART_LIMIT", SMALL_PART)
+    members = [
+        (small, core_metadata("demo", "1.0", requires=["other"])),
+        (
+            "demo-1.0.dist-info/METADATA",
+            core_metadata("demo", "1.0", requires=["idna"]) + PADDING,
+        ),
+    ]
+    content = zipped_in_order(*(members if small_first else reversed(members)))
+    hosted = site.pypi.add(WHEEL, content)
+    file = await site.listed(hosted)
+    # Of two with one name pip reads the later, whichever that is here, and
+    # a wheel with two such folders it refuses.
     assert await site.reader(read_files=True).read(file) is None
     # The same wheel is everywhere, so Artifactory is not asked for it as well.
     assert site.asked(HOST) == [f"{hosted.artifactory_url}.metadata"]
@@ -2335,4 +2422,59 @@ async def test_an_sdist_that_ends_inside_a_member_after_it_said_everything_is_ke
     file = await site.listed(hosted)
     assert stated(await site.reader().read(file)) == (["idna"], "", FLIT)
     assert site.stats == {}
+    assert await kept(site.state, file.filename) == (["idna"], "", FLIT)
+
+
+@pytest.mark.parametrize("how", ["gz", "bz2", "xz"])
+@pytest.mark.parametrize(
+    "into_header", [0, 200], ids=["where a member starts", "inside a header"]
+)
+async def test_an_sdist_compressed_in_two_runs_is_not_taken_to_lack_what_the_second_has(
+    site: Site, how: str, into_header: int
+) -> None:
+    pack = {"gz": gzip.compress, "bz2": bz2.compress, "xz": lzma.compress}[how]
+    members = {"PKG-INFO": FINAL, "pyproject.toml": PYPROJECT}
+    plain = gzip.decompress(sdist("demo", "1.0", members))
+    with tarfile.open(fileobj=io.BytesIO(plain)) as archive:
+        first_run = archive.getmember("demo-1.0/pyproject.toml").offset + into_header
+    content = pack(plain[:first_run]) + pack(plain[first_run:])
+    file = await site.listed(site.pypi.add("demo-1.0.tar.gz", content))
+    # pip unpacks both runs and builds with what the pyproject.toml names.
+    assert stated(await site.reader().read(file)) == (["idna"], "", SETUPTOOLS)
+    assert site.stats == {BUILD_UNKNOWN: 1}
+    assert await records(site.state) == {}
+
+
+async def test_an_sdist_without_the_block_that_ends_a_tar_file_is_not_taken_to_be_whole(
+    site: Site,
+) -> None:
+    members = {"PKG-INFO": FINAL, "demo/__init__.py": b""}
+    plain = gzip.decompress(sdist("demo", "1.0", members))
+    with tarfile.open(fileobj=io.BytesIO(plain)) as archive:
+        # The last member is empty, so the tar file ends where its data would be.
+        end = archive.getmembers()[-1].offset_data
+    content = gzip.compress(plain[:end])
+    file = await site.listed(site.pypi.add("demo-1.0.tar.gz", content))
+    # It has no pyproject.toml, but one that was cut short or goes on in a
+    # second run looks the same.
+    assert stated(await site.reader().read(file)) == (["idna"], "", SETUPTOOLS)
+    assert site.stats == {BUILD_UNKNOWN: 1}
+    assert await records(site.state) == {}
+
+
+async def test_a_file_that_a_tar_sdist_holds_once_more_further_on_is_not_seen(
+    site: Site,
+) -> None:
+    content = tarred(
+        ("demo-1.0/PKG-INFO", FINAL),
+        ("demo-1.0/pyproject.toml", PYPROJECT),
+        ("demo-1.0/demo/data.bin", noise(600_000)),
+        ("demo-1.0/pyproject.toml", b'[build-system]\nrequires = ["hatchling"]\n'),
+    )
+    hosted = site.pypi.add("demo-1.0.tar.gz", content)
+    file = await site.listed(hosted)
+    # pip unpacks the later one over the first. Only the download of every
+    # sdist to its end would show it.
+    assert stated(await site.reader().read(file)) == (["idna"], "", FLIT)
+    assert sum(site.taken) < len(hosted.content) / 2
     assert await kept(site.state, file.filename) == (["idna"], "", FLIT)

@@ -8,13 +8,17 @@ file, then as the separate ``.metadata`` file of PEP 658 on Artifactory and on
 PyPI, then inside the wheel itself with Range requests. For an sdist it is in
 PKG-INFO, in the requires.txt that older setuptools wrote instead, and in
 pyproject.toml, all of which are read from the archive without building it.
+A tar file is downloaded only until these have said everything, so one of
+them that it holds a second time further on is not seen.
 
 Reading from PyPI changes nothing. Reading a wheel or sdist through Artifactory
 makes Artifactory cache that file, so it only happens when the caller allows it.
 
 What was read is kept in the state file. What had to be assumed is not, so
 that the next run reads it again: a source failed, or an sdist may say it in
-a file that was not read.
+a file that was not read. Nor is what a wheel says inside when its page names
+a metadata file with another digest, since the record is kept under the
+digest that the page states.
 """
 
 import hashlib
@@ -344,7 +348,14 @@ def _plain_names(members: Mapping[str, bytes]) -> dict[str, bytes]:
 
 
 def _settled(members: Mapping[str, bytes]) -> bool:
-    """Whether the start of an sdist already says all that the rest could."""
+    """Whether the start of an sdist says all that is read from an sdist.
+
+    The download of a tar file stops there, and the rest is not looked at.
+    If the rest holds one of these files once more, pip unpacks that one
+    over the first, and what is taken and kept here is the first. No build
+    tool writes a file twice, and only a download of every sdist to its end
+    would rule it out.
+    """
     plain = _plain_names(members)
     if _PKG_INFO not in plain or _PYPROJECT not in plain:
         return False
@@ -471,6 +482,12 @@ class MetadataReader:
     ) -> Dependencies | None:
         """Return what a file depends on, or None when no source could say.
 
+        An answer that is not kept in the state file is worked out again by
+        every call, which reads the file again and counts again what it
+        counts. A caller that asks for a file more than once in a run has to
+        remember the answer, as the catalog does for as many files as it
+        holds.
+
         Args:
             file: The wheel or sdist. Its URL is where Artifactory serves it,
                 and ``has_metadata`` says whether Artifactory offers the
@@ -491,11 +508,16 @@ class MetadataReader:
 
         The record of a wheel is its core metadata. It is kept under the
         digest of the wheel's metadata file where the page states one, so
-        that wheels with the same core metadata share it. The record of an
-        sdist also says what building the sdist needs, which no such digest
-        covers, and its requirements may come from another file than
-        PKG-INFO. So it is kept under the name of the sdist, whatever digest
-        the page states, and no record under a digest is taken for it.
+        that wheels with the same core metadata share it. Only what was
+        read from a file with that digest is kept there. A wheel whose own
+        METADATA has another digest would otherwise leave what it says to
+        every wheel whose page states this one.
+
+        The record of an sdist also says what building the sdist needs,
+        which no such digest covers, and its requirements may come from
+        another file than PKG-INFO. So it is kept under the name of the
+        sdist, whatever digest the page states, and no record under a
+        digest is taken for it.
         """
         key = file.filename
         if file.is_wheel and file.metadata_sha256:
@@ -505,25 +527,39 @@ class MetadataReader:
         if stored is not None:
             return stored
         if file.is_wheel:
-            found, assumed = await self._wheel(file), False
+            found, keep = await self._wheel(file)
         else:
             found, assumed = await self._sdist(file, siblings)
-        record = None if found is None or assumed else _record(found)
+            keep = not assumed
+        record = _record(found) if found is not None and keep else None
         if record is not None:
             await self._state.set_metadata(key, record)
         return found
 
     # -- wheels -----------------------------------------------------------
 
-    async def _wheel(self, file: DistFile) -> Dependencies | None:
-        core = (
-            await self._metadata_file_from_artifactory(file)
-            or await self._metadata_file_from_pypi(file)
-            or await self._metadata_from_wheel(file)
-        )
+    async def _wheel(self, file: DistFile) -> tuple[Dependencies | None, bool]:
+        """Read the core metadata of a wheel, beside the wheel or inside it.
+
+        Returns:
+            The dependencies, if a source says them, and whether they are to
+            be kept under the key of the wheel's record. They are not where
+            the page states the digest of the metadata file and they were
+            read from a METADATA inside the wheel that has another digest:
+            the record under a digest is for every wheel whose page states
+            it.
+        """
+        core = await self._metadata_file_from_artifactory(file)
         if core is None:
-            return None
-        return Dependencies(core.requires, core.requires_python)
+            core = await self._metadata_file_from_pypi(file)
+        if core is not None:
+            return Dependencies(core.requires, core.requires_python), True
+        inside = await self._metadata_from_wheel(file)
+        if inside is None:
+            return None, False
+        core = parse_core_metadata(inside)
+        keep = _intact(inside, file.metadata_sha256)
+        return Dependencies(core.requires, core.requires_python), keep
 
     async def _metadata_file_from_artifactory(
         self, file: DistFile
@@ -561,7 +597,9 @@ class MetadataReader:
         self._answered(pypi)
         return _metadata_file(response, file)
 
-    async def _metadata_from_wheel(self, file: DistFile) -> _CoreMetadata | None:
+    async def _metadata_from_wheel(self, file: DistFile) -> bytes | None:
+        """Read the METADATA inside a wheel as it is, if it can be had."""
+
         def read(source: _Source) -> Awaitable[Members | None]:
             return read_zip_members(
                 source.http,
@@ -573,12 +611,14 @@ class MetadataReader:
 
         # The first source that serves the wheel has all of it, so a wheel
         # without METADATA there is not looked for anywhere else, and neither
-        # is one whose METADATA was left out for its size.
+        # is one with a METADATA that was left out for its size. Such a wheel
+        # says nothing, even beside another METADATA that was read: of two
+        # with one name pip reads the later, and which one that is, is not
+        # known here.
         members = await self._from_first_source(file, read)
-        if members is None:
+        if members is None or members.left_out:
             return None
-        data = next(iter(members.found.values()), None)
-        return None if data is None else parse_core_metadata(data)
+        return next(iter(members.found.values()), None)
 
     # -- sdists -----------------------------------------------------------
 

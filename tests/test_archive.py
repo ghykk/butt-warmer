@@ -1071,24 +1071,60 @@ async def test_of_a_tar_file_compressed_in_two_runs_the_first_is_read(
 PYPROJECT_ALONE: Final = packed((entry(PYPROJECT_NAME), PYPROJECT), how="tar")
 
 
+# A tar file with one member, without the two empty blocks that end it.
+PKG_INFO_ALONE: Final = packed((entry(PKG_INFO), CORE), how="tar")[
+    : 2 * tarfile.BLOCKSIZE
+]
+# Where the second header of a tar file starts that holds this member first.
+SECOND_HEADER: Final = len(PKG_INFO_ALONE)
+
+
 @pytest.mark.parametrize(
-    "rest",
-    [
-        b"",
-        bytes(tarfile.BLOCKSIZE) + PYPROJECT_ALONE,
-        b"\xff" * tarfile.BLOCKSIZE + PYPROJECT_ALONE,
-        PYPROJECT_ALONE[:100],
-    ],
-    ids=["nothing", "an empty block", "a block that is no header", "half a header"],
+    "block",
+    [bytes(tarfile.BLOCKSIZE), b"\xff" * tarfile.BLOCKSIZE],
+    ids=["an empty block", "a block that is no header"],
 )
-async def test_a_tar_file_is_seen_to_its_end_where_tarfile_takes_it_to_end(
-    server: Server, http: Http, rest: bytes
+async def test_a_tar_file_is_seen_to_its_end_at_a_block_that_ends_it_for_pip_too(
+    server: Server, http: Http, block: bytes
 ) -> None:
-    start = packed((entry(PKG_INFO), CORE), how="tar")[: 2 * tarfile.BLOCKSIZE]
-    server.content = start + rest
+    server.content = PKG_INFO_ALONE + block + PYPROJECT_ALONE
     found = await read_tar_members(http, SDIST_URL, everything, never)
     # What follows is not looked for, and pip does not find it there either.
     assert found == whole({PKG_INFO: CORE})
+
+
+@pytest.mark.parametrize("how", ["tar", "gz", "bz2", "xz"])
+@pytest.mark.parametrize(
+    "rest", [b"", PYPROJECT_ALONE[:100]], ids=["nothing", "half a header"]
+)
+async def test_a_tar_file_that_runs_out_before_a_block_ends_it_is_cut_off(
+    server: Server, http: Http, how: str, rest: bytes
+) -> None:
+    server.content = PACKED_AS[how](PKG_INFO_ALONE + rest)
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    # The server sent all that it has. tarfile takes this for the end of the
+    # archive, and nothing tells whether the file was written to its end.
+    assert found == cut_off({PKG_INFO: CORE})
+
+
+@pytest.mark.parametrize("how", ["gz", "bz2", "xz"])
+@pytest.mark.parametrize(
+    "first_run",
+    [SECOND_HEADER, SECOND_HEADER + 200, SECOND_HEADER + tarfile.BLOCKSIZE + 5],
+    ids=["where a member starts", "inside a header", "inside a member"],
+)
+async def test_a_tar_file_compressed_in_two_runs_is_cut_off_where_the_first_ends(
+    server: Server, http: Http, how: str, first_run: int
+) -> None:
+    plain = packed(
+        (entry(PKG_INFO), CORE), (entry(PYPROJECT_NAME), PYPROJECT), how="tar"
+    )
+    pack = PACKED_AS[how]
+    server.content = pack(plain[:first_run]) + pack(plain[first_run:])
+    found = await read_tar_members(http, SDIST_URL, everything, never)
+    # pip unpacks both runs and finds the pyproject.toml, so it is not known
+    # to be missing.
+    assert found == cut_off({PKG_INFO: CORE})
 
 
 async def test_a_header_with_a_number_that_is_none_ends_the_reading_of_a_tar_file(
@@ -1110,7 +1146,9 @@ def test_what_was_downloaded_says_only_once_that_it_has_ended() -> None:
     file = _Downloaded(b"0123456789")
     assert file.read(4) == b"0123"
     assert file.read(100) == b"456789"
+    assert not file.ended
     assert file.read(1) == b""
+    assert file.ended
     with pytest.raises(EOFError):
         file.read(1)
 
