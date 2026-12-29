@@ -4,7 +4,7 @@
 """What has been cached and what failed, kept in SQLite between runs."""
 
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -99,6 +99,7 @@ class TierSummary:
     projects: int
     cached: int
     cached_bytes: int
+    by_tool: int
     failed: int
 
 
@@ -115,9 +116,17 @@ class Failure:
 class State:
     """The record of files, package metadata and what was learned."""
 
-    def __init__(self, db: aiosqlite.Connection) -> None:
-        """Use an open database that already has the schema."""
+    def __init__(
+        self, db: aiosqlite.Connection, clock: Callable[[], float] = time.time
+    ) -> None:
+        """Use an open database that already has the schema.
+
+        Args:
+            db: The database.
+            clock: Tells the time in seconds since the epoch; tests replace it.
+        """
         self._db = db
+        self._now = clock
 
     async def _row(self, sql: str, *args: object) -> aiosqlite.Row | None:
         async with self._db.execute(sql, args) as cursor:
@@ -162,12 +171,12 @@ class State:
         if text is None:
             return None
         stored = _TopPackages.model_validate_json(text)
-        fresh = time.time() - stored.fetched_at < TOP_PACKAGES_DAYS * DAY
+        fresh = self._now() - stored.fetched_at < TOP_PACKAGES_DAYS * DAY
         return stored.names if fresh or even_if_old else None
 
     async def set_top_packages(self, names: tuple[str, ...]) -> None:
         """Keep the list of most-downloaded projects for the next runs."""
-        stored = _TopPackages(fetched_at=time.time(), names=names)
+        stored = _TopPackages(fetched_at=self._now(), names=names)
         await self._set_fact("top_packages", stored.model_dump_json())
 
     async def get_metadata(self, filename: str) -> str | None:
@@ -192,7 +201,7 @@ class State:
         row = await self._row(sql, key)
         if row is None:
             return None
-        now = time.time()
+        now = self._now()
         fresh = now - float(row["checked"]) < recheck_days * DAY
         if row["status"] == Skip.CACHED and fresh:
             return Skip.CACHED
@@ -212,7 +221,7 @@ class State:
             sha256: Its digest there.
             by_tool: Whether this tool made Artifactory fetch it.
         """
-        now = time.time()
+        now = self._now()
         sql = """
             INSERT INTO files (key, project, version, filename, tier, size, sha256,
                                path, status, first_cached, checked, by_tool)
@@ -229,7 +238,7 @@ class State:
 
     async def record_failed(self, item: Planned, error: str) -> None:
         """Record a failure, to be retried after a delay that doubles each time."""
-        now = time.time()
+        now = self._now()
         row = await self._row("SELECT attempts FROM files WHERE key = ?", item.key)
         attempts = 1 if row is None else int(row["attempts"]) + 1
         retry_at = now + min(LAST_RETRY, FIRST_RETRY * 2 ** (attempts - 1))
@@ -252,6 +261,7 @@ class State:
             SELECT tier, COUNT(DISTINCT project) AS projects,
                    SUM(status = 'cached') AS cached,
                    SUM(CASE WHEN status = 'cached' THEN size ELSE 0 END) AS bytes,
+                   SUM(status = 'cached' AND by_tool) AS by_tool,
                    SUM(status = 'failed') AS failed
             FROM files GROUP BY tier ORDER BY MIN(rowid)
         """
@@ -262,6 +272,7 @@ class State:
                 projects=int(row["projects"]),
                 cached=int(row["cached"]),
                 cached_bytes=int(row["bytes"]),
+                by_tool=int(row["by_tool"]),
                 failed=int(row["failed"]),
             )
             for row in rows
@@ -286,12 +297,15 @@ class State:
 
 
 @asynccontextmanager
-async def open_state(path: Path, *, exclusive: bool = False) -> AsyncGenerator[State]:
+async def open_state(
+    path: Path, *, exclusive: bool = False, clock: Callable[[], float] = time.time
+) -> AsyncGenerator[State]:
     """Open the state file, creating it if needed.
 
     Args:
         path: The SQLite file.
         exclusive: Refuse to open while another exclusive user has it.
+        clock: Tells the time in seconds since the epoch; tests replace it.
 
     Raises:
         StateLockedError: ``exclusive`` was asked for and somebody else has it.
@@ -309,7 +323,7 @@ async def open_state(path: Path, *, exclusive: bool = False) -> AsyncGenerator[S
             await db.execute("PRAGMA journal_mode = WAL")
             await db.execute("PRAGMA synchronous = NORMAL")
             await db.executescript(_SCHEMA)
-            yield State(db)
+            yield State(db, clock)
     finally:
         if lock is not None:
             lock.release()

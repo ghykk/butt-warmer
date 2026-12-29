@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import NormalizedName, canonicalize_name
@@ -66,7 +66,7 @@ class ArtifactoryConfig(_Section):
     url: str
     repo: str
     cache_repo: str
-    method: Method | Literal["auto"] = "auto"
+    method: Method | None = None
     ca_bundle: Path | None = None
     warm_timeout_seconds: PositiveFloat = 1800
 
@@ -76,6 +76,16 @@ class ArtifactoryConfig(_Section):
         if isinstance(data, dict) and isinstance(repo := data.get("repo"), str):
             return {"cache_repo": f"{repo}-cache", **data}
         return data
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def _method_or_auto(cls, value: object) -> object:
+        if value == "auto":
+            return None
+        if value not in list(Method):
+            msg = f"must be auto, {', '.join(Method)}"
+            raise ValueError(msg)
+        return value
 
     @field_validator("url")
     @classmethod
@@ -190,8 +200,8 @@ class Config:
         """
         if not names:
             return self.tiers
-        known = {tier.name for tier in self.tiers}
-        if unknown := sorted(set(names) - known):
+        known = [tier.name for tier in self.tiers]
+        if unknown := sorted(set(names) - set(known)):
             msg = f"no such tier: {', '.join(unknown)} (have: {', '.join(known)})"
             raise ConfigError(msg)
         return tuple(tier for tier in self.tiers if tier.name in names)
@@ -287,13 +297,18 @@ def parse_top_packages(text: str) -> tuple[str, ...]:
     text with one name per line.
 
     Raises:
-        ValueError: The text is JSON of another shape.
+        ValueError: The text is JSON of another shape, or something in it is
+            not a project name, as in an error page.
     """
     if text.lstrip().startswith("{"):
         rows = _TopPackages.model_validate_json(text).rows
-        return tuple(row.project for row in rows)
-    lines = (line.strip() for line in text.splitlines())
-    return tuple(line for line in lines if line and not line.startswith("#"))
+        names = tuple(row.project for row in rows)
+    else:
+        lines = (line.strip() for line in text.splitlines())
+        names = tuple(line for line in lines if line and not line.startswith("#"))
+    for name in names:
+        canonicalize_name(name, validate=True)
+    return names
 
 
 def _is_url(text: str) -> bool:

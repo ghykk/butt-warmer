@@ -12,12 +12,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Final
 
+import typer
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 from rich.text import Text
 
-from artiwarm.config import GIB, Method, Tier
+from artiwarm.config import GIB, Tier
 from artiwarm.console import err, human, out
 from artiwarm.plan import Item, Planner
 from artiwarm.session import Session
@@ -66,6 +67,13 @@ class _TierPlan:
     cached: int = 0
     waiting: int = 0
 
+    @property
+    def size_text(self) -> str:
+        """The size of what is to be cached, as far as the index tells it."""
+        if self.unsized and self.unsized == self.to_cache:
+            return "unknown"
+        return human(self.size) + (" +" if self.unsized else "")
+
 
 async def plan(session: Session, tiers: Sequence[Tier], *, list_files: bool) -> int:
     """Show what the next runs would cache; changes nothing.
@@ -96,8 +104,8 @@ async def plan(session: Session, tiers: Sequence[Tier], *, list_files: bool) -> 
                     tier.size += item.size
                     tier.unsized += not item.size
                     if list_files:
-                        line = f"{item.tier}\t{item.size}\t{item.filename}"
-                        out.print(line, soft_wrap=True)
+                        # Not through rich, which would turn the tabs into spaces.
+                        typer.echo(f"{item.tier}\t{item.size}\t{item.filename}")
     finally:
         await planner.aclose()
 
@@ -107,18 +115,26 @@ async def plan(session: Session, tiers: Sequence[Tier], *, list_files: bool) -> 
     for column in table.columns[1:]:
         column.justify = "right"
     for name, tier in plans.items():
-        size = human(tier.size) + (" +" if tier.unsized else "")
         table.add_row(
-            name, str(tier.to_cache), size, str(tier.cached), str(tier.waiting)
+            name,
+            str(tier.to_cache),
+            tier.size_text,
+            str(tier.cached),
+            str(tier.waiting),
         )
     report.print(table)
-    total = sum(tier.size for tier in plans.values())
-    if total:
-        runs = -(-total // int(cfg.limits.gib_per_run * GIB))
-        report.print(f"At {cfg.limits.gib_per_run:g} GiB per run: about {runs} run(s).")
-    if any(tier.unsized for tier in plans.values()):
+    files = sum(tier.to_cache for tier in plans.values())
+    unsized = sum(tier.unsized for tier in plans.values())
+    if files:
+        size = sum(tier.size for tier in plans.values())
+        by_size = -(-size // max(1, int(cfg.limits.gib_per_run * GIB)))
+        runs = max(by_size, -(-files // cfg.limits.files_per_run))
+        about = "at least" if unsized else "about"
+        report.print(f"Within the limits that takes {about} {runs} run(s).")
+    if unsized:
         report.print(
-            "+ The index gives no size for some files, so the total is higher."
+            f"The index gives no size for {unsized} file(s). "
+            "A run asks Artifactory for it before it fetches one."
         )
     report.print("Cached counts what the state file knows. A run asks Artifactory.")
     _print_notes(planner, report)
@@ -137,11 +153,7 @@ async def run(session: Session, tiers: Sequence[Tier], *, strict: bool) -> int:
         The exit status.
     """
     cfg = session.cfg
-    forced = cfg.artifactory.method
-    methods = Methods(
-        await session.state.method_verdicts(),
-        forced if isinstance(forced, Method) else None,
-    )
+    methods = Methods(await session.state.method_verdicts(), cfg.artifactory.method)
     planner = Planner(cfg, session.art, session.state, session.pypi, read_files=True)
     columns = (
         SpinnerColumn(),
@@ -218,10 +230,20 @@ async def test_methods(session: Session, *, every: bool) -> int:
     out.print(table)
     best = next((trial.method for trial in trials if trial.works), None)
     if best is None:
-        out.print("No method worked. Check the notes above and the configuration.")
+        if trials[-1].works is None:
+            out.print(
+                "There was nothing to test with: every planned file is cached "
+                "already, or none of the others is between 1 and 8 MiB."
+            )
+        else:
+            out.print(
+                "Not even a full download put a file into "
+                f"{cfg.artifactory.cache_repo}. Check that artifactory.cache_repo "
+                "names the cache of the remote repository that fetches from PyPI."
+            )
         return 1
     out.print(f"Runs will use {LABELS[best]}. This is kept in {cfg.state.name}.")
-    if isinstance(cfg.artifactory.method, Method):
+    if cfg.artifactory.method is not None:
         out.print(f"But artifactory.method = {cfg.artifactory.method} overrides it.")
     return 0
 
@@ -238,11 +260,13 @@ async def status(path: Path) -> int:
         failures = await state.failures()
     if verdicts:
         for method, works in verdicts.items():
-            out.print(f"{LABELS[method].capitalize()}: {'works' if works else 'no'}")
+            label = LABELS[method]
+            verdict = "works" if works else "does not work"
+            out.print(f"{label[0].upper()}{label[1:]}: {verdict}")
     else:
         out.print("No fetch method has been tested yet.")
 
-    table = Table("Tier", "Projects", "Cached", "Size", "Failed")
+    table = Table("Tier", "Projects", "Cached", "Size", "By this tool", "Failed")
     for column in table.columns[1:]:
         column.justify = "right"
     for row in tiers:
@@ -251,6 +275,7 @@ async def status(path: Path) -> int:
             str(row.projects),
             str(row.cached),
             human(row.cached_bytes),
+            str(row.by_tool),
             str(row.failed),
         )
     out.print(table)

@@ -4,7 +4,6 @@
 """Everything a command works with: configuration, clients and state."""
 
 import logging
-import ssl
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -64,7 +63,7 @@ async def open_session(draft: Draft, *, exclusive: bool) -> AsyncGenerator[Sessi
             stack.push_async_callback(server.aclose)
             direct = Http(new_client(ca_bundle=ca_bundle, connections=limits.lookups))
             stack.push_async_callback(direct.aclose)
-        except (OSError, ssl.SSLError) as error:
+        except OSError as error:  # ssl.SSLError is one too
             msg = f"cannot use artifactory.ca_bundle {ca_bundle}: {error}"
             raise ConfigError(msg) from None
 

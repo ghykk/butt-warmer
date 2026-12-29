@@ -161,28 +161,37 @@ class Warmer:
         deadline = loop.time() + limits.minutes_per_run * 60
         slots = asyncio.Semaphore(limits.downloads)
         async with aclosing(items), asyncio.TaskGroup() as tasks:
-            async for item in items:
-                if limits.minutes_per_run and loop.time() > deadline:
-                    self._stop(f"the time limit of {limits.minutes_per_run:g} minutes")
-                if self.totals.stop_reason:
-                    break
-                self.totals.planned += 1
-                skip = await self.state.skip_reason(
-                    item.key, recheck_days=limits.recheck_days
-                )
-                if skip is Skip.CACHED:
-                    self.totals.known_cached += 1
-                elif skip is Skip.WAITING:
-                    self.totals.not_due += 1
-                else:
-                    # Waiting for a free slot here keeps planning, which costs
-                    # requests too, only just ahead of the fetching.
-                    await slots.acquire()
-                    task = tasks.create_task(self._guarded(item))
-                    task.add_done_callback(lambda _: slots.release())
+            try:
+                async for item in items:
+                    if limits.minutes_per_run and loop.time() > deadline:
+                        self._stop(
+                            f"the time limit of {limits.minutes_per_run:g} minutes"
+                        )
+                    if self.totals.stop_reason:
+                        break
+                    if await self._wanted(item):
+                        # Waiting for a free slot here keeps planning, which
+                        # costs requests too, only just ahead of the fetching.
+                        await slots.acquire()
+                        task = tasks.create_task(self._guarded(item))
+                        task.add_done_callback(lambda _: slots.release())
+            except ArtifactoryError as error:
+                # The planner cannot go on. What is being fetched may finish.
+                self._fatal = self._fatal or error
         if self._fatal is not None:
             raise self._fatal
         return self.totals
+
+    async def _wanted(self, item: Item) -> bool:
+        """Count a planned file, and say whether Artifactory is to be asked."""
+        self.totals.planned += 1
+        days = self.cfg.limits.recheck_days
+        skip = await self.state.skip_reason(item.key, recheck_days=days)
+        if skip is Skip.CACHED:
+            self.totals.known_cached += 1
+        elif skip is Skip.WAITING:
+            self.totals.not_due += 1
+        return skip is None
 
     def _stop(self, reason: str) -> None:
         self.totals.stop_reason = self.totals.stop_reason or reason
@@ -361,19 +370,20 @@ async def probe(
     lookups = 0
     async with aclosing(items):
         async for item in items:
+            lookups += 1
+            if await art.lookup(item.key) is None:
+                head_is_free = any(
+                    trial.method is Method.HEAD and trial.works is False
+                    for trial in trials
+                )
+                trial = await _trial(art, pending[0], item, head_is_free=head_is_free)
+                if trial is not None:
+                    trials.append(trial)
+                    del pending[0]
+                    if trial.works and not every:
+                        pending.clear()
             if not pending or lookups >= PROBE_LOOKUPS:
                 break
-            lookups += 1
-            if await art.lookup(item.key) is not None:
-                continue
-            head = next((t for t in trials if t.method is Method.HEAD), None)
-            trial = await _trial(art, pending[0], item, head_is_free=head is not None)
-            if trial is None:
-                continue
-            trials.append(trial)
-            del pending[0]
-            if trial.works and not every:
-                pending.clear()
     trials += [
         Trial(method, "", 0, None, "not tested: no suitable uncached file found")
         for method in pending
@@ -401,11 +411,11 @@ async def _trial(
     if not TRIAL_MIN_BYTES <= size <= TRIAL_MAX_BYTES:
         return None
     attempt = await art.fetch(method, item.key, item.url)
+    if not attempt.ok:
+        return await _refused(art, method, item, size, attempt)
     patience = settle_seconds(method, size, art.cfg.warm_timeout_seconds)
     works = False
-    if not attempt.ok:
-        detail = str(attempt)
-    elif await art.wait_cached(item.key, patience) is None:
+    if await art.wait_cached(item.key, patience) is None:
         detail = (
             f"answered {attempt}, but the file was not cached {patience:.0f} s later"
         )
@@ -418,16 +428,32 @@ async def _trial(
 
 
 async def _trial_head(art: Artifactory, item: Item) -> Trial | None:
-    """Test whether a HEAD request is enough; any file size can prove that it is."""
+    """Test whether a HEAD request is enough; a file of any size can prove it."""
     attempt = await art.fetch(Method.HEAD, item.key, item.url)
     size = item.size or attempt.size
     if not attempt.ok:
-        return Trial(Method.HEAD, item.filename, size, works=False, detail=str(attempt))
+        return await _refused(art, Method.HEAD, item, size, attempt)
     waited = min(size, TRIAL_MAX_BYTES)
     patience = settle_seconds(Method.HEAD, waited, art.cfg.warm_timeout_seconds)
     if await art.wait_cached(item.key, patience) is not None:
         return Trial(Method.HEAD, item.filename, size, works=True, detail="file cached")
-    if size > TRIAL_MAX_BYTES:
-        return None  # too big to say that it would never have arrived
+    if not size or size > TRIAL_MAX_BYTES:
+        return None  # it may be so big that Artifactory is still fetching it
     detail = f"answered {attempt}, but the file was not cached {patience:.0f} s later"
     return Trial(Method.HEAD, item.filename, size, works=False, detail=detail)
+
+
+async def _refused(
+    art: Artifactory, method: Method, item: Item, size: int, attempt: Attempt
+) -> Trial | None:
+    """Tell a method that does not work from a file that cannot be had.
+
+    A policy may refuse one file, which says nothing about the method. A full
+    download of the same file tells the two apart.
+    """
+    if method is not Method.STREAM:
+        control = await art.fetch(Method.STREAM, item.key, item.url)
+        if control.ok:
+            detail = f"answered {attempt}"
+            return Trial(method, item.filename, size, works=False, detail=detail)
+    return None
