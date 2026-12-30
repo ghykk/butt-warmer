@@ -734,8 +734,8 @@ def kept(releases: Releases) -> dict[str, list[str]]:
 # is none.
 LEFT: Final = {"1.0": ["demo-1.0-py3-none-any.whl"], "2.0": ["demo-2.0.tar.gz"]}
 LEFT_OUT: Final = (
-    "demo: 2 files are left out, because their links lead out of the files of "
-    "a repository."
+    "demo: left out 2 of 4 files, whose links are too long or lead out of the "
+    "files of a repository."
 )
 
 
@@ -777,16 +777,69 @@ async def test_such_a_file_is_left_out_of_a_page_from_pypi_as_well(
     )
 
 
-async def test_no_file_is_left_out_of_a_page_whose_keys_are_plain(
+async def test_the_warning_counts_the_files_left_out_and_comes_once_for_a_page(
     pypi: Linking, catalogs: Catalogs, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # Dots that are no part of their own, and slashes that follow each other.
     pypi.json_index = True
-    pypi.link = at(f"https://{FILES_HOST}/a/..b/.c./...//d")
+    for version in ("1.0", "2.0", "3.0"):
+        pypi.add_wheel("demo", version)
+    outside = {
+        pypi.add_sdist("demo", version, {}).filename for version in ("2.0", "3.0")
+    }
+    pypi.link = lambda file: (
+        f"https://{FILES_HOST}/packages/{file.key}/.."
+        if file.filename in outside
+        else RELATIVE + file.key
+    )
+    releases = await catalogs(None).releases(DEMO)
+    # Three files are kept and two are left out, so that the one number
+    # cannot stand in for the other.
+    assert releases.count == 3
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    assert warnings == [LEFT_OUT.replace("4", "5")]
+
+
+async def test_a_file_whose_link_is_too_long_to_ask_for_is_left_out(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory
+) -> None:
+    # Every "+" takes three characters in the address of the key. httpx takes
+    # the longer of these links and refuses the address that comes of it.
+    pypi.json_index = True
+    hosted = [pypi.add_wheel("demo", version) for version in ("1.0", "2.0", "3.0")]
+    start = f"https://{FILES_HOST}/packages/"
+    lengths = dict(
+        zip([file.filename for file in hosted], [4096, 4097, 22_000], strict=True)
+    )
+    pypi.link = lambda file: (
+        start
+        + "+" * (lengths[file.filename] - len(start) - len(file.filename) - 1)
+        + f"/{file.filename}"
+    )
+    releases = await catalogs(None).releases(DEMO)
+    assert kept(releases) == {"1.0": [hosted[0].filename]}
+    [file] = releases.files[Version("1.0")]
+    # No error of httpx, which would end the run.
+    assert await art.lookup(file.key) is None
+
+
+async def test_no_file_is_left_out_for_dots_and_slashes_that_httpx_leaves_alone(
+    pypi: Linking, catalogs: Catalogs, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Dots that are no part of their own, and slashes that follow each other,
+    # in the key itself: what follows the last "/packages/" of the link.
+    pypi.json_index = True
+    pypi.link = lambda file: (
+        f"https://{FILES_HOST}/packages/a/..b/.c./...//d/{file.filename}"
+    )
     hosted = pypi.add_wheel("demo", "1.0")
     releases = await catalogs(None).releases(DEMO)
     [file] = releases.files[Version("1.0")]
-    assert file.url == FILES + hosted.key
+    assert file.key == f"a/..b/.c./...//d/{hosted.filename}"
+    assert file.url == FILES + file.key
     assert releases.count == 1
     assert "left out" not in caplog.text
 
@@ -813,6 +866,32 @@ async def test_a_dot_that_httpx_leaves_alone_does_not_tell_against_a_link(
     [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
     assert file.url == URL + path.format(hosted.filename)
     assert file.has_metadata
+
+
+async def test_a_link_in_another_scheme_is_not_under_the_configured_url_on_any_port(
+    pypi: Linking, catalogs: Catalogs, art: Artifactory
+) -> None:
+    pypi.sidecars = True
+    # The port of the configured URL, asked in http: another server.
+    pypi.link = at(f"http://{HOST}:443/artifactory")
+    hosted = pypi.add_wheel("demo", "1.0")
+    [file] = (await catalogs(None).releases(DEMO)).files[Version("1.0")]
+    assert file.url == art.file_url(hosted.key) == hosted.artifactory_url
+    assert not file.has_metadata
+
+
+async def test_a_link_with_the_user_in_another_case_is_not_under_the_configured_url(
+    door: Door, catalogs: Catalogs, art: Artifactory
+) -> None:
+    written = f"https://user@{HOST}/artifactory"
+    link = f"https://USER@{HOST}/artifactory/packages/aa/{NAME}"
+    page = f'<a href="{link}" data-core-metadata="true">{NAME}</a>'
+    door.inside = httpx.MockTransport(lambda _: httpx.Response(200, html=page))
+    releases = await catalogs(None, art=configured(art, written)).releases(DEMO)
+    [file] = releases.files[Version("1.0")]
+    # Another user is another address to httpx, which sends the name along.
+    assert file.url == f"{written}/api/pypi/{REPO}/packages/packages/aa/{NAME}"
+    assert not file.has_metadata
 
 
 @pytest.mark.parametrize(

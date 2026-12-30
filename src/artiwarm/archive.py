@@ -68,6 +68,12 @@ _UNREADABLE_ZIP: Final = (
     ValueError,
     OSError,
 )
+# The start of a file in the older container of LZMA: the usual properties and
+# the size of the dictionary, a multiple of 64 KiB. In a stream tarfile knows
+# such a file for a dictionary of 8 MiB only, and pip reads it for any. A tar
+# file that is not compressed starts with a name, which zeros follow to its
+# end, so one that starts with a file called "]" does not match.
+_LZMA_ALONE: Final = re.compile(rb"\x5d\x00\x00(?!\x00\x00)")
 # tarfile makes a TarError of most failures, but not of all: a stream that ends
 # inside its gzip header is a TypeError, data after the end of a bz2 or xz
 # stream is an EOFError, as is reading on beyond what was downloaded (see
@@ -523,7 +529,8 @@ def _tar_members(data: bytes, select: Select) -> Members | None:
     ended = False
     downloaded = _Downloaded(data)
     try:
-        with tarfile.open(fileobj=downloaded, mode="r|*") as archive:
+        mode = "r|xz" if _LZMA_ALONE.match(data) else "r|*"
+        with tarfile.open(fileobj=downloaded, mode=mode) as archive:
             for member in archive:
                 is_tar = True
                 # A link cannot be read from a stream, so it is not asked for.

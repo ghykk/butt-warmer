@@ -76,6 +76,10 @@ _SERVERS: Final = 256
 INDEX_UNAVAILABLE: Final = "projects whose index page could not be read"
 INDEX_FROM_PYPI: Final = "index pages read from PyPI instead of Artifactory"
 
+# The longest link of a file that is asked for. A key takes up to twelve times
+# as many characters in an address as in a link, and httpx raises an error that
+# is no HTTPError for an address of more than 65,536.
+_LONGEST_LINK: Final = 4096
 K = TypeVar("K")
 V = TypeVar("V")
 # The scheme, the host and the port of a URL, as the client for Artifactory
@@ -462,7 +466,9 @@ def _addressed(
     "..", and a release with it when it has no other file. The repository
     serves a file at the address of its key and answers for its key whether
     it holds the file. httpx resolves such a part, so the request would be
-    for another path of the server than the one of the repository's files.
+    for another path of the server than the one of the repository's files. A
+    file with a link of more than ``_LONGEST_LINK`` characters is left out as
+    well, because no request for it may be possible.
     """
     kept = {
         version: tuple(address(file) for file in found if _keyed(file))
@@ -473,17 +479,20 @@ def _addressed(
     if count == releases.count:
         return Releases(files, releases.versions, count)
     log.warning(
-        "%s: %d files are left out, because their links lead out of the "
-        "files of a repository.",
+        "%s: left out %d of %d files, whose links are too long or lead out of "
+        "the files of a repository.",
         project,
         releases.count - count,
+        releases.count,
     )
     versions = tuple(version for version in releases.versions if version in files)
     return Releases(files, versions, count)
 
 
 def _keyed(file: DistFile) -> bool:
-    """Whether the key of a file names a file among those of a repository."""
+    """Whether the link of a file names a file among those of a repository."""
+    if len(file.url) > _LONGEST_LINK:
+        return False
     key = file.key
     return bool(key) and _DOTTED_KEY.search(key) is None
 

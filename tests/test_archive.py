@@ -1036,6 +1036,17 @@ async def test_the_wanted_members_of_an_sdist_are_read_from_one_download(
     assert server.requests[0].headers["Accept-Encoding"] == "identity"
 
 
+async def test_a_tar_file_that_starts_like_one_packed_with_lzma_is_read(
+    server: Server, http: Http
+) -> None:
+    # A file with this name puts the first three bytes of such a file first.
+    first = (tarfile.TarInfo("]"), b"")
+    server.content = packed(first, (tarfile.TarInfo(PKG_INFO), CORE), how="tar")
+    assert server.content.startswith(b"\x5d\x00\x00")
+    found = await read_tar_members(http, SDIST_URL, describes, never)
+    assert found == whole({PKG_INFO: CORE})
+
+
 @pytest.mark.parametrize("how", ["tar", "gz", "bz2", "xz"])
 async def test_a_tar_file_is_read_however_it_is_compressed(
     server: Server, http: Http, how: str

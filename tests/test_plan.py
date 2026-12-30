@@ -2143,12 +2143,15 @@ async def test_an_sdist_listed_after_one_in_a_zip_file_is_read_for_what_it_needs
     packed = pack(gzip.decompress(sdist("demo", "1.0", members)))
     # Of two sdists of a release pip takes the one that the page lists last.
     # So this one is planned, and it has to say what the release needs.
-    pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", members))
+    other = source("demo", "1.0", requires=["decoy"], build=["decoy-builder"])
+    pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", other))
     chosen = pypi.add(f"demo-1.0.{suffix}", packed)
     dependency = pypi.add_wheel("dependency", "1")
     builder = pypi.add_wheel("builder", "1")
-    # What would be planned for an sdist that says nothing of its build.
-    pypi.add_wheel("setuptools", "80")
+    # What would be planned for the other sdist, or for one that says nothing of
+    # its build.
+    for name in ("decoy", "decoy_builder", "setuptools"):
+        pypi.add_wheel(name, "80")
     assert await files(planner, make_tier("demo")) == [
         chosen.filename,
         dependency.filename,
