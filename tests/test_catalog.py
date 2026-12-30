@@ -23,7 +23,6 @@ from typing_extensions import override
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
 from artiwarm.catalog import INDEX_FROM_PYPI, INDEX_UNAVAILABLE, Catalog, Memo, note
-from artiwarm.config import ArtifactoryConfig
 from artiwarm.http import Credentials, Http, new_client
 from artiwarm.index import ACCEPT, EMPTY, UNAVAILABLE, DistFile, Releases, parse
 from artiwarm.metadata import FROM_SIBLING, READ_THROUGH_ARTIFACTORY, UNREADABLE
@@ -300,7 +299,9 @@ def without_sizes(releases: Releases) -> list[DistFile]:
 
 def configured(art: Artifactory, url: str) -> Artifactory:
     """Return the same Artifactory with its URL configured in another way."""
-    cfg = ArtifactoryConfig.model_validate({"url": url, "repo": REPO})
+    # Not validated: whatever the configuration file may hold, the catalog has to
+    # tell the files of this address from all others.
+    cfg = art.cfg.model_copy(update={"url": url.rstrip("/")})
     return Artifactory(cfg, art.http)
 
 

@@ -76,10 +76,11 @@ _SERVERS: Final = 256
 INDEX_UNAVAILABLE: Final = "projects whose index page could not be read"
 INDEX_FROM_PYPI: Final = "index pages read from PyPI instead of Artifactory"
 
-# The longest link of a file that is asked for. A key takes up to twelve times
-# as many characters in an address as in a link, and httpx raises an error that
-# is no HTTPError for an address of more than 65,536.
-_LONGEST_LINK: Final = 4096
+# The longest link of a file, and the longest name of a project, that is asked
+# for. A key takes up to twelve times as many characters in an address as in a
+# link, and httpx raises an error that is no HTTPError for an address of more
+# than 65,536.
+_LONGEST_ASKED: Final = 4096
 K = TypeVar("K")
 V = TypeVar("V")
 # The scheme, the host and the port of a URL, as the client for Artifactory
@@ -293,6 +294,10 @@ class Catalog:
         Raises:
             ArtifactoryError: Artifactory rejected the credentials.
         """
+        if len(project) > _LONGEST_ASKED:
+            # A package may require whatever it likes. No index has a project
+            # with such a name.
+            return _Answer(problem="a name too long to ask for", missing=True)
         try:
             response = await self._art.get_index(project)
         except httpx.HTTPError as error:
@@ -467,7 +472,7 @@ def _addressed(
     serves a file at the address of its key and answers for its key whether
     it holds the file. httpx resolves such a part, so the request would be
     for another path of the server than the one of the repository's files. A
-    file with a link of more than ``_LONGEST_LINK`` characters is left out as
+    file with a link of more than ``_LONGEST_ASKED`` characters is left out as
     well, because no request for it may be possible.
     """
     kept = {
@@ -491,7 +496,7 @@ def _addressed(
 
 def _keyed(file: DistFile) -> bool:
     """Whether the link of a file names a file among those of a repository."""
-    if len(file.url) > _LONGEST_LINK:
+    if len(file.url) > _LONGEST_ASKED:
         return False
     key = file.key
     return bool(key) and _DOTTED_KEY.search(key) is None
