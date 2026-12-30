@@ -1820,12 +1820,28 @@ async def test_an_sdist_whose_member_names_start_with_a_dot_is_read(site: Site) 
     assert stated(await site.reader().read(file)) == (["idna"], "", FLIT)
 
 
+def lzma_alone(preset: int) -> Callable[[bytes], bytes]:
+    """Return what packs in the older container of LZMA.
+
+    The preset decides the size of the dictionary, which the file starts with.
+    """
+    return lambda plain: lzma.compress(plain, lzma.FORMAT_ALONE, preset=preset)
+
+
 @pytest.mark.parametrize(
     ("ending", "pack"),
     [
         (".tgz", gzip.compress),
         (".tar.bz2", bz2.compress),
+        (".tbz", bz2.compress),
         (".tar.xz", lzma.compress),
+        (".txz", lzma.compress),
+        (".tlz", lzma_alone(6)),
+        (".tar.lz", lzma_alone(6)),
+        *[
+            pytest.param(".tar.lzma", lzma_alone(preset), id=f".tar.lzma-{preset}")
+            for preset in range(10)
+        ],
         (".tar", bytes),
     ],
 )

@@ -257,6 +257,46 @@ records it again.
 - `artifactory.repo` is meant to be the remote repository. A virtual repository
   should work as long as `cache_repo` names the cache of the remote repository
   behind it, but that is untested.
+- Where the requirements of an install cannot all be met on a target, pip stops
+  with an error. The plan then holds, for each requirement, the newest release
+  that it allows and that installs on the target, and the same for what those
+  releases require, so that at least those are cached. That can be two releases
+  of one project, and none of a project where no release will do. The run
+  counts the install.
+- The same goes for a search that finds no answer within 10,000 rounds. pip
+  allows 200,000, so it may still find one there. A search that has to go back
+  over about 500 releases of one project can end that way after 1,000 rounds,
+  because the resolver that pip uses as well then starts over from a point
+  that it cannot go back from.
+- A project whose index page could not be read is missing from the plan, and
+  the run counts it. What depends on it is planned as if the project were
+  there. A project that Artifactory does not have is counted with them, but
+  for it the plan is what pip does without the project: an older release that
+  does not need it, or the newest of each as above.
+- What building a source distribution needs is read from its `pyproject.toml`.
+  The tool reads up to 32 MiB of an sdist and up to 8 MiB of one file in it.
+  Where the `pyproject.toml` may lie beyond that, setuptools is assumed, the
+  run counts the sdist, and the next run reads it again. Where the `PKG-INFO`
+  lies beyond that and the release has no wheel, the sdist counts as
+  unreadable, and setuptools is assumed whatever its `pyproject.toml` says.
+- Of a tar sdist that is compressed in more than one stream, or written without
+  its end block, only the first stream counts as seen, with the same
+  consequence. An sdist in lzip format cannot be read at all. It counts as
+  unreadable, or, where the release has a wheel that says what it needs, as
+  one whose build requirements could not be read. PyPI has none of these.
+- An sdist made to be costly to unpack, a few kilobytes that claim gigabytes,
+  takes about three times the claimed size in memory, and a time that grows
+  with the square of it: half a minute for 40 MiB on one machine. Until it is
+  read, no file of the packages after it is planned.
+- pip compares the versions of a requirement written with `===` letter by
+  letter. Here the files of a release count as one version however their names
+  write it. So where one page writes a version in two ways, the plan for such
+  a requirement can differ from what pip installs.
+- A target does not give `platform_release` and `platform_version`, which are
+  those of the kernel. That holds for a macOS target as well, whose name gives
+  the version of macOS. A requirement with a marker on either is decided as on
+  a machine that reports none, so it can be left out, and so can the one with
+  the opposite marker.
 
 ## Development
 

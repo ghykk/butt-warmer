@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from packaging.requirements import Requirement
 from typing_extensions import override
 
 from artiwarm.artifactory import Artifactory, ArtifactoryError
@@ -1985,6 +1986,110 @@ async def test_closing_the_planner_stops_the_build_environments_it_still_works_o
     assert asyncio.all_tasks() == before
 
 
+# -- every module together ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "written",
+    [f"https://{HOST.upper()}/artifactory", f"https://{HOST}:443/artifactory"],
+)
+async def test_dependencies_are_read_from_artifactory_however_its_url_was_configured(
+    pypi: FakePyPI, art: Artifactory, state: State, tmp_path: Path, written: str
+) -> None:
+    pypi.sidecars = True
+    app = pypi.add_wheel("app", "1.0", requires=["lib"])
+    lib = pypi.add_wheel("lib", "1.0")
+    configured = ArtifactoryConfig.model_validate({"url": written, "repo": REPO})
+    cfg = replace(make_config(tmp_path), artifactory=configured)
+    # Neither PyPI nor the files themselves may be read: only the metadata
+    # files that Artifactory offers say what a file depends on.
+    planner = Planner(cfg, Artifactory(configured, art.http), state)
+    try:
+        planned = await plan(planner, make_tier("app"))
+    finally:
+        await planner.aclose()
+    # The address of each is written as the configuration writes the URL.
+    served = f"{written}/api/pypi/{REPO}/packages/packages"
+    assert [(item.filename, item.metadata_url) for item in planned] == [
+        (app.filename, f"{served}/{app.key}.metadata"),
+        (lib.filename, f"{served}/{lib.key}.metadata"),
+    ]
+    assert not planner.stats
+
+
+async def test_a_page_that_could_not_be_read_does_not_get_older_releases_planned(
+    pypi: FakePyPI, planners: Planners
+) -> None:
+    pypi.sidecars = True
+    first = pypi.add_wheel("first", "1.0")
+    pypi.add_wheel("app", "0.1")
+    pypi.add_wheel("app", "1.0", requires=["lib"])
+    newest = pypi.add_wheel("app", "2.0", requires=["lib"])
+    pypi.add_wheel("lib", "1.0")
+    pypi.index_status["lib"] = 500
+    planner = planners(pypi=False)
+    # The release from before app needed lib would install without it. It is
+    # not what pip installs once Artifactory serves the page of lib again.
+    assert await files(planner, make_tier("first", "app")) == [
+        first.filename,
+        newest.filename,
+    ]
+    assert planner.stats == {INDEX_UNAVAILABLE: 1}
+
+
+async def test_numbers_with_more_digits_than_python_reads_do_not_end_the_plan(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    absurd = "9" * 5000
+    # pip ends on Python's ValueError at each of these. Here a requirement on
+    # such a version is one that no release meets, and such a Requires-Python
+    # limits nothing.
+    pypi.add_wheel("app", "2.0", requires=[f"lib>={absurd}"])
+    app = pypi.add_wheel("app", "1.0", requires=["lib", "src"])
+    lib = pypi.add_wheel("lib", "1.0", requires_python=f">=3.{absurd}")
+    build = [f"maker>={absurd}", "tool"]
+    src = pypi.add_sdist("src", "1.0", source("src", "1.0", build=build))
+    pypi.add_wheel("maker", "1.0")
+    tool = pypi.add_wheel("tool", "1.0")
+    tier = make_tier("app", f"tool!={absurd}")
+    assert await files(planner, tier) == [
+        app.filename,
+        lib.filename,
+        src.filename,
+        tool.filename,
+    ]
+    # Counted are what building src needs, for maker, and what the tier itself
+    # asks of tool.
+    assert planner.stats == {NOT_INSTALLABLE: 2}
+
+
+async def test_a_required_project_whose_name_is_too_long_for_an_address_is_none(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # httpx refuses the address with an error that is no HTTPError. No index has
+    # such a project, so the release that needs it is passed over, as by pip.
+    pypi.add_wheel("app", "2.0", requires=["a" * 70_000])
+    older = pypi.add_wheel("app", "1.0")
+    assert await files(planner, make_tier("app")) == [older.filename]
+    assert planner.stats == {INDEX_UNAVAILABLE: 1}
+
+
+@pytest.mark.parametrize("written", ["lib>=1,<{0}", "lib<{0},>=1", "lib>={0},<{0}"])
+async def test_a_requirement_that_cannot_be_written_out_is_called_by_its_project(
+    pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture, written: str
+) -> None:
+    # packaging compares the parts of such a requirement to write it out, and
+    # Python refuses to read a number of so many digits.
+    seed = written.format("9" * 5000)
+    with pytest.raises(ValueError, match="Exceeds the limit"):
+        str(Requirement(seed))
+    pypi.add_wheel("lib", "1.0")
+    app = pypi.add_wheel("app", "1.0")
+    assert await files(planner, make_tier(seed, "app")) == [app.filename]
+    assert planner.stats == {NOT_INSTALLABLE: 1}
+    assert f"{NOT_INSTALLABLE}: lib on py3.12/{LINUX}" in caplog.messages
+
+
 # -- what is kept of an sdist, and what is not ---------------------------------
 
 
@@ -2042,19 +2147,22 @@ async def test_a_pyproject_toml_left_out_for_its_size_is_planned_for_as_unknown(
     ("suffix", "pack"),
     [("tar.bz2", bz2.compress), ("tar.xz", lzma.compress), ("tar", bytes)],
 )
-async def test_an_sdist_listed_before_one_in_a_zip_file_is_read_for_what_it_needs(
+async def test_an_sdist_listed_after_one_in_a_zip_file_is_read_for_what_it_needs(
     pypi: FakePyPI, planner: Planner, suffix: str, pack: Callable[[bytes], bytes]
 ) -> None:
     members = source("demo", "1.0", requires=["dependency"], build=["builder"])
     packed = pack(gzip.decompress(sdist("demo", "1.0", members)))
-    # Of the two sdists of the release this one is planned, so it is the one
-    # that has to say what the release needs.
+    # Of two sdists of a release pip takes the one that the page lists last.
+    # So this one is planned, and it has to say what the release needs.
+    other = source("demo", "1.0", requires=["decoy"], build=["decoy-builder"])
+    pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", other))
     chosen = pypi.add(f"demo-1.0.{suffix}", packed)
-    pypi.add("demo-1.0.zip", zip_sdist("demo", "1.0", members))
     dependency = pypi.add_wheel("dependency", "1")
     builder = pypi.add_wheel("builder", "1")
-    # What would be planned for an sdist that says nothing of its build.
-    pypi.add_wheel("setuptools", "80")
+    # What would be planned for the other sdist, or for one that says nothing of
+    # its build.
+    for name in ("decoy", "decoy_builder", "setuptools"):
+        pypi.add_wheel(name, "80")
     assert await files(planner, make_tier("demo")) == [
         chosen.filename,
         dependency.filename,
