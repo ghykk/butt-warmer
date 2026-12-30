@@ -289,6 +289,62 @@ def test_an_address_that_a_path_cannot_follow_is_refused(
     assert said == "must end with its path, without a ? or # part"
 
 
+@pytest.mark.parametrize("setting", BASES)
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://mirror.test/../pypi",
+        "https://mirror.test/./pypi",
+        "https://mirror.test/a/../pypi/",
+        "https://mirror.test/pypi/..",
+        "https://mirror.test/pypi/.",
+    ],
+)
+def test_an_address_that_the_client_would_shorten_is_refused(
+    tmp_path: Path, setting: str, address: str
+) -> None:
+    said = problem_with(tmp_path, setting, address)
+    assert said == "must not have a . or .. part in its path"
+
+
+@pytest.mark.parametrize("setting", ["repo", "cache_repo"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "pypi\t",
+        "py\npi",
+        "py\u200bpi",
+        "pypi/",
+        "api/pypi/pypi",
+        "a?b",
+        "a#b",
+        ".",
+        "..",
+    ],
+)
+def test_a_repository_is_given_by_its_name_alone(
+    tmp_path: Path, setting: str, name: str
+) -> None:
+    names = {"repo": "pypi-remote", "cache_repo": "pypi-kept", setting: name}
+    lines = "".join(f"{key} = {json.dumps(value)}\n" for key, value in names.items())
+    text = MINIMAL.replace('repo = "pypi-remote"\n', lines)
+    with pytest.raises(ConfigError) as error:
+        read(write(tmp_path, text))
+    [line] = str(error.value).splitlines()
+    assert line.endswith(
+        f"artiwarm.toml: artifactory.{setting}: Value error, "
+        "must be the name of a repository and nothing else"
+    )
+
+
+@pytest.mark.parametrize("name", ["pypi-remote", "PyPI_remote.2", "pypi remote", "..a"])
+def test_any_other_name_of_a_repository_is_left_alone(
+    tmp_path: Path, name: str
+) -> None:
+    cfg = load(tmp_path, MINIMAL.replace("pypi-remote", name))
+    assert (cfg.artifactory.repo, cfg.artifactory.cache_repo) == (name, f"{name}-cache")
+
+
 @pytest.mark.parametrize("login", ["r3ader:s3cret", "r3ader", ":s3cret", "r3ader:"])
 def test_a_login_in_the_address_of_artifactory_is_refused_and_not_repeated(
     tmp_path: Path, login: str
@@ -315,6 +371,7 @@ def test_a_login_in_the_address_of_artifactory_is_refused_and_not_repeated(
         "https://art_factory.test/artifactory",
         "https://b\u00fccher.test/artifactory",
         "https://artifactory.test/a%20b/artifactory",
+        "https://artifactory.test/v1..2/.hidden/...",
     ],
 )
 def test_an_address_is_kept_as_written_without_its_last_slash(

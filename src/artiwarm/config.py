@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpx
 from packaging.requirements import InvalidRequirement, Requirement
@@ -36,6 +37,7 @@ TOP_PACKAGES_URL: Final = (
 )
 _SCHEMES: Final = ("https://", "http://")
 _PORTS: Final = range(1, 2**16)
+_DOTS: Final = frozenset({".", ".."})
 _LOGIN_IN_THE_FILE: Final = (
     "must not hold a login; give that in the environment, as ARTIFACTORY_TOKEN "
     "or as ARTIFACTORY_USER with ARTIFACTORY_PASSWORD"
@@ -92,6 +94,14 @@ class ArtifactoryConfig(_Section):
             return None
         if value not in list(Method):
             msg = f"must be auto, {', '.join(Method)}"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("repo", "cache_repo")
+    @classmethod
+    def _one_part_of_a_path(cls, value: str) -> str:
+        if value in _DOTS or set(value) & set("/?#") or not value.isprintable():
+            msg = "must be the name of a repository and nothing else"
             raise ValueError(msg)
         return value
 
@@ -377,6 +387,11 @@ def _base_url(value: str) -> str:
     _url(value)
     if "?" in value or "#" in value:
         msg = "must end with its path, without a ? or # part"
+        raise ValueError(msg)
+    # The client resolves these, so it would ask for another path than the one
+    # that links on an index page are compared with.
+    if not _DOTS.isdisjoint(urlsplit(value).path.split("/")):
+        msg = "must not have a . or .. part in its path"
         raise ValueError(msg)
     return value.rstrip("/")
 
