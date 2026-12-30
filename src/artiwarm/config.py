@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit
 
+import httpx
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import NormalizedName, canonicalize_name
 from pydantic import (
@@ -32,6 +34,13 @@ MIB: Final = 1024**2
 GIB: Final = 1024**3
 TOP_PACKAGES_URL: Final = (
     "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json"
+)
+_SCHEMES: Final = ("https://", "http://")
+_PORTS: Final = range(1, 2**16)
+_DOTS: Final = frozenset({".", ".."})
+_LOGIN_IN_THE_FILE: Final = (
+    "must not hold a login; give that in the environment, as ARTIFACTORY_TOKEN "
+    "or as ARTIFACTORY_USER with ARTIFACTORY_PASSWORD"
 )
 
 
@@ -88,13 +97,21 @@ class ArtifactoryConfig(_Section):
             raise ValueError(msg)
         return value
 
+    @field_validator("repo", "cache_repo")
+    @classmethod
+    def _one_part_of_a_path(cls, value: str) -> str:
+        if value in _DOTS or set(value) & set("/?#") or not value.isprintable():
+            msg = "must be the name of a repository and nothing else"
+            raise ValueError(msg)
+        return value
+
     @field_validator("url")
     @classmethod
-    def _http_url(cls, value: str) -> str:
-        if not value.startswith(("https://", "http://")):
-            msg = "must start with https:// or http://"
-            raise ValueError(msg)
-        return value.rstrip("/")
+    def _address_without_login(cls, value: str) -> str:
+        # Messages print this address, and a login in it would be printed too.
+        if _url(value).userinfo:
+            raise ValueError(_LOGIN_IN_THE_FILE)
+        return _base_url(value)
 
 
 class PypiConfig(_Section):
@@ -106,8 +123,8 @@ class PypiConfig(_Section):
 
     @field_validator("url", "files_url")
     @classmethod
-    def _no_trailing_slash(cls, value: str) -> str:
-        return value.rstrip("/")
+    def _address(cls, value: str) -> str:
+        return _base_url(value)
 
 
 class LimitsConfig(_Section):
@@ -148,6 +165,13 @@ class Document(_Section):
     state: Path = Path("artiwarm.sqlite3")
     top_packages: str = TOP_PACKAGES_URL
     tier: list[TierTable] = Field(min_length=1)
+
+    @field_validator("top_packages")
+    @classmethod
+    def _address_or_file(cls, value: str) -> str:
+        if _is_url(value):
+            _url(value)
+        return value
 
     @property
     def wants_top_packages(self) -> bool:
@@ -322,7 +346,54 @@ def parse_top_packages(text: str) -> tuple[str, ...]:
 
 
 def _is_url(text: str) -> bool:
-    return text.startswith(("https://", "http://"))
+    return text.startswith(_SCHEMES)
+
+
+def _url(value: str) -> httpx.URL:
+    """Read an address as the HTTP client will read it.
+
+    What the client cannot send a request to is refused here: a port that is
+    no number or that does not exist, a character that an address cannot
+    hold, a name that cannot be a host's, and no name at all. To most of
+    these the client answers with an error that is not an ``httpx.HTTPError``.
+
+    Raises:
+        ValueError: No request can be sent to it, with what is wrong.
+    """
+    if not _is_url(value):
+        msg = "must start with https:// or http://"
+        raise ValueError(msg)
+    try:
+        url = httpx.URL(value)
+        host = url.host  # decodes the name, which a request does as well
+    except (httpx.InvalidURL, UnicodeError) as error:
+        msg = f"must be a URL ({error})"
+        raise ValueError(msg) from None
+    if not host:
+        msg = "must name a server"
+        raise ValueError(msg)
+    if url.port is not None and url.port not in _PORTS:
+        msg = f"must have a port from 1 to 65535, not {url.port}"
+        raise ValueError(msg)
+    return url
+
+
+def _base_url(value: str) -> str:
+    """Check an address that paths are added to, and drop its last slash.
+
+    Raises:
+        ValueError: No request can be sent to it, or a path cannot follow it.
+    """
+    _url(value)
+    if "?" in value or "#" in value:
+        msg = "must end with its path, without a ? or # part"
+        raise ValueError(msg)
+    # The client resolves these, so it would ask for another path than the one
+    # that links on an index page are compared with.
+    if not _DOTS.isdisjoint(urlsplit(value).path.split("/")):
+        msg = "must not have a . or .. part in its path"
+        raise ValueError(msg)
+    return value.rstrip("/")
 
 
 def _read_text(path: Path) -> str:

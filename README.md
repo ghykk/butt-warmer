@@ -206,7 +206,8 @@ pip logs in, give the same login through the environment, never in the file:
 `ARTIFACTORY_TOKEN`, or `ARTIFACTORY_USER` with `ARTIFACTORY_PASSWORD`. They are
 sent to the server in `artifactory.url` and to no other: not to PyPI, not along a
 redirect to another host, and not to a server that an index page names. A file
-whose address is on another server is not asked for at all.
+whose address is on another server is not asked for at all. An `artifactory.url`
+with a login in it is refused, because messages print that address.
 
 Proxy settings are taken from the usual `HTTPS_PROXY` and `NO_PROXY` variables.
 Certificates are checked against the operating system's trust store, so a company
