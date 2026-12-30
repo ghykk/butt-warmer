@@ -166,6 +166,7 @@ class Artifactory:
         Raises:
             ArtifactoryError: The cache cannot be inspected with this account.
             httpx.HTTPError: The transport failed.
+            httpx.InvalidURL: The key is too long for a URL.
         """
         layouts = LAYOUTS if self.layout is None else (self.layout,)
         for layout in layouts:
@@ -216,6 +217,7 @@ class Artifactory:
         Raises:
             ArtifactoryError: The cache cannot be inspected with this account.
             httpx.HTTPError: The transport failed.
+            httpx.InvalidURL: The key is too long for a URL.
         """
         deadline = self._clock() + seconds
         delay = FIRST_POLL_SECONDS

@@ -279,6 +279,9 @@ class Warmer:
             self._stop(str(error))
         except httpx.HTTPError as error:
             await self._fail(item, f"{type(error).__name__} talking to Artifactory")
+        except httpx.InvalidURL as error:
+            # A file's key comes from an index page, which may hold anything.
+            await self._fail(item, f"its place in the cache has no valid URL: {error}")
         if self.on_progress is not None:
             self.on_progress(self.totals)
 

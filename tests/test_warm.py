@@ -772,6 +772,18 @@ async def test_a_file_whose_address_is_on_another_server_fails_with_the_reason(
     assert await state.method_verdicts() == {Method.HEAD: True}
 
 
+async def test_a_file_whose_key_is_too_long_for_a_url_fails_alone(
+    fake: FakeArtifactory, run: Run, state: State
+) -> None:
+    odd, fine = small(fake, 2)
+    key = f"{'a' * 2**16}/{odd.key}"
+    totals = await run(replace(odd.item(), key=key), fine)
+    assert (totals.warmed, totals.failed) == (1, 1)
+    [failure] = await state.failures()
+    assert failure.filename == odd.filename
+    assert failure.error == "its place in the cache has no valid URL: URL too long"
+
+
 async def test_a_failed_download_is_recorded_with_its_status(
     fake: FakeArtifactory, run: Run, state: State
 ) -> None:
