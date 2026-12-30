@@ -37,10 +37,12 @@ from artiwarm.resolve import (
     resolve,
     run_all,
 )
-from artiwarm.targets import Target
+from artiwarm.targets import System, Target
 from tests.fake_pypi import LINUX, MemoryCatalog, dist_file, releases_of
 
 TARGET: Final = Target("3.12", LINUX)
+# The system of a target: it tells neither its release nor its version.
+UNTOLD: Final = System()
 A: Final = canonicalize_name("a")
 MANYLINUX: Final = "a-1-cp312-cp312-manylinux_2_17_x86_64.whl"
 # The same wheel under both names of its platform: no better and no worse.
@@ -89,13 +91,13 @@ def selector(
     target: Target = TARGET,
     *,
     patch: int = 0,
+    system: System = UNTOLD,
     sdists: bool = True,
     exclude: Sequence[str] = (),
 ) -> Selector:
     """Describe an installation on one of a target's patch releases."""
-    return Selector(
-        target, target.interpreters[patch], sdists=sdists, exclude=extras(*exclude)
-    )
+    interpreter = target.interpreters[patch].on(system)
+    return Selector(target, interpreter, sdists=sdists, exclude=extras(*exclude))
 
 
 def on(python: str, patch: int) -> Selector:
@@ -114,6 +116,13 @@ def versions(found: Resolution) -> dict[str, str]:
 
 def files(found: Resolution) -> list[str]:
     return [pin.file.filename for pin in found.pins]
+
+
+def asking(found: Resolution) -> set[tuple[str, tuple[str, ...]]]:
+    """Give the markers that ask for the system, each with its extras."""
+    return {
+        (marker.text, tuple(sorted(marker.extras))) for marker in found.system_markers
+    }
 
 
 @pytest.fixture
@@ -135,6 +144,7 @@ async def test_dependencies_are_followed_all_the_way_down(
     assert found.consistent
     assert not found.unreadable
     assert not found.patch_sensitive
+    assert not found.system_markers
 
 
 async def test_pins_start_with_the_requirements_and_go_outwards_from_there(
@@ -1905,6 +1915,173 @@ async def test_patch_sensitivity_of_a_pin_the_search_never_tried_is_reported(
     assert found.patch_sensitive
 
 
+# -- the release of the operating system ----------------------------------------
+
+AT_LEAST_20: Final = 'platform_release >= "20.0"'
+
+
+async def test_a_requirement_for_one_release_of_the_system_is_followed_there(
+    catalog: MemoryCatalog,
+) -> None:
+    for_one = ['b<2; platform_release == "10"', 'b>=2; platform_release != "10"']
+    release(catalog, "a-1", *for_one)
+    release(catalog, "b-2")
+    release(catalog, "b-1")
+    # The system of a target has no release, which is neither 10 nor another.
+    untold = await resolve(needs("a"), selector(), catalog)
+    assert versions(untold) == {"a": "1"}
+    on_10 = await resolve(needs("a"), selector(system=System("10")), catalog)
+    assert versions(on_10) == {"a": "1", "b": "1"}
+    on_11 = await resolve(needs("a"), selector(system=System("11")), catalog)
+    assert versions(on_11) == {"a": "1", "b": "2"}
+    assert untold.consistent
+    assert on_10.consistent
+    assert on_11.consistent
+    asked = {(marker.partition("; ")[2], ()) for marker in for_one}
+    assert asking(untold) == asking(on_10) == asking(on_11) == asked
+
+
+async def test_a_marker_that_asks_for_the_system_is_reported_with_its_extras(
+    catalog: MemoryCatalog,
+) -> None:
+    on_ubuntu = 'extra == "x" and "Ubuntu" in platform_version'
+    release(catalog, "a-1", f"b; {AT_LEAST_20}", "c[x]", 'd; sys_platform == "linux"')
+    release(catalog, "b-1")
+    release(catalog, "c-1", f"e; {on_ubuntu}")
+    release(catalog, "d-1", 'e; python_version >= "3.13"')
+    release(catalog, "e-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert versions(found) == {"a": "1", "c": "1", "d": "1"}
+    # The release with the extra requires the same release without it, so the
+    # file is asked both ways.
+    assert asking(found) == {(AT_LEAST_20, ()), (on_ubuntu, ()), (on_ubuntu, ("x",))}
+
+
+async def test_a_system_marker_of_a_release_that_the_search_gave_up_is_reported(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-2", "b<2", f"c; {AT_LEAST_20}")
+    release(catalog, "a-1")
+    release(catalog, "b-2")
+    release(catalog, "b-1")
+    release(catalog, "c-1")
+    found = await resolve(needs("a", "b>=2"), selector(), catalog)
+    assert versions(found) == {"a": "1", "b": "2"}
+    assert asking(found) == {(AT_LEAST_20, ())}
+
+
+async def test_system_markers_are_also_reported_when_there_is_no_solution(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1", f"b; {AT_LEAST_20}", "missing")
+    release(catalog, "b-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert not found.consistent
+    assert versions(found) == {"a": "1"}
+    assert asking(found) == {(AT_LEAST_20, ())}
+
+
+async def test_a_system_marker_only_the_search_sees_is_reported_without_a_solution(
+    catalog: MemoryCatalog,
+) -> None:
+    # Without a solution the pins are the newest releases, which do not ask
+    # for the system. The older release that the search tried does.
+    release(catalog, "a-2", "missing")
+    release(catalog, "a-1", f"missing; {AT_LEAST_20}")
+    found = await resolve(needs("a"), selector(system=System("20.0")), catalog)
+    assert not found.consistent
+    assert versions(found) == {"a": "2"}
+    assert asking(found) == {(AT_LEAST_20, ())}
+    # On the system of the target the older release installs.
+    untold = await resolve(needs("a"), selector(), catalog)
+    assert untold.consistent
+    assert versions(untold) == {"a": "1"}
+    assert asking(untold) == {(AT_LEAST_20, ())}
+
+
+async def test_a_system_marker_of_a_pin_that_the_search_never_tried_is_reported(
+    catalog: MemoryCatalog,
+) -> None:
+    # As above for the patch release: b-2 is a pin of the answer without a
+    # solution, and the search never looked into it.
+    release(catalog, "a-1", "b<2", "c")
+    release(catalog, "b-2", f"d; {AT_LEAST_20}")
+    release(catalog, "b-1")
+    release(catalog, "c-1", "b>=2")
+    release(catalog, "d-1")
+    found = await resolve(needs("a"), selector(), catalog)
+    assert not found.consistent
+    assert "b-2-py3-none-any.whl" in files(found)
+    assert asking(found) == {(AT_LEAST_20, ())}
+
+
+class Counting(Selector):
+    """A selector that counts how often it works out what a file requires."""
+
+    def __init__(self) -> None:
+        super().__init__(TARGET, TARGET.interpreters[0], sdists=True)
+        self.worked_out = 0
+
+    @override
+    def _expand(
+        self, dependencies: Dependencies, extras: frozenset[NormalizedName]
+    ) -> _Expansion:
+        self.worked_out += 1
+        return super()._expand(dependencies, extras)
+
+
+async def test_what_a_file_asks_of_the_system_reaches_every_resolution_that_meets_it(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1", f"b; {AT_LEAST_20}")
+    release(catalog, "b-1")
+    chooser = Counting()
+    first = await resolve(needs("a"), chooser, catalog)
+    later = await resolve(needs("a"), chooser, catalog)
+    at_once = await asyncio.gather(
+        *(resolve(needs("a"), chooser, catalog) for _ in range(3))
+    )
+    # What the one file requires was worked out for the first of them only.
+    assert chooser.worked_out == 1
+    for found in (first, later, *at_once):
+        assert asking(found) == {(AT_LEAST_20, ())}
+
+
+async def test_a_marker_on_the_system_alone_does_not_tell_patch_releases_apart(
+    catalog: MemoryCatalog,
+) -> None:
+    release(catalog, "a-1", f"b; {AT_LEAST_20}")
+    release(catalog, "b-1")
+    for patch in (0, 1):
+        untold = await resolve(needs("a"), selector(patch=patch), catalog)
+        assert versions(untold) == {"a": "1"}
+        assert not untold.patch_sensitive
+        told = selector(patch=patch, system=System("20.0"))
+        found = await resolve(needs("a"), told, catalog)
+        assert versions(found) == {"a": "1", "b": "1"}
+        assert not found.patch_sensitive
+
+
+async def test_patch_releases_are_told_apart_on_the_system_that_is_installed_on(
+    catalog: MemoryCatalog,
+) -> None:
+    # From release 20 of the system on, the first patch releases need b.
+    early = f'python_full_version < "3.12.4" and {AT_LEAST_20}'
+    release(catalog, "a-1", f"b; {early}")
+    release(catalog, "b-1")
+    for patch in (0, 1):
+        untold = await resolve(needs("a"), selector(patch=patch), catalog)
+        assert versions(untold) == {"a": "1"}
+        assert not untold.patch_sensitive
+    newest = await resolve(needs("a"), selector(system=System("20.0")), catalog)
+    assert versions(newest) == {"a": "1"}
+    assert newest.patch_sensitive
+    oldest = selector(patch=1, system=System("20.0"))
+    first = await resolve(needs("a"), oldest, catalog)
+    assert versions(first) == {"a": "1", "b": "1"}
+    assert first.patch_sensitive
+
+
 # -- a page that could not be read ----------------------------------------------
 
 
@@ -2244,12 +2421,15 @@ def crowd(catalog: MemoryCatalog) -> None:
                 group + (2 * project + version + 1) % 4,
                 group + (project + 3 * version + 5) % 4,
             } - {project}
+            requires = [
+                f"p{other}{LIMITS[(project + 5 * version + other) % len(LIMITS)]}"
+                for other in sorted(others)
+            ]
+            # One more that does not apply on the system of the target.
+            requires.append(f'p{group}; platform_release >= "{version}.{project}"')
             catalog.add(
                 f"p{project}-{version}-py3-none-any.whl",
-                requires=[
-                    f"p{other}{LIMITS[(project + 5 * version + other) % len(LIMITS)]}"
-                    for other in sorted(others)
-                ],
+                requires=requires,
                 requires_python=PYTHONS.get((project + version) % 11, ""),
             )
 
@@ -2288,6 +2468,8 @@ async def test_resolutions_at_once_on_one_selector_answer_as_each_does_alone() -
     assert together == alone
     # Some of them have a solution and some have none.
     assert {found.consistent for found in alone} == {True, False}
+    # They met different markers that ask for the system.
+    assert len({found.system_markers for found in alone}) > 4
 
 
 async def test_sixteen_searches_run_at_the_same_time_and_a_seventeenth_waits(
@@ -2840,6 +3022,33 @@ def test_what_a_file_requires_is_worked_out_once_per_record_and_extras() -> None
     with_extra = chooser.expand(record, extras("x"))
     assert with_extra.needs == tuple(needs("b", "c>=2"))
     assert chooser.expand(record, extras("x")) is with_extra
+
+
+def test_what_a_file_asks_of_the_system_is_listed_once_with_the_extras() -> None:
+    on_ubuntu = 'extra == "x" and "Ubuntu" in platform_version'
+    record = Dependencies(
+        (
+            Requirement(f"b; {AT_LEAST_20}"),
+            Requirement(f"c; {AT_LEAST_20}"),
+            Requirement(f"d; {on_ubuntu}"),
+            Requirement('e; sys_platform == "linux"'),
+        )
+    )
+    chooser = selector()
+    plain = chooser.expand(record, extras())
+    assert plain.needs == tuple(needs("e"))
+    assert [(marker.text, marker.extras) for marker in plain.system_markers] == [
+        (AT_LEAST_20, extras()),
+        (on_ubuntu, extras()),
+    ]
+    with_extra = chooser.expand(record, extras("x")).system_markers
+    assert [(marker.text, marker.extras) for marker in with_extra] == [
+        (AT_LEAST_20, extras("x")),
+        (on_ubuntu, extras("x")),
+    ]
+    told = selector(system=System("23.4.0", "Ubuntu")).expand(record, extras("x"))
+    assert told.needs == tuple(needs("b", "c", "d", "e"))
+    assert told.system_markers == with_extra
 
 
 def test_a_python_requirement_that_says_nothing_is_no_requirement() -> None:

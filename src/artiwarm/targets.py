@@ -4,10 +4,11 @@
 """Install targets: a Python version on a platform, and what installs there."""
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from typing import Final
+from itertools import chain
+from typing import Final, Self
 
 from packaging import tags
 from packaging.markers import Marker, UndefinedEnvironmentName
@@ -80,30 +81,164 @@ _FIRST_WITHOUT_M: Final = 8
 _FIRST_FREE_THREADED: Final = 13
 # A patch number above any real one: "3.12" then stands for the newest 3.12.
 _NEWEST_PATCH: Final = 99
+# The marker variables for the release and the version of the operating system.
+_RELEASE: Final = "platform_release"
+_VERSION: Final = "platform_version"
+# One side of a comparison in a marker as packaging writes it: a text in the
+# quotation mark that it does not hold, or a name. The four words are what
+# else a marker has of letters.
+_OPERAND: Final = re.compile(r""""[^"]*"|'[^']*'|[\w.]+""")
+_NOT_OPERANDS: Final = frozenset({"and", "or", "in", "not"})
+_DIGITS: Final = re.compile(r"[0-9]+")
+# How much is decided at most to find one more system. Every comparison of
+# every marker counts once on each system that is planned or tried, and once
+# more for every hundred characters of the marker and of the system's texts,
+# which take about as long to read as a short comparison takes to decide.
+# pyobjc, which asks for the release in 22 ways, comes to about 1,500 where
+# every value has to be tried. Spending all of it takes up to a fifth of a
+# second: that long for "~=", and a quarter of that for most other markers.
+MAX_DECISIONS: Final = 20_000
+_LONG: Final = 100
 
 
 class TargetError(ValueError):
     """A Python version or platform name is not understood."""
 
 
+class TooManyTextsError(Exception):
+    """Markers compare the system with more texts, or longer ones, than are tried.
+
+    Finding one more system would take more decisions than one search makes.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class System:
+    """What a target leaves open about its operating system.
+
+    A target names a platform, and not which release of the operating system
+    runs on it. A marker can ask for that, so a machine has a value for each
+    of the two variables that do. Both are empty on the first machine that is
+    planned for a target, as on a system that tells neither.
+
+    Attributes:
+        release: The value of ``platform_release``: the release of the kernel,
+            such as "23.4.0" on macOS 14.4 or "5.15.0-91-generic" on Linux.
+        version: The value of ``platform_version``: a description of the
+            kernel's build.
+    """
+
+    release: str = ""
+    version: str = ""
+
+
+_UNTOLD: Final = System()
+
+
+@dataclass(frozen=True, slots=True)
+class SystemMarker:
+    """A marker that asks for the release or the version of the system.
+
+    Attributes:
+        text: The marker as packaging writes it. Two with the same text and
+            the same extras are the same question.
+        extras: The extras that the marker is decided for.
+        marker: The marker.
+    """
+
+    text: str
+    extras: frozenset[NormalizedName]
+    marker: Marker = field(compare=False, repr=False)
+
+    @classmethod
+    def of(
+        cls, marker: Marker | None, extras: frozenset[NormalizedName] = frozenset()
+    ) -> Self | None:
+        """Take a marker if it names the release or the version of the system.
+
+        Whether it does is read from its text. A text in quotation marks that
+        merely holds one of the two names is taken as well, which costs
+        nothing: such a marker is decided alike on every system.
+
+        Args:
+            marker: The environment marker of a requirement, if it has one.
+            extras: The extras that the marker is decided for.
+
+        Returns:
+            None for a marker that names neither, and for one that compares
+            with a text that holds both quotation marks. packaging cannot
+            write such a marker out. It is decided as it is on every machine
+            that is planned, and no machine is planned because of it.
+        """
+        if marker is None:
+            return None
+        try:
+            text = str(marker)
+        except ValueError:
+            return None
+        if _RELEASE in text or _VERSION in text:
+            return cls(text, extras, marker)
+        return None
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class Interpreter:
-    """One patch release of a target's Python.
+    """One patch release of a target's Python on one release of its system.
 
     Environment markers and ``Requires-Python`` are decided by a complete
-    version such as 3.12.4, which a target named "3.12" leaves open. Two
-    interpreters are only equal when they are the same object, because the
-    same version on another platform evaluates markers differently.
+    version such as 3.12.4, which a target named "3.12" leaves open. Markers
+    may also ask for the release and the version of the operating system,
+    which no target tells. An interpreter stands for one machine, which has a
+    value for each of them. Two interpreters are only equal when they are the
+    same object, because the same version on another platform evaluates
+    markers differently.
+
+    Attributes:
+        version: The patch release.
+        system: The release and the version of the operating system. Both are
+            empty for the interpreters that a target is made with.
     """
 
     version: Version
     _environment: Mapping[str, str] = field(repr=False)
+    system: System = _UNTOLD
+    # The interpreters of this patch release on this platform by their
+    # system, this one among them. All of them share the one mapping.
+    _twins: dict[System, "Interpreter"] = field(default_factory=dict, repr=False)
+    # The version alone decides these answers, so twins share them as well.
+    _supported: dict[SpecifierSet, bool] = field(default_factory=dict, repr=False)
     _prepared: dict[str, dict[str, str]] = field(
         default_factory=dict, init=False, repr=False
     )
-    _supported: dict[SpecifierSet, bool] = field(
-        default_factory=dict, init=False, repr=False
-    )
+
+    def __post_init__(self) -> None:
+        """Stand for the system among the twins, where none does yet."""
+        self._twins.setdefault(self.system, self)
+
+    def on(self, system: System) -> "Interpreter":
+        """Return the twin on another release and version of the system.
+
+        That is the same patch release on the same platform. The twin for one
+        value is the same object every time, whichever of the twins is asked,
+        so that what is kept for an interpreter is found again. Every twin
+        that is asked for is kept for as long as the target is, so only a
+        machine that is planned should be asked for.
+        """
+        twin = self._twins.get(system)
+        if twin is None:
+            twin = self._described(system, self._twins)
+        return twin
+
+    def _described(
+        self, system: System, twins: dict[System, "Interpreter"]
+    ) -> "Interpreter":
+        """Describe this patch release on a system, as one of the given twins."""
+        environment = {
+            **self._environment,
+            _RELEASE: system.release,
+            _VERSION: system.version,
+        }
+        return Interpreter(self.version, environment, system, twins, self._supported)
 
     def supports(self, requires_python: SpecifierSet | None) -> bool:
         """Say whether a ``Requires-Python`` value admits this interpreter.
@@ -132,11 +267,12 @@ class Interpreter:
 
         As in pip, the marker is tried with each extra in turn, and without
         any when none is asked for. ``platform_release`` and
-        ``platform_version`` are empty, because a machine that is only
-        described has neither: a comparison with them is decided as pip
-        decides it on a machine that does not tell them. A marker that cannot
-        be decided at all counts as needed: one file too many in the cache is
-        the cheaper mistake.
+        ``platform_version`` have the values of this interpreter's system, and
+        packaging alone decides a comparison with them, as pip does on a
+        machine that tells these values. On the interpreters that a target is
+        made with both are empty, as on a machine that tells neither. A marker
+        that cannot be decided at all counts as needed: one file too many in
+        the cache is the cheaper mistake.
 
         Args:
             marker: The requirement's environment marker, if it has one.
@@ -158,6 +294,81 @@ class Interpreter:
             # for a name that only means something elsewhere, such as in a
             # lock file.
             return True
+
+    def another_system(
+        self, markers: Iterable[SystemMarker], planned: Sequence["Interpreter"]
+    ) -> System | None:
+        """Find a system on which a marker is decided unlike on all planned ones.
+
+        The values that are tried come from the texts that the markers compare
+        the release and the version of the system with. For each variable they
+        are a run of zeros, which as a version is 0 and so below every other
+        release, a run of nines, which is above every version among the texts
+        that has no epoch, then every such text, the text with ".1" appended,
+        which as a version is just above it, the text without ".*" where it
+        ends so, which is a version that it matches, and the empty text, which
+        is no version at all. Both runs are one digit longer than any number
+        in the texts, so that neither is one of the texts or a part of one. A
+        variable that no marker names keeps the value it has here. Where
+        markers name both, each value of one is first tried with the other
+        one empty, so that what waits for one of them alone is found before
+        the many pairs, and then every pair of values.
+
+        A value is only tried, never trusted: what counts is how packaging
+        decides every marker on it. Values on which all markers are decided
+        alike are one machine. The same markers give the same answer in
+        whichever order they were met.
+
+        The values do not stand for every release that there is. Comparisons
+        may hold together only on a release that is none of them: one behind
+        the end of a range such as ``== "23.*"`` or ``~= "23.0"`` and before
+        a later text, one between two texts that are closer together than
+        ".1", the same version as a text written otherwise, one of several
+        that a single text lists, as "11" in ``in "10 11"``, or one that
+        holds two of the texts that markers look for in it. What only such a
+        release gets is not found.
+
+        Args:
+            markers: The markers met so far that ask for the system, each with
+                the extras it was decided for.
+            planned: The interpreters that the install was planned on: twins
+                of this one, or of another patch release on the same platform
+                to learn whether this one is told more than that one was.
+
+        Returns:
+            The first value tried on which this patch release decides at least
+            one marker unlike each of the planned interpreters does, or None
+            if on no value it is told more than they were.
+
+        Raises:
+            TooManyTextsError: Deciding every marker on the planned
+                interpreters and on the values, up to one that is told apart
+                or to the last, takes more than ``MAX_DECISIONS`` comparisons,
+                long texts counted for what they take. Whether another system
+                is told apart is then not known. No more than that was
+                decided.
+        """
+        asked = sorted(
+            set(markers), key=lambda marker: (marker.text, sorted(marker.extras))
+        )
+        compared, comparisons, once = _compared(asked)
+        releases = _values(compared.get(_RELEASE), self.system.release)
+        versions = _values(compared.get(_VERSION), self.system.version)
+        # Not as twins of this one: such a value may never be planned.
+        tried = (self._described(system, {}) for system in _systems(releases, versions))
+        known: set[tuple[bool, ...]] = set()
+        spent = 0
+        for count, machine in enumerate(chain(planned, tried)):
+            system = machine.system
+            spent += once + comparisons * _hundreds((system.release, system.version))
+            if spent > MAX_DECISIONS:
+                raise TooManyTextsError
+            answers = _answers(asked, machine)
+            if count < len(planned):
+                known.add(answers)
+            elif answers not in known:
+                return system
+        return None
 
 
 @dataclass(frozen=True)
@@ -343,8 +554,8 @@ def _environment(
 ) -> dict[str, str]:
     """Build the marker values that the platform decides.
 
-    The release and version of the operating system are not known for a machine
-    that is only described, so they stay empty.
+    The release and the version of the operating system are empty here: a
+    platform does not tell them, and an interpreter has them from its system.
     """
     return {
         "os_name": os_name,
@@ -356,3 +567,97 @@ def _environment(
         "implementation_name": "cpython",
         "platform_python_implementation": "CPython",
     }
+
+
+def _compared(
+    markers: Iterable[SystemMarker],
+) -> tuple[dict[str, list[str]], int, int]:
+    """Read what some markers compare the release and the version with.
+
+    Returns:
+        The texts that each of the two variables is compared with, in the
+        order of the markers, for the variables that are named at all. Then
+        how many comparisons deciding all the markers once takes, where a
+        marker is decided once for each of its extras. Then what that costs:
+        the comparisons, and one more for every ``_LONG`` characters of a
+        marker.
+    """
+    texts: dict[str, list[str]] = {}
+    comparisons = cost = 0
+    for marker in markers:
+        sides = [
+            found.group()
+            for found in _OPERAND.finditer(marker.text)
+            if found.group() not in _NOT_OPERANDS
+        ]
+        # A comparison has two sides and a marker nothing else of its kind.
+        pairs = list(zip(sides[::2], sides[1::2], strict=False))
+        times = max(len(marker.extras), 1)
+        comparisons += len(pairs) * times
+        cost += (len(pairs) + len(marker.text) // _LONG) * times
+        for left, right in pairs:
+            for name, other in ((left, right), (right, left)):
+                if name in (_RELEASE, _VERSION):
+                    compared = texts.setdefault(name, [])
+                    if other[0] in "\"'":
+                        compared.append(other[1:-1])
+    return texts, comparisons, cost
+
+
+def _values(texts: Sequence[str] | None, untold: str) -> list[str]:
+    """List the values to try for a variable that markers compare with some texts.
+
+    The last of them is the one that tells nothing: the empty text, or the
+    only value of a variable that no marker names.
+
+    Args:
+        texts: What the variable is compared with, or None if no marker names it.
+        untold: The value that the variable keeps where no marker names it.
+    """
+    if texts is None:
+        return [untold]
+    # One digit more than any number in the texts has: such a run is none of
+    # the texts and no part of one. With "0" for it, a release that is looked
+    # up in "10 11" would be found there and be below 10 as well, which is
+    # true of no release.
+    numbers = (len(number) for text in texts for number in _DIGITS.findall(text))
+    digits = max(numbers, default=0) + 1
+    values = ["0" * digits, "9" * digits]
+    for text in texts:
+        values += [text, f"{text}.1", text.removesuffix(".*")]
+    return [*(value for value in dict.fromkeys(values) if value), ""]
+
+
+def _systems(releases: Sequence[str], versions: Sequence[str]) -> Iterator[System]:
+    """Yield every pair of a release and a version once, the plainest first.
+
+    The last value of each variable is the one that tells nothing. First come
+    the other releases with that version, then the other versions with that
+    release, and only then the pairs of which both tell something. There are
+    many more of those, and what waits for one variable alone does not need
+    them. The pair that tells nothing is the last.
+    """
+    *told_releases, untold_release = releases
+    *told_versions, untold_version = versions
+    for release in told_releases:
+        yield System(release, untold_version)
+    for version in told_versions:
+        yield System(untold_release, version)
+    for release in told_releases:
+        for version in told_versions:
+            yield System(release, version)
+    yield System(untold_release, untold_version)
+
+
+def _hundreds(texts: Iterable[str]) -> int:
+    """Count what the length of some texts adds to each comparison with them."""
+    return sum(len(text) // _LONG for text in texts)
+
+
+def _answers(
+    markers: Iterable[SystemMarker], interpreter: Interpreter
+) -> tuple[bool, ...]:
+    """Say for each marker whether its requirement is needed on an interpreter."""
+    return tuple(
+        interpreter.applies(marker.marker, marker.extras) for marker in markers
+    )

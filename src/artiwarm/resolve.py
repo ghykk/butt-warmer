@@ -39,7 +39,7 @@ from typing_extensions import override
 
 from artiwarm.index import UNAVAILABLE, DistFile, Releases
 from artiwarm.metadata import Dependencies
-from artiwarm.targets import Interpreter, Target
+from artiwarm.targets import Interpreter, SystemMarker, Target
 
 # How many pins and unpins one search may try. Ordinary projects need one per
 # package; a search that needs more than this is treated as having no answer.
@@ -208,12 +208,16 @@ class Resolution:
             could give.
         patch_sensitive: Whether another patch release of the same Python could
             get a different answer.
+        system_markers: The markers that were met on the way and ask for the
+            release or the version of the operating system. On a system that
+            decides one of them differently the answer could be another.
     """
 
     pins: tuple[Candidate, ...] = ()
     consistent: bool = True
     unreadable: frozenset[str] = frozenset()
     patch_sensitive: bool = False
+    system_markers: frozenset[SystemMarker] = frozenset()
 
 
 class Catalog(Protocol):
@@ -306,11 +310,14 @@ class _Expansion:
             interpreter, if it states one.
         patch_sensitive: Whether another patch release of the same Python
             could be told something else.
+        system_markers: The markers of the file's requirements that ask for
+            the release or the version of the operating system, each once.
     """
 
     needs: tuple[Need, ...]
     python: Need | None
     patch_sensitive: bool
+    system_markers: tuple[SystemMarker, ...] = ()
 
 
 class Selector:
@@ -334,7 +341,8 @@ class Selector:
 
         Args:
             target: The Python version and platform.
-            interpreter: One of the target's patch releases.
+            interpreter: One of the target's patch releases, on any release
+                of its system.
             sdists: Whether a release without a fitting wheel is installed
                 from its sdist. Without this it is not installable at all.
             exclude: Projects that are never followed as dependencies.
@@ -343,9 +351,9 @@ class Selector:
         self.interpreter = interpreter
         self._sdists = sdists
         self._exclude = exclude
-        self._others = tuple(
-            other for other in target.interpreters if other is not interpreter
-        )
+        # The other patch releases, on the same release of the system.
+        twins = (other.on(interpreter.system) for other in target.interpreters)
+        self._others = tuple(other for other in twins if other is not interpreter)
         self._picks: WeakKeyDictionary[Releases, dict[Version, _Pick]] = (
             WeakKeyDictionary()
         )
@@ -434,12 +442,16 @@ class Selector:
             for other in self._others
         )
         needs: list[Need] = []
+        asking: dict[SystemMarker, None] = {}
         for requirement in dependencies.requires:
             applies = mine.applies(requirement.marker, extras)
             sensitive = sensitive or any(
                 other.applies(requirement.marker, extras) != applies
                 for other in self._others
             )
+            asks = SystemMarker.of(requirement.marker, extras)
+            if asks is not None:
+                asking[asks] = None
             if not applies or requirement.url is not None:
                 continue
             need = Need.of(requirement)
@@ -449,7 +461,7 @@ class Selector:
         # that cannot be read limits nothing either, as on an index page.
         stated = dependencies.requires_python
         python = Need(_PYTHON, stated) if stated and _comparable(stated) else None
-        return _Expansion(tuple(needs), python, sensitive)
+        return _Expansion(tuple(needs), python, sensitive, tuple(asking))
 
 
 class _Supply:
@@ -572,6 +584,7 @@ class _Provider(AbstractProvider[Need, _Pinned, str]):
         # tells the project and the extras when no requirement is left.
         self._examples: dict[str, Need] = {}
         self.patch_sensitive = False
+        self.system_markers: set[SystemMarker] = set()
 
     @override
     def identify(self, requirement_or_candidate: Need | _Pinned) -> str:
@@ -812,6 +825,7 @@ class _Provider(AbstractProvider[Need, _Pinned, str]):
             return None
         expansion = self._selector.expand(dependencies, candidate.extras)
         self.patch_sensitive = self.patch_sensitive or expansion.patch_sensitive
+        self.system_markers.update(expansion.system_markers)
         return expansion
 
 
@@ -855,13 +869,15 @@ async def resolve(
     # The search looks into releases that the walk never sees, so what it
     # noticed counts whether or not it found a solution.
     sensitive = provider.patch_sensitive or walked.patch_sensitive
+    asking = walked.system_markers | provider.system_markers
     if pins is None:
-        return replace(walked, patch_sensitive=sensitive)
+        return replace(walked, patch_sensitive=sensitive, system_markers=asking)
     return Resolution(
         pins,
         consistent=True,
         unreadable=_unreadable(pins, workspace),
         patch_sensitive=sensitive,
+        system_markers=asking,
     )
 
 
@@ -988,6 +1004,7 @@ async def _walk(
         consistent=False,
         unreadable=_unreadable(pins.values(), workspace),
         patch_sensitive=provider.patch_sensitive,
+        system_markers=frozenset(provider.system_markers),
     )
 
 
