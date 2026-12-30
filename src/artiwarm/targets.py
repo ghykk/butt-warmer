@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Final, Self
 
 from packaging import tags
@@ -88,12 +89,14 @@ _VERSION: Final = "platform_version"
 # else a marker has of letters.
 _OPERAND: Final = re.compile(r""""[^"]*"|'[^']*'|[\w.]+""")
 _NOT_OPERANDS: Final = frozenset({"and", "or", "in", "not"})
+_DIGITS: Final = re.compile(r"[0-9]+")
 # How much is decided at most to find one more system. Every comparison of
 # every marker counts once on each system that is planned or tried, and once
 # more for every hundred characters of the marker and of the system's texts,
 # which take about as long to read as a short comparison takes to decide.
-# pyobjc, which asks for the release in 22 ways, comes to about 1,500. This
-# much takes about a tenth of a second.
+# pyobjc, which asks for the release in 22 ways, comes to about 1,500 where
+# every value has to be tried. Spending all of it takes up to a fifth of a
+# second: that long for "~=", and a quarter of that for most other markers.
 MAX_DECISIONS: Final = 20_000
 _LONG: Final = 100
 
@@ -103,7 +106,10 @@ class TargetError(ValueError):
 
 
 class TooManyTextsError(Exception):
-    """Markers compare the system with more texts, or longer ones, than are tried."""
+    """Markers compare the system with more texts, or longer ones, than are tried.
+
+    Finding one more system would take more decisions than one search makes.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,17 +302,31 @@ class Interpreter:
 
         The values that are tried come from the texts that the markers compare
         the release and the version of the system with. For each variable they
-        are every such text, the text with ".1" appended, which as a version
-        is just above it, the text without ".*" where it ends so, which is a
-        version that it matches, then "0", which is below every version, and
-        the empty text, which is no version at all. A variable that no marker
-        names keeps the value it has here. Where markers name both, every
-        pair of values is tried.
+        are a run of zeros, which as a version is 0 and so below every other
+        release, a run of nines, which is above every version among the texts
+        that has no epoch, then every such text, the text with ".1" appended,
+        which as a version is just above it, the text without ".*" where it
+        ends so, which is a version that it matches, and the empty text, which
+        is no version at all. Both runs are one digit longer than any number
+        in the texts, so that neither is one of the texts or a part of one. A
+        variable that no marker names keeps the value it has here. Where
+        markers name both, each value of one is first tried with the other
+        one empty, so that what waits for one of them alone is found before
+        the many pairs, and then every pair of values.
 
         A value is only tried, never trusted: what counts is how packaging
         decides every marker on it. Values on which all markers are decided
         alike are one machine. The same markers give the same answer in
         whichever order they were met.
+
+        The values do not stand for every release that there is. Comparisons
+        may hold together only on a release that is none of them: one behind
+        the end of a range such as ``== "23.*"`` or ``~= "23.0"`` and before
+        a later text, one between two texts that are closer together than
+        ".1", the same version as a text written otherwise, one of several
+        that a single text lists, as "11" in ``in "10 11"``, or one that
+        holds two of the texts that markers look for in it. What only such a
+        release gets is not found.
 
         Args:
             markers: The markers met so far that ask for the system, each with
@@ -321,11 +341,12 @@ class Interpreter:
             if on no value it is told more than they were.
 
         Raises:
-            TooManyTextsError: Deciding every marker on every value and on
-                the planned interpreters would take more than
-                ``MAX_DECISIONS`` comparisons, long texts counted for what
-                they take. Whether another system is told apart is then not
-                known. Nothing was decided.
+            TooManyTextsError: Deciding every marker on the planned
+                interpreters and on the values, up to one that is told apart
+                or to the last, takes more than ``MAX_DECISIONS`` comparisons,
+                long texts counted for what they take. Whether another system
+                is told apart is then not known. No more than that was
+                decided.
         """
         asked = sorted(
             set(markers), key=lambda marker: (marker.text, sorted(marker.extras))
@@ -333,19 +354,20 @@ class Interpreter:
         compared, comparisons, once = _compared(asked)
         releases = _values(compared.get(_RELEASE), self.system.release)
         versions = _values(compared.get(_VERSION), self.system.version)
-        systems = len(planned) + len(releases) * len(versions)
-        long = _hundreds(releases) * len(versions) + _hundreds(versions) * len(releases)
-        for twin in planned:
-            long += _hundreds([twin.system.release, twin.system.version])
-        if systems * once + long * comparisons > MAX_DECISIONS:
-            raise TooManyTextsError
-        known = {_answers(asked, interpreter) for interpreter in planned}
-        for release in releases:
-            for version in versions:
-                system = System(release, version)
-                # Not as one of the twins: this value may never be planned.
-                if _answers(asked, self._described(system, {})) not in known:
-                    return system
+        # Not as twins of this one: such a value may never be planned.
+        tried = (self._described(system, {}) for system in _systems(releases, versions))
+        known: set[tuple[bool, ...]] = set()
+        spent = 0
+        for count, machine in enumerate(chain(planned, tried)):
+            system = machine.system
+            spent += once + comparisons * _hundreds((system.release, system.version))
+            if spent > MAX_DECISIONS:
+                raise TooManyTextsError
+            answers = _answers(asked, machine)
+            if count < len(planned):
+                known.add(answers)
+            elif answers not in known:
+                return system
         return None
 
 
@@ -582,8 +604,11 @@ def _compared(
     return texts, comparisons, cost
 
 
-def _values(texts: Iterable[str] | None, untold: str) -> list[str]:
+def _values(texts: Sequence[str] | None, untold: str) -> list[str]:
     """List the values to try for a variable that markers compare with some texts.
+
+    The last of them is the one that tells nothing: the empty text, or the
+    only value of a variable that no marker names.
 
     Args:
         texts: What the variable is compared with, or None if no marker names it.
@@ -591,10 +616,37 @@ def _values(texts: Iterable[str] | None, untold: str) -> list[str]:
     """
     if texts is None:
         return [untold]
-    values: list[str] = []
+    # One digit more than any number in the texts has: such a run is none of
+    # the texts and no part of one. With "0" for it, a release that is looked
+    # up in "10 11" would be found there and be below 10 as well, which is
+    # true of no release.
+    numbers = (len(number) for text in texts for number in _DIGITS.findall(text))
+    digits = max(numbers, default=0) + 1
+    values = ["0" * digits, "9" * digits]
     for text in texts:
         values += [text, f"{text}.1", text.removesuffix(".*")]
-    return list(dict.fromkeys([*values, "0", ""]))
+    return [*(value for value in dict.fromkeys(values) if value), ""]
+
+
+def _systems(releases: Sequence[str], versions: Sequence[str]) -> Iterator[System]:
+    """Yield every pair of a release and a version once, the plainest first.
+
+    The last value of each variable is the one that tells nothing. First come
+    the other releases with that version, then the other versions with that
+    release, and only then the pairs of which both tell something. There are
+    many more of those, and what waits for one variable alone does not need
+    them. The pair that tells nothing is the last.
+    """
+    *told_releases, untold_release = releases
+    *told_versions, untold_version = versions
+    for release in told_releases:
+        yield System(release, untold_version)
+    for version in told_versions:
+        yield System(untold_release, version)
+    for release in told_releases:
+        for version in told_versions:
+            yield System(release, version)
+    yield System(untold_release, untold_version)
 
 
 def _hundreds(texts: Iterable[str]) -> int:

@@ -10,7 +10,8 @@ import gzip
 import html
 import json
 import lzma
-from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+import threading
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Final
@@ -36,7 +37,7 @@ from artiwarm.plan import (
 )
 from artiwarm.resolve import Catalog, Need, Resolution, Selector, resolve
 from artiwarm.state import State
-from artiwarm.targets import System
+from artiwarm.targets import Interpreter, System, SystemMarker
 from tests.fake_artifactory import HOST, REPO, URL
 from tests.fake_pypi import (
     FILES_HOST,
@@ -241,6 +242,28 @@ def resolved(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
 
     monkeypatch.setattr("artiwarm.plan.resolve", counted)
     return asked
+
+
+@pytest.fixture
+def searched(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Return a list that fills as a planner looks for one more system.
+
+    It gets the number of machines that were planned by then, once for each
+    search.
+    """
+    after: list[int] = []
+    search = Interpreter.another_system
+
+    def counted(
+        self: Interpreter,
+        markers: Iterable[SystemMarker],
+        planned: Sequence[Interpreter],
+    ) -> System | None:
+        after.append(len(planned))
+        return search(self, markers, planned)
+
+    monkeypatch.setattr(Interpreter, "another_system", counted)
+    return after
 
 
 async def plan(planner: Planner, tier: Tier) -> list[Item]:
@@ -688,14 +711,65 @@ async def test_requirements_for_one_release_of_the_system_and_for_the_others_are
     old_lib = pypi.add_wheel("lib", "1.0")
     new_lib = pypi.add_wheel("lib", "2.0")
     # A target does not tell the release, and where a system tells none
-    # neither requirement applies. Then on release 10, then on another one.
+    # neither requirement applies. Then on another release, then on 10.
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        new_lib.filename,
+        old_lib.filename,
+    ]
+    assert resolved == [("app",), ("app",), ("app",)]
+    assert not planner.stats
+
+
+@pytest.mark.parametrize("older", [True, False])
+async def test_requirements_for_some_releases_and_for_those_before_them_are_apart(
+    pypi: FakePyPI, planner: Planner, *, older: bool
+) -> None:
+    # No release is both one of the two and before 10. A release that is
+    # tried for those before 10 must not be found in the list either, as "0"
+    # is: then app 2.0 would fit nowhere.
+    needs = ['lib<2; platform_release in "10 11"', 'lib>=2; platform_release < "10"']
+    app = pypi.add_wheel("app", "2.0", requires=needs)
+    if older:
+        pypi.add_wheel("app", "1.0")
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
     assert await files(planner, make_tier("app")) == [
         app.filename,
         old_lib.filename,
         new_lib.filename,
     ]
-    assert resolved == [("app",), ("app",), ("app",)]
     assert not planner.stats
+
+
+@pytest.mark.parametrize(
+    "within", ['platform_release == "23.*"', 'platform_release ~= "23.0"']
+)
+async def test_what_a_release_behind_a_range_of_releases_gets_is_planned(
+    pypi: FakePyPI, planner: Planner, within: str
+) -> None:
+    # As macOS 14 has them: lib before 2 there, and any lib from 14.4 on.
+    needs = [f"lib<2; {within}", 'lib; platform_release >= "23.4"']
+    app = pypi.add_wheel("app", "1.0", requires=needs)
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    assert await files(planner, make_tier("app", platforms=(MAC,))) == [
+        app.filename,
+        new_lib.filename,
+        old_lib.filename,
+    ]
+    assert not planner.stats
+
+
+async def test_a_requirement_from_after_a_release_that_is_no_final_one_is_planned(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The text with ".1" appended is no version at all.
+    app = pypi.add_wheel(
+        "app", "1.0", requires=['lib; platform_release > "20.0.post1"']
+    )
+    lib = pypi.add_wheel("lib", "1.0")
+    assert await files(planner, make_tier("app")) == [app.filename, lib.filename]
 
 
 async def test_thresholds_on_the_release_get_everything_behind_them_planned(
@@ -713,13 +787,14 @@ async def test_thresholds_on_the_release_get_everything_behind_them_planned(
     for name in ("cocoa", "metal", "vision", "coreml", "carbon"):
         pypi.add_wheel(name, "1.0")
     planned = await plan(planner, make_tier("app", platforms=(MAC,)))
+    # After the system of the target the release above them all comes first.
     assert [item.project for item in planned] == [
         "app",
-        "carbon",
         "cocoa",
-        "metal",
         "coreml",
+        "metal",
         "vision",
+        "carbon",
     ]
     # Four texts, three versions among them, and so four answers: before 9,
     # from 9, from 15 and from 17.
@@ -742,6 +817,55 @@ async def test_a_marker_on_the_version_of_the_system_gets_both_answers_planned(
     assert len(resolved) == 2
 
 
+async def test_requirements_for_systems_that_two_texts_list_are_apart(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # An empty release is part of every text, so a machine that tells none meets
+    # both conditions. Planned for that one alone, app 2.0 would be left out.
+    needs = ['lib<2; platform_release in "aaa"', 'lib>=2; platform_release in "bbb"']
+    app = pypi.add_wheel("app", "2.0", requires=needs)
+    pypi.add_wheel("app", "1.0")
+    old_lib = pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    assert set(await files(planner, make_tier("app"))) >= {
+        app.filename,
+        old_lib.filename,
+        new_lib.filename,
+    }
+
+
+@pytest.mark.parametrize("operator", [">=", "<", "==", "in"])
+async def test_a_release_of_the_system_with_too_many_digits_does_not_end_the_plan(
+    pypi: FakePyPI, planner: Planner, operator: str
+) -> None:
+    # Python refuses to read a number of so many digits.
+    marker = f'platform_release {operator} "{"9" * 5000}"'
+    app = pypi.add_wheel("app", "1.0", requires=[f"lib; {marker}", "other"])
+    lib = pypi.add_wheel("lib", "1.0")
+    other = pypi.add_wheel("other", "1.0")
+    planned = await files(planner, make_tier("app"))
+    assert set(planned) == {app.filename, lib.filename, other.filename}
+
+
+@pytest.mark.parametrize(
+    "marker", ['"Ubuntu" not in platform_version', 'platform_release not in "10 11"']
+)
+async def test_a_requirement_for_every_system_but_some_is_apart_from_the_others(
+    pypi: FakePyPI, planner: Planner, resolved: list[tuple[str, ...]], marker: str
+) -> None:
+    # Where the marker holds, app 2.0 fits no lib, and the release before it
+    # is planned. Where it does not hold, app 2.0 is installed with lib 2.0,
+    # and no second marker says so with a text of its own.
+    app = pypi.add_wheel("app", "2.0", requires=[f"lib<2; {marker}", "lib>=2"])
+    pypi.add_wheel("app", "1.0")
+    pypi.add_wheel("lib", "1.0")
+    new_lib = pypi.add_wheel("lib", "2.0")
+    planned = await files(planner, make_tier("app"))
+    assert app.filename in planned
+    assert new_lib.filename in planned
+    assert len(resolved) == 2
+
+
 async def test_markers_on_the_release_and_on_the_version_get_every_pair_planned(
     pypi: FakePyPI, planner: Planner, resolved: list[tuple[str, ...]]
 ) -> None:
@@ -758,15 +882,32 @@ async def test_markers_on_the_release_and_on_the_version_get_every_pair_planned(
     planned = await plan(planner, make_tier("app"))
     assert [item.project for item in planned] == [
         "app",
+        "neither",
+        "kernel",
         "apt",
         "both",
-        "kernel",
-        "neither",
     ]
-    # Without a release or a version, with both, and with either alone, and
-    # then with a release before 5.4, which alone brings the last package.
+    # Without a release or a version, with a release before 5.4, with one
+    # from 5.4 on, with the version alone, and with both.
     assert len(resolved) == 5
     assert not planner.stats
+
+
+async def test_what_waits_for_the_release_or_the_version_alone_comes_before_pairs(
+    pypi: FakePyPI, planner: Planner, resolved: list[tuple[str, ...]]
+) -> None:
+    # A pair for each of twenty releases with the one version takes more
+    # systems than there may be. Each package needs one of the two alone.
+    count = 20
+    requires = [*one_for_each_release(count), 'apt; "Ubuntu" in platform_version']
+    pypi.add_wheel("app", "1.0", requires=requires)
+    names = ["apt", *(f"part{number}" for number in range(1, count + 1))]
+    for name in names:
+        pypi.add_wheel(name, "1.0")
+    planned = await plan(planner, make_tier("app"))
+    assert sorted(item.project for item in planned) == sorted(["app", *names])
+    assert len(resolved) == MAX_SYSTEMS
+    assert planner.stats == {SYSTEMS_LEFT_OUT: 1}
 
 
 async def test_a_marker_on_the_system_is_decided_for_the_extras_that_are_asked_for(
@@ -978,8 +1119,9 @@ async def test_requirements_that_do_not_fit_on_one_release_of_the_system_are_cou
 async def test_releases_that_do_not_fit_are_counted_for_the_system_that_has_the_most(
     pypi: FakePyPI, planner: Planner
 ) -> None:
-    # Each release fits on all but one release of the system, and no system
-    # has more than one of them that does not fit.
+    # The newest release does not fit on release 10 of the system, where the
+    # search goes back to the one before it, which does. The two older ones
+    # do not fit on release 11: there the second install finds none that fits.
     for version, release in (("3.0", "10"), ("2.0", "11"), ("1.0", "11")):
         clash = f'lib<2; platform_release == "{release}"'
         pypi.add_wheel("app", version, requires=[clash, "lib>=2"])
@@ -987,8 +1129,86 @@ async def test_releases_that_do_not_fit_are_counted_for_the_system_that_has_the_
     pypi.add_wheel("lib", "2.0")
     await files(planner, make_tier("app", latest=2))
     assert planner.stats == {NO_SOLUTION: 1}
+    # Of the two older ones alone, neither install fits on release 11.
     await files(planner, make_tier("app<3", latest=2))
     assert planner.stats == {NO_SOLUTION: 3}
+
+
+async def test_an_install_that_fits_on_neither_of_two_systems_is_counted_once(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # A machine has one release: what does not fit on two of them is one
+    # install that does not fit, not two.
+    requires = [
+        f'lib{wanted}; platform_release == "{release}"'
+        for release in ("10", "11")
+        for wanted in ("<2", ">=2")
+    ]
+    pypi.add_wheel("app", "1.0", requires=requires)
+    pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("lib", "2.0")
+    assert len(await files(planner, make_tier("app"))) == 3
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_an_install_that_does_not_fit_on_a_system_planned_before_another_counts(
+    pypi: FakePyPI, planner: Planner, resolved: list[tuple[str, ...]]
+) -> None:
+    # It fits on release 11, which is planned after release 10.
+    requires = [
+        'lib<2; platform_release == "10"',
+        "lib>=2",
+        'other; platform_release == "11"',
+    ]
+    pypi.add_wheel("app", "1.0", requires=requires)
+    pypi.add_wheel("lib", "1.0")
+    pypi.add_wheel("lib", "2.0")
+    pypi.add_wheel("other", "1.0")
+    planned = await plan(planner, make_tier("app"))
+    assert [item.project for item in planned] == ["app", "lib", "lib", "other"]
+    assert len(resolved) == 3
+    assert planner.stats == {NO_SOLUTION: 1}
+
+
+async def test_a_package_without_any_file_is_counted_whichever_system_asks_for_it(
+    planner: Planner,
+) -> None:
+    # The system of the target asks for it, and the one planned after does not.
+    seed = 'ghost; "x" not in platform_version'
+    assert await files(planner, make_tier(seed)) == []
+    assert planner.stats == {NOT_INSTALLABLE: 1, INDEX_UNAVAILABLE: 1}
+
+
+async def test_a_patch_release_that_matters_on_one_system_is_planned_for_them_all(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # On the system that is planned last there is nothing to install, and so
+    # nothing there tells the patch releases apart.
+    app = pypi.add_wheel("app", "1.0", requires=[BACKPORT])
+    backport = pypi.add_wheel("backport", "1.0")
+    seed = 'app; "x" not in platform_version'
+    assert await files(planner, make_tier(seed)) == [app.filename, backport.filename]
+    assert not planner.stats
+
+
+async def test_systems_that_only_the_newest_patch_release_lacks_are_counted(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # The first patch releases need none of the parts on any system, so all
+    # the systems that they tell apart are planned.
+    count = MAX_SYSTEMS + 8
+    requires = [
+        f'{line} and python_full_version >= "3.12.5"'
+        for line in one_for_each_release(count)
+    ]
+    pypi.add_wheel("app", "1.0", requires=[*requires, BACKPORT])
+    pypi.add_wheel("backport", "1.0")
+    for number in range(1, count + 1):
+        pypi.add_wheel(f"part{number}", "1.0")
+    planned = await plan(planner, make_tier("app"))
+    assert planned[-1].project == "backport"
+    assert len(planned) == MAX_SYSTEMS + 1
+    assert planner.stats == {SYSTEMS_LEFT_OUT: 1}
 
 
 @pytest.mark.parametrize(
@@ -1056,6 +1276,27 @@ async def test_an_install_that_never_asks_for_the_system_is_resolved_as_before(
         assert interpreter._twins == {System(): interpreter}
 
 
+async def test_an_install_that_never_asks_for_the_system_looks_for_no_other_one(
+    pypi: FakePyPI, planner: Planner, searched: list[int]
+) -> None:
+    pypi.add_wheel("app", "1.0", requires=["base", BACKPORT])
+    pypi.add_wheel("base", "1.0")
+    pypi.add_wheel("backport", "1.0")
+    assert len(await plan(planner, make_tier("app"))) == 3
+    # Nothing is decided to find none, and nothing is waited for in its place.
+    assert not searched
+    # One that asks looks once more than it finds, and once on behalf of
+    # the other patch release.
+    pypi.add_wheel("tool", "1.0", requires=["base", f"lib; {FROM_20}"])
+    pypi.add_wheel("lib", "1.0")
+    assert len(await plan(planner, make_tier("tool"))) == 3
+    assert searched == [1, 2, 2]
+    # Not where the other patch release is planned anyway.
+    pypi.add_wheel("kit", "1.0", requires=[BACKPORT, f"lib; {FROM_20}"])
+    assert len(await plan(planner, make_tier("kit"))) == 3
+    assert searched == [1, 2, 2, 1, 2, 1, 2]
+
+
 def one_for_each_release(count: int) -> list[str]:
     """Require another package on each of some releases of the system."""
     return [
@@ -1106,19 +1347,71 @@ async def test_systems_beyond_the_limit_are_left_out_and_the_install_is_counted(
     assert again.stats == planner.stats
 
 
-async def test_an_install_whose_markers_have_too_many_texts_to_try_is_counted(
+async def test_an_install_with_too_many_texts_is_planned_as_far_as_is_afforded(
     pypi: FakePyPI,
     planner: Planner,
     resolved: list[tuple[str, ...]],
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app = pypi.add_wheel("app", "1.0", requires=one_for_each_release(500))
-    assert await files(planner, make_tier("app")) == [app.filename]
-    # Nothing but the system of the target is planned, and that is said.
-    assert resolved == [("app",)]
+    # Six comparisons for each system that is planned or tried, of which ten
+    # are afforded: the fourth search is given up before it finds release 4.
+    monkeypatch.setattr("artiwarm.targets.MAX_DECISIONS", 60)
+    app = pypi.add_wheel("app", "1.0", requires=one_for_each_release(6))
+    parts = [pypi.add_wheel(f"part{number}", "1.0") for number in range(1, 7)]
+    assert await files(planner, make_tier("app")) == [
+        app.filename,
+        *(part.filename for part in parts[:3]),
+    ]
+    assert len(resolved) == 4
+    # That there may be more is said.
     assert planner.stats == {SYSTEMS_LEFT_OUT: 1}
     assert f"{SYSTEMS_LEFT_OUT}: app on py3.12/{LINUX}" in caplog.messages
-    assert len(planner._selectors) == 1
+    assert len(planner._selectors) == 4
+
+
+async def test_many_markers_that_every_system_decides_alike_are_counted_as_untried(
+    pypi: FakePyPI, planner: Planner, resolved: list[tuple[str, ...]]
+) -> None:
+    # No release is two texts at once. To see that for all of them takes
+    # more comparisons than one search makes.
+    never = [
+        f'never; platform_release == "a{number}" and platform_release == "b{number}"'
+        for number in range(60)
+    ]
+    app = pypi.add_wheel("app", "1.0", requires=never)
+    pypi.add_wheel("never", "1.0")
+    assert await files(planner, make_tier("app")) == [app.filename]
+    assert resolved == [("app",)]
+    assert planner.stats == {SYSTEMS_LEFT_OUT: 1}
+
+
+async def test_a_search_for_another_system_does_not_run_on_the_event_loop(
+    pypi: FakePyPI, planner: Planner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The package is installed on release 1 only. On every other system
+    # nothing is resolved, and one search follows the other at once.
+    pypi.add_wheel("app", "1.0", requires=one_for_each_release(6))
+    for number in range(1, 7):
+        pypi.add_wheel(f"part{number}", "1.0")
+    threads: list[int] = []
+    search = Interpreter.another_system
+
+    def watched(
+        self: Interpreter,
+        markers: Iterable[SystemMarker],
+        planned: Sequence[Interpreter],
+    ) -> System | None:
+        threads.append(threading.get_ident())
+        return search(self, markers, planned)
+
+    monkeypatch.setattr(Interpreter, "another_system", watched)
+    planned = await plan(planner, make_tier('app; platform_release == "1"'))
+    assert [item.project for item in planned] == ["app", "part1"]
+    # One that finds each of the six releases, one that finds no further
+    # one, and one on behalf of the other patch release.
+    assert len(threads) == 8
+    assert threading.get_ident() not in threads
 
 
 async def test_installs_that_are_planned_at_once_share_the_systems_they_have_in_common(

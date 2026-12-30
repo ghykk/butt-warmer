@@ -19,6 +19,7 @@ differently. The files of all of them together are the plan.
 import asyncio
 from collections import Counter, deque
 from collections.abc import AsyncGenerator, Iterable, Iterator, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -55,7 +56,7 @@ NO_SOLUTION: Final = (
 )
 NOT_INSTALLABLE: Final = "packages without any file for one of the targets"
 SYSTEMS_LEFT_OUT: Final = (
-    "installs whose markers tell more releases of the operating system apart "
+    "installs whose markers may tell more releases of the operating system apart "
     "than were planned"
 )
 
@@ -154,7 +155,8 @@ class _Planned:
         lacking: The requirements of the install on each machine that got
             nothing at all.
         systems_left_out: Whether the markers tell more systems apart than
-            the install was planned on.
+            the install was planned on, or may do so: the limit on systems
+            was reached, or a search for one more was given up.
     """
 
     pins: tuple[Candidate, ...] = ()
@@ -304,7 +306,10 @@ class Planner:
         unlike on every machine before it: a marker of a requirement of the
         install itself, of anything that a search looked into, or of what
         building an sdist needs. That goes on until the markers tell no
-        further system apart, and for no more than ``MAX_SYSTEMS`` machines.
+        further system apart, for no more than ``MAX_SYSTEMS`` machines, and
+        for as long as the next one is found with no more work than a search
+        for it may take. Where it ends for one of the last two reasons, the
+        install is planned on the machines so far and counted.
 
         An install fits on the patch release when it fits on each of these
         machines, since a real one may be any of them. So the conflicts of
@@ -349,12 +354,11 @@ class Planner:
             )
             markers |= planned.system_markers
             try:
-                system = interpreter.another_system(markers, machines)
-                if system is None:
-                    sensitive = sensitive or any(
-                        other.another_system(markers, machines) is not None
-                        for other in others
-                    )
+                system = await self._another_system(interpreter, markers, machines)
+                if system is None and not sensitive:
+                    for other in others:
+                        told = await self._another_system(other, markers, machines)
+                        sensitive = sensitive or told is not None
             except TooManyTextsError:
                 # Whether the markers tell another system apart is not known.
                 system, systems_left_out = None, True
@@ -370,6 +374,36 @@ class Planner:
             lacking=tuple(lacking),
             systems_left_out=systems_left_out,
         )
+
+    async def _another_system(
+        self,
+        interpreter: Interpreter,
+        markers: AbstractSet[SystemMarker],
+        machines: Sequence[Interpreter],
+    ) -> System | None:
+        """Find a system on which a patch release is told more than some machines.
+
+        That is ``Interpreter.another_system``, in a thread. One search may
+        take as long as ``MAX_DECISIONS`` comparisons do, and where an install
+        has nothing to resolve on a machine the next search follows at once:
+        on the event loop, dozens of them would keep it from everything else
+        for seconds. The thread decides markers on interpreters as the
+        threads of the resolver do, and this task changes neither the markers
+        nor the machines while it waits. An install that met no marker that
+        asks for the system has nothing to search for and waits for no
+        thread.
+
+        Args:
+            interpreter: The patch release, as the target has it.
+            markers: The markers met so far that ask for the system.
+            machines: The machines that the install was planned on.
+
+        Raises:
+            TooManyTextsError: The search was given up.
+        """
+        if not markers:
+            return None
+        return await asyncio.to_thread(interpreter.another_system, markers, machines)
 
     async def _newest_releases(
         self, install: _Install, tier: Tier, selector: Selector, roots: tuple[Need, ...]

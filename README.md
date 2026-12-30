@@ -299,13 +299,20 @@ records it again.
   a requirement can differ from what pip installs.
 - An install whose markers ask for the release of the operating system is
   planned on 32 releases at the most, for each patch release of Python that a
-  target stands for. One whose markers tell more apart is counted at the end
-  of the run, as "installs whose markers tell more releases of the operating
-  system apart than were planned". The releases that are tried come from the
-  texts in the markers: each text, the text with `.1` appended, and one below
-  them all. What only some other release would get is not planned. One between
-  two texts that are closer together than that is such a release: above `20.0`
-  and below `20.0.1`.
+  target stands for. The search for one more release is also given up where the
+  markers compare with more texts than it may try: from about eighty on, fewer
+  where they are long. Either way the install is planned on the releases found
+  so far and counted at the end of the run, as "installs whose markers may tell
+  more releases of the operating system apart than were planned". The releases
+  that are tried come from the texts in the markers: each text, the text with
+  `.1` appended, one below them all and one above them all. What only some other
+  release would get is not planned. Examples of such a release: one between two
+  texts that are closer together than that (above `20.0` and below `20.0.1`),
+  one behind a range such as `== "23.*"` or `~= "23.0"` and before a later text,
+  one of several that a single text lists (`11` for
+  `platform_release in "10 11"`), and one whose name holds two texts that
+  markers look for in it (`"el8" in platform_release` and
+  `"x86_64" in platform_release`).
 
 ## Development
 

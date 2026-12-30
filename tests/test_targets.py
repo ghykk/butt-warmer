@@ -12,6 +12,7 @@ from packaging.tags import parse_tag
 from packaging.utils import NormalizedName, canonicalize_name
 
 from artiwarm.targets import (
+    MAX_DECISIONS,
     Interpreter,
     System,
     SystemMarker,
@@ -29,6 +30,8 @@ WINDOWS = "windows-amd64"
 ABSURD = "9" * 5000
 # A version that can be read, and that no system has for its release.
 LONG = "9" * 250
+# As long a text that is no version.
+WORDS = "k" * 250
 
 # Each platform as the configuration names it and as the platform tag of a wheel.
 SPELLINGS = [
@@ -1081,26 +1084,29 @@ def test_markers_with_the_same_text_and_the_same_extras_are_one() -> None:
 @pytest.mark.parametrize(
     ("markers", "releases"),
     [
-        (['platform_release == "10"', 'platform_release != "10"'], ["10", "10.1"]),
-        (['platform_release < "20.0"', 'platform_release >= "20.0"'], ["20.0", "0"]),
-        (
-            ['platform_release <= "20.0"', 'platform_release > "20.0"'],
-            ["20.0", "20.0.1"],
-        ),
+        (['platform_release == "10"', 'platform_release != "10"'], ["000", "10"]),
+        (['platform_release < "20.0"', 'platform_release >= "20.0"'], ["000", "999"]),
+        (['platform_release <= "20.0"', 'platform_release > "20.0"'], ["000", "999"]),
         (['platform_release ~= "20.1"'], ["20.1"]),
         (['platform_release === "5.15.0-91-generic"'], ["5.15.0-91-generic"]),
         # Any version that begins so: the text itself is none.
-        (['platform_release == "20.*"', 'platform_release != "20.*"'], ["20", "0"]),
+        (['platform_release == "20.*"', 'platform_release != "20.*"'], ["000", "20"]),
         (
             ['"generic" in platform_release', '"generic" not in platform_release'],
             ["generic"],
         ),
         (
             ['platform_release in "10 11"', 'platform_release not in "10 11"'],
-            ["10 11.1"],
+            ["000"],
         ),
+        # Either of the two alone tells as much as both.
+        (['"generic" not in platform_release'], ["generic"]),
+        (['platform_release not in "10 11"'], ["000"]),
         # No version to compare with, so the texts are compared: as equal or not.
         (['platform_release >= "5.15.0-91-generic"'], ["5.15.0-91-generic"]),
+        # The text with ".1" appended is no version, and nothing else that
+        # comes from the text is above it.
+        (['platform_release > "20.0.post1"'], ["999"]),
     ],
 )
 def test_each_answer_to_a_comparison_with_the_release_has_a_system(
@@ -1124,8 +1130,11 @@ def test_each_answer_to_a_comparison_with_the_release_has_a_system(
         ),
         (
             ['platform_version in "Ubuntu"', 'platform_version not in "Ubuntu"'],
-            ["Ubuntu.1"],
+            ["0"],
         ),
+        # Either of the two alone tells as much as both.
+        (['"Ubuntu" not in platform_version'], ["Ubuntu"]),
+        (['platform_version not in "Ubuntu 22"'], ["000"]),
         # The version is a text, and of two texts one is not above the other.
         (['platform_version <= "5"', 'platform_version >= "5.1"'], ["5", "5.1"]),
         # A text with one of the quotation marks is written in the other.
@@ -1192,21 +1201,60 @@ def test_the_extras_that_a_marker_is_decided_for_count() -> None:
     [first] = Target("3.12.4", MAC).interpreters
     marker = 'extra == "a" and platform_release >= "20.0"'
     assert told_apart(first, asking(marker, "b")) == []
-    assert told_apart(first, asking(marker, "a")) == [System("20.0")]
-    assert told_apart(first, asking(marker, "b", "a")) == [System("20.0")]
+    assert told_apart(first, asking(marker, "a")) == [System("999")]
+    assert told_apart(first, asking(marker, "b", "a")) == [System("999")]
     # Asked of one project with the extra and of another without it.
-    assert told_apart(first, asking(marker), asking(marker, "a")) == [System("20.0")]
+    assert told_apart(first, asking(marker), asking(marker, "a")) == [System("999")]
 
 
 def test_thresholds_get_one_system_for_each_answer_that_differs() -> None:
-    # As pyobjc has them. Four texts, of which two are the same version.
+    # As pyobjc has them. Four texts, of which two are the same version. The
+    # release above them all stands for those from 20 on.
     assert releases_apart(
         'platform_release >= "9.0"',
         'platform_release >= "10.0"',
         'platform_release >= "20.0"',
         'platform_release >= "20"',
         'platform_release >= "9.0" and platform_release < "20.0"',
-    ) == ["10.0", "20", "9.0"]
+    ) == ["999", "10.0", "9.0"]
+
+
+@pytest.mark.parametrize(
+    ("listed", "older"),
+    [
+        ('platform_release in "10 11"', 'platform_release < "10"'),
+        ('platform_release in "23.4.0 23.5.0 23.6.0"', 'platform_release < "23.4"'),
+    ],
+)
+def test_the_release_below_every_text_is_none_that_a_text_holds(
+    listed: str, older: str
+) -> None:
+    # "0" is below every version, and it is a part of "10 11" as well. No
+    # release that a machine tells is both in that list and before 10.
+    [first] = Target("3.12.4", MAC).interpreters
+    found = told_apart(first, asking(listed), asking(older))
+    machines = [first, *(first.on(system) for system in found)]
+    decided = [
+        (machine.applies(Marker(listed)), machine.applies(Marker(older)))
+        for machine in machines
+    ]
+    # Where the system tells no release, then below the texts, then above.
+    assert decided == [(True, False), (False, True), (False, False)]
+
+
+@pytest.mark.parametrize(
+    "within", ['platform_release == "23.*"', 'platform_release ~= "23.0"']
+)
+def test_a_release_behind_a_range_of_releases_gets_a_system(within: str) -> None:
+    # Every release that comes from the texts is inside the range or before it.
+    after = 'platform_release >= "23.4"'
+    [first] = Target("3.12.4", MAC).interpreters
+    found = told_apart(first, asking(within), asking(after))
+    machines = [first, *(first.on(system) for system in found)]
+    assert (False, True) in {
+        (machine.applies(Marker(within)), machine.applies(Marker(after)))
+        for machine in machines
+    }
 
 
 def test_markers_on_the_release_and_on_the_version_get_every_pair_of_answers() -> None:
@@ -1216,7 +1264,8 @@ def test_markers_on_the_release_and_on_the_version_get_every_pair_of_answers() -
         asking('"Ubuntu" in platform_version'),
     ]
     found = told_apart(first, *markers)
-    assert found == [System("5.4", "Ubuntu"), System("5.4", "0"), System("0", "Ubuntu")]
+    # Either alone before both together.
+    assert found == [System("99"), System("", "Ubuntu"), System("99", "Ubuntu")]
     machines = [first, *(first.on(system) for system in found)]
     assert {
         tuple(machine.applies(marker.marker) for marker in markers)
@@ -1224,10 +1273,36 @@ def test_markers_on_the_release_and_on_the_version_get_every_pair_of_answers() -
     } == {(False, False), (False, True), (True, False), (True, True)}
 
 
+def test_every_value_of_one_variable_is_tried_before_any_pair_of_values() -> None:
+    # A pair for every release and every version is many more systems than
+    # what waits for one of the two alone takes.
+    [first] = Target("3.12.4", LINUX).interpreters
+    markers = [
+        *(asking(f'platform_release == "{release}"') for release in (4, 5, 6)),
+        *(asking(f'"{name}" in platform_version') for name in ("Debian", "Ubuntu")),
+    ]
+    found = told_apart(first, *markers)
+    alone = [
+        System("4"),
+        System("5"),
+        System("6"),
+        System("", "Debian"),
+        System("", "Ubuntu"),
+    ]
+    assert found[: len(alone)] == alone
+    together = {
+        System(release, version)
+        for release in ("4", "5", "6")
+        for version in ("Debian", "Ubuntu")
+    }
+    assert set(found[len(alone) :]) == together
+    assert len(found) == len(alone) + len(together)
+
+
 def test_one_marker_on_both_gets_a_system_on_which_it_holds() -> None:
     [first] = Target("3.12.4", LINUX).interpreters
     marker = asking('platform_release >= "5.4" and "Ubuntu" in platform_version')
-    assert told_apart(first, marker) == [System("5.4", "Ubuntu")]
+    assert told_apart(first, marker) == [System("99", "Ubuntu")]
 
 
 def test_a_variable_that_no_marker_names_keeps_its_value() -> None:
@@ -1235,8 +1310,23 @@ def test_a_variable_that_no_marker_names_keeps_its_value() -> None:
     here = first.on(System("4.19", "#1 SMP Debian"))
     on_release = asking('platform_release >= "5.4"')
     on_version = asking('"Ubuntu" in platform_version')
-    assert here.another_system([on_release], [here]) == System("5.4", "#1 SMP Debian")
+    assert here.another_system([on_release], [here]) == System("99", "#1 SMP Debian")
     assert here.another_system([on_version], [here]) == System("4.19", "Ubuntu")
+
+
+def test_a_text_that_is_empty_is_tried_like_any_other() -> None:
+    # The empty text is also the value that tells nothing, and it is tried once.
+    assert releases_apart('platform_release == ""', 'platform_release >= "3"') == [
+        "00",
+        "99",
+    ]
+    [first] = Target("3.12.4", LINUX).interpreters
+    markers = [asking('platform_release == ""'), asking('platform_version == ""')]
+    assert told_apart(first, *markers) == [
+        System("0"),
+        System("", "0"),
+        System("0", "0"),
+    ]
 
 
 def test_the_same_markers_tell_the_same_systems_apart_in_whichever_order() -> None:
@@ -1245,7 +1335,7 @@ def test_the_same_markers_tell_the_same_systems_apart_in_whichever_order() -> No
         asking(f'platform_release >= "{release}"')
         for release in ("21.4", "9.0", "20.0", "10.0")
     ]
-    expected = [System("10.0"), System("20.0"), System("21.4"), System("9.0")]
+    expected = [System("999"), System("10.0"), System("20.0"), System("9.0")]
     assert told_apart(first, *markers) == expected
     assert told_apart(first, *reversed(markers)) == expected
     assert told_apart(first, *markers, *markers) == expected
@@ -1254,11 +1344,11 @@ def test_the_same_markers_tell_the_same_systems_apart_in_whichever_order() -> No
 def test_a_system_that_is_only_tried_is_not_kept() -> None:
     [first] = Target("3.12.4", MAC).interpreters
     marker = asking('platform_release >= "20.0"')
-    assert first.another_system([marker], [first]) == System("20.0")
+    assert first.another_system([marker], [first]) == System("999")
     assert first._twins == {System(): first}
-    twin = first.on(System("20.0"))
+    twin = first.on(System("999"))
     assert first.another_system([marker], [first, twin]) is None
-    assert first._twins == {System(): first, System("20.0"): twin}
+    assert first._twins == {System(): first, System("999"): twin}
 
 
 def test_a_number_that_python_refuses_to_read_is_no_reason_to_fail() -> None:
@@ -1268,68 +1358,186 @@ def test_a_number_that_python_refuses_to_read_is_no_reason_to_fail() -> None:
     # the comparison cannot be made, and the requirement counts as needed.
     assert not first.applies(marker.marker)
     assert first.on(System("23.4.0")).applies(marker.marker)
-    assert told_apart(first, marker) == [System(ABSURD)]
+    [found] = told_apart(first, marker)
+    assert first.on(found).applies(marker.marker)
+
+
+def decisions_counted(monkeypatch: pytest.MonkeyPatch) -> list[Marker | None]:
+    """Return a list that fills with every marker that an interpreter decides."""
+    decided: list[Marker | None] = []
+    applies = Interpreter.applies
+
+    def counted(
+        self: Interpreter,
+        marker: Marker | None,
+        extras: frozenset[NormalizedName] = frozenset(),
+    ) -> bool:
+        decided.append(marker)
+        return applies(self, marker, extras)
+
+    monkeypatch.setattr(Interpreter, "applies", counted)
+    return decided
 
 
 @pytest.mark.parametrize(
     ("marker", "asked", "planned", "decisions"),
     [
-        # Four values to try, 20.0, 20.0.1, 0 and none, and the one planned.
-        ('platform_release >= "20.0"', [], [""], 5),
-        ('platform_release >= "20.0"', [], ["", "20.0"], 6),
+        # The one planned, the release below the text and the one above it,
+        # which is told apart.
+        ('platform_release >= "20.0"', [], [System()], 3),
+        # Both planned, and each of the five values: none is told apart.
+        ('platform_release >= "20.0"', [], [System(), System("999")], 7),
         # Once for each extra.
-        ('platform_release >= "20.0"', ["a", "b"], [""], 10),
-        # Three comparisons, and two more values for the other text.
+        ('platform_release >= "20.0"', ["a", "b"], [System()], 6),
+        # Three comparisons on each of three systems.
         (
             'platform_release >= "20.0" and (extra == "a" or "x" in platform_release)',
             ["a"],
-            [""],
-            21,
+            [System()],
+            9,
         ),
-        # Four values for each variable.
-        ('platform_release >= "20.0" or "x" in platform_version', [], [""], 34),
-        # A long text counts once more for every hundred characters: twice for
-        # the marker on each of five systems, and twice for each of the two
-        # values that hold the text.
-        (f'platform_release >= "{LONG}"', [], [""], 19),
-        # And twice for a system that is planned and has the text.
-        (f'platform_release >= "{LONG}"', [], ["", LONG], 24),
+        # Two comparisons on the two planned and on five values for each of
+        # the two variables: four releases without a version, four versions
+        # without a release, sixteen pairs, and neither.
+        (
+            'platform_release >= "20.0" or "x" in platform_version',
+            [],
+            [System(), System("999")],
+            54,
+        ),
+        # A long text counts once more for every hundred characters: twice
+        # for the marker on each of three systems, and twice on each of the
+        # two releases that are as long.
+        (f'platform_release >= "{LONG}"', [], [System()], 13),
+        # And so on each of the seven systems that are planned or tried, of
+        # which five are as long.
+        (f'platform_release >= "{LONG}"', [], [System(), System(LONG)], 31),
+        # The same for a text that the version is compared with: the one
+        # planned, two short versions and the text.
+        (f'"{WORDS}" in platform_version', [], [System()], 14),
+        # A planned system counts for the length of its version as well, also
+        # where no marker names the version.
+        ('platform_release >= "20.0"', [], [System(), System("1", WORDS)], 6),
+        # A long text counts once more for each comparison of the marker
+        # that is decided with it: for each extra,
+        (f'platform_release >= "{LONG}"', ["a", "b"], [System()], 26),
+        # and for each of three comparisons, whichever of them has the text.
+        (
+            f'platform_release >= "{LONG}" or os_name == "a" or os_name == "b"',
+            [],
+            [System()],
+            30,
+        ),
+        # A pair counts for both its texts. Five comparisons' worth for the
+        # marker on the one planned, on four releases without a version, on
+        # four versions without a release and on seven pairs, and twice two
+        # more on each of the five systems whose version is the long text.
+        (
+            f'"{WORDS}" in platform_version and platform_release >= "20.0"',
+            [],
+            [System()],
+            100,
+        ),
     ],
 )
-def test_the_comparisons_that_finding_a_system_takes_are_counted_beforehand(
+def test_finding_a_system_takes_no_more_comparisons_than_it_may(
     monkeypatch: pytest.MonkeyPatch,
     marker: str,
     asked: list[str],
-    planned: list[str],
+    planned: list[System],
     decisions: int,
 ) -> None:
     [first] = Target("3.12.4", MAC).interpreters
-    machines = [first.on(System(release)) for release in planned]
+    machines = [first.on(system) for system in planned]
+    found = first.another_system([asking(marker, *asked)], machines)
+    decided = decisions_counted(monkeypatch)
+    # With just enough of them the search ends as it does with plenty.
     monkeypatch.setattr("artiwarm.targets.MAX_DECISIONS", decisions)
-    first.another_system([asking(marker, *asked)], machines)
+    assert first.another_system([asking(marker, *asked)], machines) == found
+    enough = len(decided)
+    # With one less, the system that would take the last one is not tried.
     monkeypatch.setattr("artiwarm.targets.MAX_DECISIONS", decisions - 1)
     with pytest.raises(TooManyTextsError):
         first.another_system([asking(marker, *asked)], machines)
+    assert len(decided) == 2 * enough - 1
+
+
+def test_the_systems_that_a_search_can_afford_are_found_before_it_is_given_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Six comparisons for each system that is planned or tried, of which ten
+    # are afforded. The fourth search has four planned, and the six values
+    # before the next release are as many again.
+    monkeypatch.setattr("artiwarm.targets.MAX_DECISIONS", 60)
+    [first] = Target("3.12.4", MAC).interpreters
+    markers = [asking(f'platform_release == "{release}"') for release in range(1, 7)]
+    machines = [first]
+    for release in ("1", "2", "3"):
+        assert first.another_system(markers, machines) == System(release)
+        machines.append(first.on(System(release)))
+    with pytest.raises(TooManyTextsError):
+        first.another_system(markers, machines)
+    assert set(first._twins) == {machine.system for machine in machines}
+
+
+@pytest.mark.parametrize(
+    ("markers", "comparisons", "found"),
+    [
+        pytest.param(
+            [f'platform_release >= "{number}.0"' for number in range(3000)],
+            3000,
+            System("00000"),
+            id="thousands of markers",
+        ),
+        pytest.param(
+            [" or ".join(f'platform_release == "{n}.0"' for n in range(3000))],
+            3000,
+            System("00000"),
+            id="one marker with thousands of texts",
+        ),
+        pytest.param(
+            [
+                f'platform_release == "a{number}" or "b{number}" in platform_version'
+                for number in range(40)
+            ],
+            80,
+            System("a0"),
+            id="pairs of forty texts",
+        ),
+        pytest.param(
+            [
+                f'platform_release == "a{number}" and platform_release == "b{number}"'
+                for number in range(300)
+            ],
+            600,
+            None,
+            id="hundreds of markers that every system decides alike",
+        ),
+    ],
+)
+def test_however_many_texts_there_are_a_search_decides_no_more_than_it_may(
+    monkeypatch: pytest.MonkeyPatch,
+    markers: list[str],
+    comparisons: int,
+    found: System | None,
+) -> None:
+    [first] = Target("3.12.4", MAC).interpreters
+    asked = [asking(marker) for marker in markers]
+    decided = decisions_counted(monkeypatch)
+    if found is None:
+        # Whether a system is told apart is not known when the search ends.
+        with pytest.raises(TooManyTextsError):
+            first.another_system(asked, [first])
+    else:
+        assert first.another_system(asked, [first]) == found
+    systems = len(decided) // len(asked)
+    assert 1 < systems <= MAX_DECISIONS // comparisons
+    assert first._twins == {System(): first}
 
 
 @pytest.mark.parametrize(
     "markers",
     [
-        pytest.param(
-            [f'platform_release >= "{number}.0"' for number in range(3000)],
-            id="thousands of markers",
-        ),
-        pytest.param(
-            [" or ".join(f'platform_release == "{n}.0"' for n in range(3000))],
-            id="one marker with thousands of texts",
-        ),
-        pytest.param(
-            [
-                f'platform_release == "{number}" or "{number}" in platform_version'
-                for number in range(40)
-            ],
-            id="pairs of forty texts",
-        ),
         pytest.param(
             [
                 f'platform_release >= "{"9" * 100_000}"',
@@ -1343,30 +1551,21 @@ def test_the_comparisons_that_finding_a_system_takes_are_counted_beforehand(
         ),
     ],
 )
-def test_more_texts_than_can_be_tried_are_refused_before_any_marker_is_decided(
+def test_a_text_that_is_too_long_to_try_is_decided_on_no_further_system(
     monkeypatch: pytest.MonkeyPatch, markers: list[str]
 ) -> None:
     [first] = Target("3.12.4", MAC).interpreters
     asked = [asking(marker) for marker in markers]
-    decided: list[Marker | None] = []
-
-    def counted(
-        self: Interpreter,
-        marker: Marker | None,
-        extras: frozenset[NormalizedName] = frozenset(),
-    ) -> bool:
-        del self, extras
-        decided.append(marker)
-        return True
-
-    monkeypatch.setattr(Interpreter, "applies", counted)
+    decided = decisions_counted(monkeypatch)
     with pytest.raises(TooManyTextsError):
         first.another_system(asked, [first])
-    assert not decided
+    # Only on the one that is planned, where the release is no version.
+    assert len(decided) == len(asked)
     assert first._twins == {System(): first}
 
 
 def test_as_many_thresholds_as_pyobjc_has_are_far_from_too_many() -> None:
     releases = [f"{major}.{minor}" for major in range(9, 27) for minor in (0, 4)]
     markers = [f'platform_release >= "{release}"' for release in releases]
-    assert sorted(releases_apart(*markers)) == sorted(releases)
+    # The release above them all stands for those from the last one on.
+    assert sorted(releases_apart(*markers)) == sorted([*releases[:-1], "999"])
