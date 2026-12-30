@@ -2821,6 +2821,17 @@ async def test_numbers_with_more_digits_than_python_reads_do_not_end_the_plan(
     assert planner.stats == {NOT_INSTALLABLE: 2}
 
 
+async def test_a_required_project_whose_name_is_too_long_for_an_address_is_none(
+    pypi: FakePyPI, planner: Planner
+) -> None:
+    # httpx refuses the address with an error that is no HTTPError. No index has
+    # such a project, so the release that needs it is passed over, as by pip.
+    pypi.add_wheel("app", "2.0", requires=["a" * 70_000])
+    older = pypi.add_wheel("app", "1.0")
+    assert await files(planner, make_tier("app")) == [older.filename]
+    assert planner.stats == {INDEX_UNAVAILABLE: 1}
+
+
 @pytest.mark.parametrize("written", ["lib>=1,<{0}", "lib<{0},>=1", "lib>={0},<{0}"])
 async def test_a_requirement_that_cannot_be_written_out_is_called_by_its_project(
     pypi: FakePyPI, planner: Planner, caplog: pytest.LogCaptureFixture, written: str
