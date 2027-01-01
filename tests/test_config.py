@@ -128,6 +128,16 @@ sdist = "never"
     assert (tier.latest, tier.sdist) == (3, SdistPolicy.NEVER)
 
 
+@pytest.mark.parametrize("name", ["gib_per_run", "files_per_run"])
+@pytest.mark.parametrize("boolean", ["true", "false"])
+def test_a_boolean_cannot_set_a_run_limit(
+    tmp_path: Path, name: str, boolean: str
+) -> None:
+    text = MINIMAL + f"[limits]\n{name} = {boolean}\n"
+    with pytest.raises(ConfigError, match=rf"limits\.{name}:"):
+        read(write(tmp_path, text))
+
+
 def test_every_limit_on_what_a_run_takes_can_be_switched_off(tmp_path: Path) -> None:
     names = ("gib_per_run", "files_per_run", "minutes_per_run", "max_file_gib")
     text = MINIMAL + "[limits]\n" + "".join(f"{name} = 0\n" for name in names)
