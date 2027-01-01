@@ -124,6 +124,14 @@ class LimitsConfig(_Section):
     lookups: PositiveInt = 12
     recheck_days: NonNegativeFloat = 14
 
+    @field_validator("gib_per_run", "files_per_run", mode="before")
+    @classmethod
+    def _numeric_run_limit(cls, value: object) -> object:
+        if isinstance(value, bool):
+            msg = "use a number, or 0 for no limit"
+            raise ValueError(msg)  # noqa: TRY004 -- Pydantic lets TypeError escape
+        return value
+
 
 class TierTable(_Section):
     """One ``[[tier]]`` table, as written."""
